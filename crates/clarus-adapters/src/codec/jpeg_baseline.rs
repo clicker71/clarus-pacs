@@ -27,6 +27,15 @@ use super::{
 /// Codec for JPEG Baseline (1.2.840.10008.1.2.4.50).
 pub struct JpegBaselineCodec;
 
+/// Extra decoded bytes allowed beyond `Rows * Columns * 3` (64 KiB).
+///
+/// The bound handed to `jpeg_decoder::Decoder::set_max_decoding_buffer_size`
+/// is what stops a decoder from materialising a frame larger than the one the
+/// (verified) DICOM geometry describes. Three bytes per pixel is the widest
+/// interleaved output this codec accepts, and the slack covers a padded
+/// partial row without opening the door to a second frame.
+const DECODE_BUFFER_SLACK_BYTES: usize = 64 * 1024;
+
 impl DicomCodec for JpegBaselineCodec {
     fn transfer_syntax_uid(&self) -> &'static str {
         ts_uid::JPEG_BASELINE
@@ -71,6 +80,33 @@ impl DicomCodec for JpegBaselineCodec {
 
         for frag in &fragments {
             let mut decoder = jpeg_decoder::Decoder::new(&frag[..]);
+            // `Decoder::new` parses nothing; `read_info` parses the headers and
+            // stops. That is what makes the dims check below happen BEFORE the
+            // entropy decode: a codestream declaring a gigapixel frame is
+            // refused here, having allocated only its coefficient planes.
+            decoder
+                .read_info()
+                .map_err(|e| CodecError::DecodeFailed(format!("JPEG header: {e}")))?;
+            let info = decoder
+                .info()
+                .ok_or_else(|| CodecError::DecodeFailed("JPEG decoder info unavailable".into()))?;
+            super::verify_codestream_dims(
+                u32::from(info.width),
+                u32::from(info.height),
+                meta.columns,
+                meta.rows,
+            )?;
+            // Second bound, with the declared geometry verified: the decoder
+            // refuses a buffer larger than this before it allocates the
+            // interleaved output. The image is Rows x Columns, so the limit only
+            // has to admit its own output plus a short sample.
+            let pixels = meta.rows as usize * meta.columns as usize;
+            decoder.set_max_decoding_buffer_size(
+                pixels
+                    .saturating_mul(3)
+                    .saturating_add(DECODE_BUFFER_SLACK_BYTES),
+            );
+
             let frame_pixels = decoder
                 .decode()
                 .map_err(|e| CodecError::DecodeFailed(format!("JPEG decode error: {e}")))?;
@@ -78,12 +114,6 @@ impl DicomCodec for JpegBaselineCodec {
                 .info()
                 .ok_or_else(|| CodecError::DecodeFailed("JPEG decoder info unavailable".into()))?;
 
-            if info.height != meta.rows || info.width != meta.columns {
-                return Err(CodecError::DecodeFailed(format!(
-                    "JPEG dimensions ({},{}) don't match DICOM metadata ({},{})",
-                    info.width, info.height, meta.columns, meta.rows
-                )));
-            }
             let s = if info.pixel_format == jpeg_decoder::PixelFormat::L8 {
                 1
             } else {
@@ -254,43 +284,12 @@ pub(crate) fn group_fragments_by_frame(
     frames: usize,
 ) -> Result<Vec<Vec<u8>>, CodecError> {
     if bot.len() < 2 {
-        // No usable table. The reading left is the one `dicom_rs::frame` states
-        // for the same situation: with fewer entries than frames, the last
-        // named frame runs to the END of the item stream, so trailing fragments
-        // belong to it. That is also the only reading that decodes a frame split
-        // across fragments when the table is empty - an encoder that emits an
-        // empty table and splits frame 0 over two Items is legal, and refusing
-        // it made a perfectly decodable instance unreadable.
+        // No usable table. Whole-item joining is only correct for one frame;
+        // with several, the frame boundaries have to be found in the bytes.
         if frames <= 1 {
             return Ok(vec![fragments.into_iter().flatten().collect()]);
         }
-        if fragments.len() < frames {
-            return Err(CodecError::DecodeFailed(format!(
-                "JPEG Baseline: {} fragments for {} frames with an empty Basic Offset Table",
-                fragments.len(),
-                frames
-            )));
-        }
-        // One frame per fragment up to the declared count; the remainder (which
-        // is the trailing fragments of the LAST frame) joins it.
-        let mut out: Vec<Vec<u8>> = Vec::with_capacity(frames);
-        let mut it = fragments.into_iter();
-        for _ in 0..frames - 1 {
-            match it.next() {
-                Some(frag) => out.push(frag),
-                None => {
-                    return Err(CodecError::DecodeFailed(
-                        "JPEG Baseline: fewer fragments than frames".into(),
-                    ));
-                }
-            }
-        }
-        let mut last = Vec::new();
-        for frag in it {
-            last.extend_from_slice(&frag);
-        }
-        out.push(last);
-        return Ok(out);
+        return split_at_codestream_endings(fragments, frames);
     }
     if bot.len() != frames {
         return Err(CodecError::DecodeFailed(format!(
@@ -328,6 +327,104 @@ pub(crate) fn group_fragments_by_frame(
     }
     grouped.push(current);
     Ok(grouped)
+}
+
+// ===========================================================================
+// Codestream boundaries (empty Basic Offset Table)
+// ===========================================================================
+
+/// JPEG EOI (T.81 B.1.1.3) and JPEG 2000 EOC (ISO/IEC 15444-1 A.4.4) are the
+/// same two bytes, so one predicate serves both codecs that share the empty-BOT
+/// path.
+const MARKER_END_OF_CODESTREAM: [u8; 2] = [0xFF, 0xD9];
+
+/// Split `fragments` into `frames` codestreams by their own end markers.
+///
+/// With an empty Basic Offset Table nothing in the DICOM header says where one
+/// frame ends, and PS3.5 A.4 lets an encoder break a codestream anywhere - so
+/// only the bytes carry the boundary. Counting one fragment per frame (the
+/// previous rule, which let the last frame absorb the remainder) mis-grouped
+/// any frame other than the last that was split across Items.
+///
+/// The scan only SPLITS: fragment values are already in codestream order, so a
+/// marker at offset `i` of a fragment closes a codestream at `i + 2`. The
+/// count must be exactly `frames`; anything else is refused rather than
+/// guessed at, because a split made up by a rule that does not fit produces a
+/// decodable-looking image of the wrong content.
+///
+/// A marker inside compressed entropy data is impossible by construction: JPEG
+/// byte-stuffs every 0xFF in entropy-coded segments (T.81 B.1.1.5), and a JPEG
+/// 2000 code-block segment is protected by the bit-stuffing of its arithmetic
+/// coder (A.4.4), so the only 0xFFD9 in either codestream is its end.
+fn split_at_codestream_endings(
+    fragments: Vec<Vec<u8>>,
+    frames: usize,
+) -> Result<Vec<Vec<u8>>, CodecError> {
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(frames);
+    let mut current: Vec<u8> = Vec::new();
+    // A marker may be split across two Items, so the scan runs over the
+    // CONCATENATION of the fragments: a trailing 0xFF is held back until the
+    // next byte arrives.
+    //
+    // PS3.5 A.4 pads an Item's Value to an EVEN length and the pad counts in its
+    // declared length, so a codestream that ended exactly at the end of an odd
+    // fragment is followed by one zero byte that belongs to no codestream. A
+    // single 0x00 is therefore dropped at the START of whatever follows a
+    // completed codestream, whichever fragment it lands in. JPEG and JPEG 2000
+    // codestreams both begin with 0xFF (SOI / SOC), so no real codestream
+    // starts with the byte this removes.
+    let mut skip_pad = false;
+    let mut pending_ff = false;
+    for fragment in fragments {
+        for &byte in &fragment {
+            if skip_pad {
+                skip_pad = false;
+                if byte == 0x00 {
+                    continue;
+                }
+            }
+            if pending_ff {
+                pending_ff = false;
+                current.push(0xFF);
+                if byte == MARKER_END_OF_CODESTREAM[1] {
+                    current.push(byte);
+                    out.push(std::mem::take(&mut current));
+                    skip_pad = true;
+                    continue;
+                }
+            }
+            if byte == MARKER_END_OF_CODESTREAM[0] {
+                pending_ff = true;
+            } else {
+                current.push(byte);
+            }
+        }
+    }
+    if pending_ff {
+        // The value ended on a lone 0xFF that is not part of a marker.
+        current.push(0xFF);
+    }
+    if !current.is_empty() {
+        // Trailing bytes after the last end marker: a truncated final
+        // codestream or a value that is not a codestream at all. Refusing is
+        // the only honest answer - the concatenation would decode as a short
+        // frame and report success.
+        return Err(CodecError::DecodeFailed(format!(
+            "{} byte(s) after the last codestream end marker with {} frame(s) declared and {} found",
+            current.len(),
+            frames,
+            out.len()
+        )));
+    }
+    if out.len() != frames {
+        return Err(CodecError::DecodeFailed(format!(
+            "{} codestream end marker(s) in the item stream for NumberOfFrames {}: the \
+             boundaries cannot be resolved, so the frame count is refused rather than guessed",
+            out.len(),
+            frames,
+        )));
+    }
+    Ok(out)
 }
 
 // ===========================================================================
@@ -710,6 +807,48 @@ fn interleaved_to_planar(data: &[u8], rows: usize, cols: usize) -> Vec<u8> {
         b[i] = data[i * 3 + 2];
     }
     planar
+}
+
+/// Append one frame of INTERLEAVED samples to per-channel planes.
+///
+/// The general form of [`interleaved_to_planar`], shared with the JPEG 2000
+/// and JPEG XL decoders: any component count, and a sample width of 1 or 2
+/// bytes. Planes are appended in frame order, so after `frames` calls the
+/// buffer holds all frames of plane 0, then all of plane 1, which is the
+/// `DecodedPixels` contract. A short frame is refused rather than indexed out
+/// of bounds: the caller's frame length comes from its own decoder, and a
+/// disagreement there is a bug in the caller, not in the codestream.
+pub(crate) fn interleaved_to_planar_into(
+    frame: &[u8],
+    columns: usize,
+    rows: usize,
+    components: usize,
+    bytes_per_sample: usize,
+    planes: &mut [Vec<u8>],
+) -> Result<(), CodecError> {
+    let pixels = rows
+        .checked_mul(columns)
+        .ok_or_else(|| CodecError::DecodeFailed("pixel count overflow".into()))?;
+    let expected = pixels
+        .checked_mul(components)
+        .and_then(|n| n.checked_mul(bytes_per_sample))
+        .ok_or_else(|| CodecError::DecodeFailed("sample count overflow".into()))?;
+    if frame.len() != expected || planes.len() != components {
+        return Err(CodecError::DecodeFailed(format!(
+            "frame is {} bytes for {columns}x{rows}x{components} component(s) of \
+             {bytes_per_sample} byte(s), and {} plane(s) are open",
+            frame.len(),
+            planes.len()
+        )));
+    }
+    let stride = components * bytes_per_sample;
+    for (channel, plane) in planes.iter_mut().enumerate() {
+        for pixel in 0..pixels {
+            let at = pixel * stride + channel * bytes_per_sample;
+            plane.extend_from_slice(&frame[at..at + bytes_per_sample]);
+        }
+    }
+    Ok(())
 }
 
 fn planar_to_interleaved(data: &[u8], rows: usize, cols: usize) -> Vec<u8> {
@@ -1171,6 +1310,24 @@ mod tests {
         }
     }
 
+    /// PS3.5 8.2.4: the codestream's Rows/Columns must equal the DICOM
+    /// attributes, and the refusal happens at `read_info` - before the entropy
+    /// decode. A codestream declaring a frame larger than the attributes is
+    /// therefore never decoded at its own size.
+    #[test]
+    fn a_codestream_larger_than_the_declared_geometry_is_refused_before_decode() {
+        let frame = encode_frame(7, 8, 8);
+        let data = build_instance(8, 4, 1, &[], &[frame]);
+        let err = JpegBaselineCodec.decode(&data).unwrap_err();
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "a dims mismatch is a conformance refusal, got {err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("8x8"), "the codestream's size: {text}");
+        assert!(text.contains("4x8"), "the declared Columns x Rows: {text}");
+    }
+
     fn encode_frame(v: u8, rows: u16, columns: u16) -> Vec<u8> {
         let pixels = DecodedPixels {
             data: vec![v; rows as usize * columns as usize],
@@ -1470,26 +1627,47 @@ mod tests {
         );
     }
 
-    /// PS3.5 A.4: a frame may span SEVERAL fragments even when the Basic Offset
-    /// Table is empty. The last declared frame runs to the end of the item
-    /// stream, so its trailing fragments belong to it.
-    ///
-    /// The old code refused any fragment count that was not exactly the frame
-    /// count, so a split codestream with no table was called unreadable.
+    /// PS3.5 A.4: with an empty Basic Offset Table the frame boundaries come
+    /// from the codestreams' own end markers, so ANY frame may span fragments -
+    /// not only the last one. A marker count that disagrees with NumberOfFrames
+    /// is refused rather than split by a rule that does not fit.
     #[test]
-    fn an_empty_offset_table_lets_the_last_frame_absorb_trailing_fragments() {
-        // Three fragments for two declared frames: fragment 2 belongs to frame 1.
+    fn an_empty_offset_table_splits_at_codestream_endings() {
+        // Two codestreams, each in one fragment.
         let out = group_fragments_by_frame(
-            vec![vec![1u8, 2], vec![3u8, 4], vec![5u8, 6]],
+            vec![vec![1u8, 2, 0xFF, 0xD9], vec![3u8, 4, 0xFF, 0xD9]],
             Vec::new(),
             2,
         )
-        .expect("a legal split");
+        .expect("two codestreams");
         assert_eq!(out.len(), 2, "two frames");
-        assert_eq!(out[0], vec![1u8, 2], "frame 0 is its own fragment");
-        assert_eq!(out[1], vec![3u8, 4, 5, 6], "frame 1 absorbs the remainder");
+        assert_eq!(out[0], vec![1u8, 2, 0xFF, 0xD9]);
+        assert_eq!(out[1], vec![3u8, 4, 0xFF, 0xD9]);
 
-        // Fewer fragments than frames is still unreadable.
+        // A marker straddling the fragment boundary: the split is in the
+        // bytes, not at an Item boundary.
+        let out = group_fragments_by_frame(
+            vec![vec![1u8, 0xFF], vec![0xD9, 2u8, 0xFF, 0xD9]],
+            Vec::new(),
+            2,
+        )
+        .expect("two codestreams across a split marker");
+        assert_eq!(out[0], vec![1u8, 0xFF, 0xD9]);
+        assert_eq!(out[1], vec![2u8, 0xFF, 0xD9]);
+
+        // A marker count that disagrees with NumberOfFrames is a refusal, not a
+        // last-frame-absorbs-the-rest guess.
+        assert!(group_fragments_by_frame(vec![vec![1u8, 0xFF, 0xD9]], Vec::new(), 2).is_err());
+        // Trailing bytes after the last marker are a truncated codestream.
+        assert!(
+            group_fragments_by_frame(
+                vec![vec![0xFF, 0xD9, 0xFF, 0xD9], vec![9u8, 9u8]],
+                Vec::new(),
+                2
+            )
+            .is_err()
+        );
+        // Fewer fragments than frames cannot carry enough markers.
         assert!(group_fragments_by_frame(vec![vec![1u8, 2]], Vec::new(), 2).is_err());
     }
 

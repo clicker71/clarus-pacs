@@ -13,12 +13,30 @@
 //! JPEG-recompression codestreams through the one [`JxlImage`] entry point, so
 //! the decode path below is shared verbatim and only the advertised UID
 //! differs - exactly the HTJ2K/J2K split in `jpeg2000_native.rs`.
+//!
+//! BitsAllocated=1 (bit-packed) is not supported; such instances are refused at
+//! decode. The DICOM side has no bit-packed output to put the result in:
+//! [`DecodedPixels`] validates BitsAllocated 8 or 16 because every consumer -
+//! the transcode pipeline, the render path and the SEG builder - reads whole
+//! bytes.
 
 #![forbid(unsafe_code)]
 
-use jxl_oxide::JxlImage;
+use jxl_oxide::{AllocTracker, JxlImage};
 
 use super::{CodecError, DecodedPixels, DicomCodec, DicomMeta, ts_uid};
+
+/// Budget for the buffers `JxlImage::builder().read()` opens while parsing the
+/// codestream header, in bytes (256 MiB).
+///
+/// The header declares the image size, and jxl-oxide allocates the frame
+/// grids from it - so without a bound, a 65535 x 65535 codestream makes the
+/// parse allocate 4 GiB before the Rows/Columns check (which needs a parsed
+/// header) can refuse it. 256 MiB covers a full 16-bit RGB 4096 x 4096 frame
+/// (100 MiB of samples plus decode scratch) and refuses anything that could
+/// only be a lie about the geometry: DICOM's own Rows/Columns are u16, so the
+/// output is bounded separately and only this transient needs a number.
+const JXL_READ_ALLOC_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Decode an encapsulated DICOM object whose fragments are JPEG XL codestreams.
 ///
@@ -52,13 +70,20 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
         .ok_or_else(|| CodecError::DecodeFailed("JXL dimensions overflow".into()))?;
 
     let mut bps: Option<usize> = None;
+    let mut precision: Option<u32> = None;
     // DecodedPixels is planar, whole-image, frame-major: all frames of plane
     // R, then all frames of plane G... Each Fragment decodes into one frame's
     // planes, appended here in frame order (the jpegls layout).
     let mut planes: Vec<Vec<u8>> = (0..spp).map(|_| Vec::with_capacity(pixels)).collect();
 
     for (frame, fragment) in fragments.iter().enumerate() {
+        // The header parse allocates for whatever size the codestream declares,
+        // so the budget is applied to the BUILDER: `read` checks its allocation
+        // tracker on every buffer it opens and fails once the cap is spent. The
+        // output size itself is already bounded by the Rows/Columns check; only
+        // this transient needs a bound of its own.
         let image = JxlImage::builder()
+            .alloc_tracker(AllocTracker::with_limit(JXL_READ_ALLOC_LIMIT_BYTES))
             .read(fragment.as_slice())
             .map_err(|e| CodecError::DecodeFailed(format!("jxl parse: {e}")))?;
 
@@ -68,15 +93,7 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
         // the (u16) DICOM metadata BEFORE rendering makes the u16 dimensions
         // authoritative, so the values returned below cannot be a truncated
         // reading of a larger codestream.
-        if image.width() != meta.columns as u32 || image.height() != meta.rows as u32 {
-            return Err(CodecError::NonConformantCodestream(format!(
-                "JXL codestream is {}x{} but DICOM metadata is {}x{}",
-                image.width(),
-                image.height(),
-                meta.columns,
-                meta.rows
-            )));
-        }
+        super::verify_codestream_dims(image.width(), image.height(), meta.columns, meta.rows)?;
 
         // The codestream's own colour bit depth decides the container width,
         // the same rule the JPEG 2000 codec applies: DICOM BitsAllocated
@@ -90,19 +107,21 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
                 "Unsupported JXL bit depth: {bits} bits/sample"
             )));
         }
-        match bps {
-            None => bps = Some(frame_bps),
-            Some(b) if b != frame_bps => {
-                // A conformant multi-frame image declares one BitsAllocated /
-                // BitsStored for every frame (PS3.5 8.1.1); a frame that
-                // changes the container width cannot be described by a single
-                // set of attributes.
+        // PS3.5 8.1.1: one BitsStored for the whole image, so every frame must
+        // carry the SAME precision. Comparing container widths is not that
+        // check - 10-bit and 12-bit samples both live in two bytes.
+        match precision {
+            None => precision = Some(bits),
+            Some(first) if first != bits => {
+                // A frame that changes the precision cannot be described by a
+                // single BitsStored / HighBit pair (PS3.5 8.1.1).
                 return Err(CodecError::NonConformantCodestream(format!(
-                    "JXL frame {frame} bit depth {bits} differs from the first frame"
+                    "JXL frame {frame} precision {bits} bits differs from the first frame's {first}"
                 )));
             }
             Some(_) => {}
         }
+        bps.get_or_insert(frame_bps);
 
         let render = image
             .render_frame(0)
@@ -138,12 +157,26 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
                     "JXL stream short: {written} of {samples} samples"
                 )));
             }
-            for c in 0..channels {
-                let plane = &mut planes[c];
-                for p in 0..pixels {
-                    plane.push(interleaved[p * channels + c]);
+            // jxl-oxide scales a sub-8-bit source to the FULL 8-bit range,
+            // exactly as the u16 writer does: a 4-bit 15 comes back as 255.
+            // DICOM stores the sample in a byte with BitsStored<8 (PS3.5
+            // 8.1.1), so the value inside the container is what the source
+            // held - downshift by 8 - bits. Lossless preserves the original
+            // bits (PS3.5 8.2.15), so this is the inverse of the upscale.
+            if (1..8).contains(&bits) {
+                let shift = 8 - bits;
+                for v in &mut interleaved {
+                    *v >>= shift;
                 }
             }
+            super::jpeg_baseline::interleaved_to_planar_into(
+                &interleaved,
+                columns,
+                rows,
+                channels,
+                1,
+                &mut planes,
+            )?;
         } else {
             let mut interleaved = vec![0u16; samples];
             let written = stream.write_to_buffer::<u16>(&mut interleaved);
@@ -165,12 +198,18 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
                     *v >>= shift;
                 }
             }
-            for c in 0..channels {
-                let plane = &mut planes[c];
-                for p in 0..pixels {
-                    plane.extend_from_slice(&interleaved[p * channels + c].to_le_bytes());
-                }
+            let mut frame = Vec::with_capacity(samples * 2);
+            for value in &interleaved {
+                frame.extend_from_slice(&value.to_le_bytes());
             }
+            super::jpeg_baseline::interleaved_to_planar_into(
+                &frame,
+                columns,
+                rows,
+                channels,
+                2,
+                &mut planes,
+            )?;
         }
     }
 

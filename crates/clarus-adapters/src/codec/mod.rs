@@ -300,6 +300,70 @@ impl std::fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
+/// Append one Explicit VR Little Endian element to `out`, with the VR taken
+/// from the data dictionary for `(group, element)`.
+///
+/// The encapsulated transfer syntaxes fix their encoding to Explicit VR Little
+/// Endian (PS3.5 A.4), so only the VR has to be decided - and it is decided by
+/// [`vr_dict::vr_for_tag`] rather than by a literal at the call site. Fixtures
+/// that typed `b"US"` next to a tag by hand are how a test comes to prove
+/// something about a header the format does not use: (0028,0008) is IS, not US,
+/// and (0028,0010) is US, not whatever the last edit assumed.
+///
+/// Long-form VRs get the reserved two bytes and a 32-bit length (PS3.5 6.2).
+/// The value is padded to an even length with a trailing space for text VRs and
+/// a NUL otherwise, the padding PS3.5 6.2 Table 6.2-1 prescribes.
+/// `#[cfg(test)]` callers live in the codec fixtures; the function itself is
+/// compiled only for them so the product build carries no fixture writer.
+#[cfg(test)]
+pub(crate) fn append_explicit_le_element(out: &mut Vec<u8>, tag: (u16, u16), value: &[u8]) {
+    let vr = vr_dict::vr_for_tag(tag.0, tag.1);
+    let vr_bytes: [u8; 2] = vr.as_bytes().try_into().unwrap_or(*b"UN");
+    let mut value = value.to_vec();
+    if !value.len().is_multiple_of(2) {
+        let pad = if matches!(vr, "CS" | "IS" | "LO" | "SH" | "ST" | "LT" | "UT") {
+            b' '
+        } else {
+            0x00
+        };
+        value.push(pad);
+    }
+    out.extend_from_slice(&tag.0.to_le_bytes());
+    out.extend_from_slice(&tag.1.to_le_bytes());
+    out.extend_from_slice(&vr_bytes);
+    if is_long_form_vr(&vr_bytes) {
+        out.extend_from_slice(&[0x00, 0x00]);
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    } else {
+        out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    }
+    out.extend_from_slice(&value);
+}
+
+/// PS3.5 8.2.4 (and 8.2.15 for JPEG XL): the codestream's own dimensions must
+/// equal the instance's Rows (0028,0010) and Columns (0028,0011).
+///
+/// A mismatch has no conformant reading: treating either pair as authoritative
+/// truncates a larger image or fabricates samples for a smaller one. Every
+/// decoder therefore calls this at the point where it learns its codestream
+/// dimensions and BEFORE it allocates or decodes a frame-sized buffer - the
+/// ordering is the protection, not the comparison, because a stream that
+/// declares a gigapixel frame must be refused before anyone allocates for it.
+pub fn verify_codestream_dims(
+    cs_width: u32,
+    cs_height: u32,
+    meta_columns: u16,
+    meta_rows: u16,
+) -> Result<(), CodecError> {
+    if cs_width == u32::from(meta_columns) && cs_height == u32::from(meta_rows) {
+        return Ok(());
+    }
+    Err(CodecError::NonConformantCodestream(format!(
+        "codestream is {cs_width}x{cs_height} but DICOM metadata is {meta_columns}x{meta_rows} \
+         (Columns x Rows)"
+    )))
+}
+
 // ===========================================================================
 // PixelData element builders - shared by codecs
 // ===========================================================================

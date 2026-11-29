@@ -97,6 +97,30 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError>
     let pi = extract_pi(dicom_bytes).unwrap_or_else(|| "MONOCHROME2".to_string());
 
     let mut decoder = jpeg_decoder::Decoder::new(&jpeg_data[..]);
+    // `Decoder::new` parses nothing; `read_info` parses the headers and stops.
+    // PS3.5 8.2.4: the codestream's dimensions must agree with the DICOM
+    // Rows/Columns - checked here, BEFORE the entropy decode. This path had no
+    // such check at all and simply reported the codestream's own size as the
+    // image geometry.
+    decoder
+        .read_info()
+        .map_err(|e| CodecError::DecodeFailed(format!("JPEG header: {e}")))?;
+    let header = decoder
+        .info()
+        .ok_or_else(|| CodecError::DecodeFailed("JPEG info unavailable".into()))?;
+    let (meta_columns, meta_rows) = parse_lossless_meta(dicom_bytes)?;
+    super::verify_codestream_dims(
+        u32::from(header.width),
+        u32::from(header.height),
+        meta_columns,
+        meta_rows,
+    )?;
+    // Second bound, with the geometry verified: 16-bit samples make the
+    // widest output two bytes per pixel, and the slack covers a padded row.
+    decoder.set_max_decoding_buffer_size(
+        usize::from(meta_rows) * usize::from(meta_columns) * 2 + 64 * 1024,
+    );
+
     let pixels = decoder
         .decode()
         .map_err(|e| CodecError::DecodeFailed(format!("JPEG decode: {e}")))?;
@@ -270,6 +294,81 @@ fn number_of_frames(dicom_bytes: &[u8]) -> Result<u32, CodecError> {
         ));
     }
     Ok(frames)
+}
+
+/// Rows (0028,0010) and Columns (0028,0011) of the instance, as
+/// `(columns, rows)`. Both are Type 1 in the Image Pixel Module (PS3.3
+/// C.7.6.3.1.3), so a file that declares neither has no geometry to check a
+/// codestream against - and decoding it would report the codestream's own size
+/// as the image geometry, which is how this path behaved before the check
+/// existed. A missing value is therefore a metadata error, not a default.
+fn parse_lossless_meta(dicom_bytes: &[u8]) -> Result<(u16, u16), CodecError> {
+    let rows = extract_us(dicom_bytes, super::TAG_ROWS)
+        .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
+    let columns = extract_us(dicom_bytes, super::TAG_COLUMNS)
+        .ok_or_else(|| CodecError::InvalidMetadata("Missing Columns (0028,0011)".into()))?;
+    Ok((columns, rows))
+}
+
+/// Read a US element by tag from the dataset (Explicit VR Little Endian).
+fn extract_us(dicom_bytes: &[u8], (target_g, target_e): (u16, u16)) -> Option<u16> {
+    let mut pos = if dicom_bytes.len() >= 132 && &dicom_bytes[128..132] == b"DICM" {
+        132
+    } else {
+        0
+    };
+    while pos + 4 <= dicom_bytes.len() && u16_le(dicom_bytes, pos) == 0x0002 {
+        pos += 4;
+        if pos + 2 > dicom_bytes.len() {
+            return None;
+        }
+        let long = super::is_long_form_vr(dicom_bytes.get(pos..pos + 2)?);
+        pos += 2;
+        let length = if long {
+            pos += 2;
+            let value = u32_from_slice(dicom_bytes.get(pos..pos + 4)?) as usize;
+            pos += 4;
+            value
+        } else {
+            let value = u16_le(dicom_bytes, pos) as usize;
+            pos += 2;
+            value
+        };
+        pos += length;
+    }
+    while pos + 4 <= dicom_bytes.len() {
+        let group = u16_le(dicom_bytes, pos);
+        let element = u16_le(dicom_bytes, pos + 2);
+        pos += 4;
+        if group == 0xFFFE {
+            pos += 4;
+            continue;
+        }
+        if pos + 2 > dicom_bytes.len() {
+            return None;
+        }
+        let long = super::is_long_form_vr(dicom_bytes.get(pos..pos + 2)?);
+        pos += 2;
+        let length = if long {
+            pos += 2;
+            let value = u32_from_slice(dicom_bytes.get(pos..pos + 4)?) as usize;
+            pos += 4;
+            value
+        } else {
+            let value = u16_le(dicom_bytes, pos) as usize;
+            pos += 2;
+            value
+        };
+        if (group, element) == (target_g, target_e) {
+            let raw = dicom_bytes.get(pos..pos + length)?;
+            return Some(u16_le(raw, 0));
+        }
+        if group == 0x7FE0 {
+            return None;
+        }
+        pos += length;
+    }
+    None
 }
 
 /// Read the text of a SHORT-form text element (IS/DS/CS/LO/SH) by tag.

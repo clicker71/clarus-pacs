@@ -300,6 +300,11 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
 
     let spp = meta.samples_per_pixel as usize;
     let mut bps: Option<usize> = None;
+    let mut bits: Option<u8> = None;
+    // One plane per component. Monochrome writes its single plane directly;
+    // colour collects a plane per channel per frame and assembles below, so
+    // the buffer is frame-major per plane: all frames of R, then G, then B.
+    let mut frame_planes: Vec<Vec<u8>> = (0..spp).map(|_| Vec::new()).collect();
     let mut out: Vec<u8> = Vec::new();
 
     for (frame, codestream) in codestreams.iter().enumerate() {
@@ -310,13 +315,14 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
         // PS3.5 8.2.4: the codestream's own dimensions must agree with the
         // DICOM Rows/Columns. A mismatch has no conformant interpretation and,
         // left unchecked, the (u16) metadata would be a silently truncated
-        // reading of a larger codestream.
-        if info.dimensions.0 != meta.columns as u32 || info.dimensions.1 != meta.rows as u32 {
-            return Err(CodecError::NonConformantCodestream(format!(
-                "J2K codestream is {}x{} but DICOM metadata is {}x{}",
-                info.dimensions.0, info.dimensions.1, meta.columns, meta.rows
-            )));
-        }
+        // reading of a larger codestream. Checked here, before the frame-sized
+        // buffer below is sized from the codestream.
+        super::verify_codestream_dims(
+            info.dimensions.0,
+            info.dimensions.1,
+            meta.columns,
+            meta.rows,
+        )?;
 
         // Conformance gate: a DICOM object must
         // describe every codestream component via Samples per Pixel (0028,0002).
@@ -330,19 +336,25 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
                 "J2K codestream has {components} components but SamplesPerPixel={spp}: non-conformant DICOM"
             )));
         }
-        let frame_bps = (info.bit_depth.max(8) as usize).div_ceil(8);
-        match bps {
-            None => bps = Some(frame_bps),
-            Some(b) if b != frame_bps => {
-                // A conformant multi-frame image declares one BitsAllocated for
-                // every frame; a frame that changes the container width cannot
-                // be described by a single set of attributes.
+        // PS3.5 8.1.1: one BitsStored for the whole image, so every frame must
+        // carry the SAME precision. The container width (`frame_bps`) is not
+        // that quantity: 10-bit and 12-bit codestreams both need two bytes, so
+        // comparing byte widths accepted a stack whose frames held different
+        // bit depths.
+        let precision = info.bit_depth;
+        match bits {
+            None => bits = Some(precision),
+            Some(b) if b != precision => {
+                // A frame that changes the precision cannot be described by a
+                // single BitsStored / HighBit pair (PS3.5 8.1.1).
                 return Err(CodecError::NonConformantCodestream(format!(
-                    "J2K frame {frame} bit depth differs from the first frame"
+                    "J2K frame {frame} precision {precision} bits differs from the first frame's {b}"
                 )));
             }
             Some(_) => {}
         }
+        let frame_bps = (precision.max(8) as usize).div_ceil(8);
+        bps.get_or_insert(frame_bps);
 
         let fmt = match (components, frame_bps) {
             (1, 1) => j2k::PixelFormat::Gray8,
@@ -369,16 +381,40 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
         let frame_len = h
             .checked_mul(stride)
             .ok_or_else(|| CodecError::DecodeFailed("J2K frame size overflow".into()))?;
-        let start = out.len();
-        out.resize(start + frame_len, 0);
+        // `decode_into` writes one frame in the j2k engine's own layout, which
+        // is INTERLEAVED per pixel; DecodedPixels is planar. Monochrome has one
+        // component, so interleaved and planar are the same bytes; colour is
+        // decoded into a frame-sized temporary and split below.
+        if components == 1 {
+            let start = out.len();
+            out.resize(start + frame_len, 0);
+            decoder
+                .decode_into(&mut out[start..], stride, fmt)
+                .map_err(|e| CodecError::DecodeFailed(format!("j2k decode: {e}")))?;
+            continue;
+        }
+        let mut frame = vec![0u8; frame_len];
         decoder
-            .decode_into(&mut out[start..], stride, fmt)
+            .decode_into(&mut frame, stride, fmt)
             .map_err(|e| CodecError::DecodeFailed(format!("j2k decode: {e}")))?;
+        super::jpeg_baseline::interleaved_to_planar_into(
+            &frame,
+            w,
+            h,
+            components,
+            frame_bps,
+            &mut frame_planes,
+        )?;
     }
 
     let bps = bps.ok_or_else(|| CodecError::DecodeFailed("J2K: no frame decoded".into()))?;
+    let data: Vec<u8> = if spp == 1 {
+        out
+    } else {
+        frame_planes.into_iter().flatten().collect()
+    };
     Ok(DecodedPixels {
-        data: out,
+        data,
         rows: meta.rows,
         columns: meta.columns,
         samples_per_pixel: meta.samples_per_pixel,
@@ -593,44 +629,17 @@ mod tests {
         let mut buf = Vec::new();
         buf.extend_from_slice(&[0u8; 128]);
         buf.extend_from_slice(b"DICM");
-        // (0028,0002) US - Samples per Pixel
-        buf.extend_from_slice(&0x0028u16.to_le_bytes());
-        buf.extend_from_slice(&0x0002u16.to_le_bytes());
-        buf.extend_from_slice(b"US");
-        buf.extend_from_slice(&2u16.to_le_bytes());
-        buf.extend_from_slice(&spp.to_le_bytes());
-        // (0028,0004) CS - Photometric Interpretation
-        buf.extend_from_slice(&0x0028u16.to_le_bytes());
-        buf.extend_from_slice(&0x0004u16.to_le_bytes());
-        buf.extend_from_slice(b"CS");
-        let mut pi_buf = pi.as_bytes().to_vec();
-        if !pi_buf.len().is_multiple_of(2) {
-            pi_buf.push(b' '); // DICOM even-length padding
-        }
-        buf.extend_from_slice(&(pi_buf.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&pi_buf);
-        // (0028,0010) US - Rows
-        buf.extend_from_slice(&0x0028u16.to_le_bytes());
-        buf.extend_from_slice(&0x0010u16.to_le_bytes());
-        buf.extend_from_slice(b"US");
-        buf.extend_from_slice(&2u16.to_le_bytes());
-        buf.extend_from_slice(&rows.to_le_bytes());
-        // (0028,0011) US - Columns
-        buf.extend_from_slice(&0x0028u16.to_le_bytes());
-        buf.extend_from_slice(&0x0011u16.to_le_bytes());
-        buf.extend_from_slice(b"US");
-        buf.extend_from_slice(&2u16.to_le_bytes());
-        buf.extend_from_slice(&cols.to_le_bytes());
-        // (0028,0008) IS - NumberOfFrames (decimal string, PS3.5 6.2)
-        let mut frames_buf = frames.to_string().into_bytes();
-        if !frames_buf.len().is_multiple_of(2) {
-            frames_buf.push(b' '); // DICOM even-length padding
-        }
-        buf.extend_from_slice(&0x0028u16.to_le_bytes());
-        buf.extend_from_slice(&0x0008u16.to_le_bytes());
-        buf.extend_from_slice(b"IS");
-        buf.extend_from_slice(&(frames_buf.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&frames_buf);
+        // PS3.5 6.2: every element's VR comes from the data dictionary, never
+        // from a literal beside the tag - (0028,0008) is IS, not US.
+        crate::codec::append_explicit_le_element(&mut buf, (0x0028, 0x0002), &spp.to_le_bytes());
+        crate::codec::append_explicit_le_element(&mut buf, (0x0028, 0x0004), pi.as_bytes());
+        crate::codec::append_explicit_le_element(&mut buf, (0x0028, 0x0010), &rows.to_le_bytes());
+        crate::codec::append_explicit_le_element(&mut buf, (0x0028, 0x0011), &cols.to_le_bytes());
+        crate::codec::append_explicit_le_element(
+            &mut buf,
+            (0x0028, 0x0008),
+            frames.to_string().as_bytes(),
+        );
         // (7FE0,0010) OB - encapsulated pixel data (caller-built)
         buf.extend_from_slice(pixeldata);
         buf
@@ -1144,24 +1153,14 @@ mod tests {
     /// split anywhere in the codestream and the empty table (a zero-length
     /// Basic Offset Table) says the split is not a frame boundary.
     fn wrap_j2k_split(pi: &str, codestream: &[u8], parts: usize) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&[0u8; 128]);
-        buf.extend_from_slice(b"DICM");
-        buf.extend_from_slice(&0x0028u16.to_le_bytes());
-        buf.extend_from_slice(&0x0002u16.to_le_bytes());
-        buf.extend_from_slice(b"US");
-        buf.extend_from_slice(&2u16.to_le_bytes());
-        buf.extend_from_slice(&1u16.to_le_bytes());
-        buf.extend_from_slice(&0x0028u16.to_le_bytes());
-        buf.extend_from_slice(&0x0004u16.to_le_bytes());
-        buf.extend_from_slice(b"CS");
-        let mut pi_buf = pi.as_bytes().to_vec();
-        if !pi_buf.len().is_multiple_of(2) {
-            pi_buf.push(b' ');
-        }
-        buf.extend_from_slice(&(pi_buf.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&pi_buf);
+        // One codestream means one frame: the declared count is what the
+        // empty-BOT grouping is checked against.
+        wrap_j2k_split_frames(pi, codestream, parts, 1)
+    }
 
+    /// The same fixture with an explicit NumberOfFrames, so the empty-BOT
+    /// grouping is exercised against a count greater than one.
+    fn wrap_j2k_split_frames(pi: &str, codestream: &[u8], parts: usize, frames: u32) -> Vec<u8> {
         // Rows/Columns must match the codestream for the decode dims gate to
         // pass; read them from the codestream itself.
         let info = J2kDecoder::new(codestream)
@@ -1170,13 +1169,21 @@ mod tests {
             .clone();
         let rows = u16::try_from(info.dimensions.1).expect("test geometry fits u16");
         let cols = u16::try_from(info.dimensions.0).expect("test geometry fits u16");
-        for (elem, val) in [(0x0010u16, rows), (0x0011u16, cols)] {
-            buf.extend_from_slice(&0x0028u16.to_le_bytes());
-            buf.extend_from_slice(&elem.to_le_bytes());
-            buf.extend_from_slice(b"US");
-            buf.extend_from_slice(&2u16.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0u8; 128]);
+        buf.extend_from_slice(b"DICM");
+        crate::codec::append_explicit_le_element(&mut buf, (0x0028, 0x0002), &1u16.to_le_bytes());
+        crate::codec::append_explicit_le_element(&mut buf, (0x0028, 0x0004), pi.as_bytes());
+        crate::codec::append_explicit_le_element(&mut buf, (0x0028, 0x0010), &rows.to_le_bytes());
+        crate::codec::append_explicit_le_element(&mut buf, (0x0028, 0x0011), &cols.to_le_bytes());
+        // (0028,0008) IS - NumberOfFrames. The empty-BOT path groups the
+        // fragments against the DECLARED count, so a fixture without this
+        // element only ever exercises the single-frame join.
+        crate::codec::append_explicit_le_element(
+            &mut buf,
+            (0x0028, 0x0008),
+            frames.to_string().as_bytes(),
+        );
 
         // (7FE0,0010) OB, undefined length, empty BOT.
         buf.extend_from_slice(&0x7FE0u16.to_le_bytes());
@@ -1241,5 +1248,90 @@ mod tests {
 
         let pixels = Jpeg2000NativeLosslessCodec.decode(&dicom).expect("decode");
         assert_eq!(pixels.photometric_interpretation, "MONOCHROME1");
+    }
+
+    /// DecodedPixels is PLANAR: R plane, then G plane, then B plane. The j2k
+    /// engine writes one frame INTERLEAVED per pixel, so a colour frame
+    /// appended as-is put RGBRGB... into a buffer every consumer reads as
+    /// three whole-image planes. Distinct channel values make any reordering
+    /// visible; monochrome is unaffected because one component IS a plane.
+    #[test]
+    fn decode_colour_j2k_yields_whole_image_planes() {
+        let (w, h) = (3u32, 2u32);
+        let pixels = (w * h) as usize;
+        // Interleaved source, as the encoder takes it.
+        let mut data = Vec::with_capacity(pixels * 3);
+        for at in 0..pixels {
+            data.extend_from_slice(&[
+                10 + at as u8,  // R
+                100 + at as u8, // G
+                200 + at as u8, // B
+            ]);
+        }
+        let codestream = encode_j2k(&data, w, h, 3, 8, false);
+        let dicom = wrap_j2k("RGB", 3, &codestream);
+        let decoded = Jpeg2000NativeLosslessCodec.decode(&dicom).expect("decode");
+        assert_eq!(decoded.samples_per_pixel, 3);
+        assert_eq!(decoded.data.len(), pixels * 3);
+        let (r, rest) = decoded.data.split_at(pixels);
+        let (g, b) = rest.split_at(pixels);
+        assert_eq!(r, &[10, 11, 12, 13, 14, 15], "the red plane first");
+        assert_eq!(g, &[100, 101, 102, 103, 104, 105], "then green");
+        assert_eq!(b, &[200, 201, 202, 203, 204, 205], "then blue");
+    }
+
+    /// PS3.5 A.4: with an empty Basic Offset Table any frame may span
+    /// fragments, not only the last. Two codestreams where the FIRST arrives in
+    /// two Items must still decode as two frames.
+    #[test]
+    fn a_first_frame_split_across_fragments_with_an_empty_bot_decodes() {
+        let (w, h) = (4u32, 4u32);
+        let pixels = (w * h) as usize;
+        let cs_a = encode_j2k(&vec![0x11u8; pixels], w, h, 1, 8, false);
+        let cs_b = encode_j2k(&vec![0x22u8; pixels], w, h, 1, 8, false);
+        // Frame 0 arrives in TWO Items and frame 1 in one, with no offset
+        // table: only the codestream boundaries say where frame 0 ends. The
+        // previous rule gave frame 1 exactly one fragment and let frame 0 take
+        // the rest, so this shape was mis-grouped. PS3.5 A.4 pads an odd
+        // fragment to an even length and the pad joins the codestream, so the
+        // split point is even and away from the closing marker.
+        let half = ((cs_a.len() / 2) & !1).min(cs_a.len() - 4);
+        let fragments = [cs_a[..half].to_vec(), cs_a[half..].to_vec(), cs_b.clone()];
+        let pixeldata = crate::codec::build_encapsulated_pixeldata_multi(&fragments, 0)
+            .expect("multi-fragment pixel data");
+        let dicom = wrap_j2k_frames("MONOCHROME2", 1, h as u16, w as u16, 2, &pixeldata);
+        let decoded = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect("frame 0 split over two fragments");
+        let mut expected = vec![0x11u8; pixels];
+        expected.extend_from_slice(&vec![0x22u8; pixels]);
+        assert_eq!(decoded.data, expected, "frame 0 joined, frame 1 whole");
+    }
+
+    /// PS3.5 8.1.1 one BitsStored for the image: frames of different PRECISION
+    /// cannot be described together, even when both need two bytes.
+    #[test]
+    fn frames_with_different_precision_are_refused() {
+        let (w, h) = (4u32, 4u32);
+        let ten: Vec<u8> = (0..(w * h) as u16)
+            .flat_map(|v| (v & 0x3FF).to_le_bytes())
+            .collect();
+        let twelve: Vec<u8> = (0..(w * h) as u16)
+            .flat_map(|v| (v << 2).to_le_bytes())
+            .collect();
+        let cs_a = encode_j2k(&ten, w, h, 1, 10, false);
+        let cs_b = encode_j2k(&twelve, w, h, 1, 12, false);
+        let pixeldata =
+            crate::codec::build_encapsulated_pixeldata_multi(&[cs_a, cs_b], 1).expect("pixel data");
+        let dicom = wrap_j2k_frames("MONOCHROME2", 1, h as u16, w as u16, 2, &pixeldata);
+        let err = Jpeg2000NativeLosslessCodec.decode(&dicom).unwrap_err();
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "10-bit next to 12-bit is a conformance refusal, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("precision"),
+            "the reason names the precision: {err}"
+        );
     }
 }

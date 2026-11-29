@@ -2211,7 +2211,8 @@ fn sanitize_hidden_phi(meta: &InstanceMeta, coerce: &CoerceReport) -> bool {
 ///
 /// Explicit VR Little Endian uncompressed (1.2.840.10008.1.2.1) and every
 /// ENCAPSULATED syntax (JPEG baseline/extended/lossless, JPEG-LS, JPEG 2000,
-/// RLE, HTJ2K). The encapsulated ones keep all of their NON-pixel elements in
+/// RLE, HTJ2K, JPEG XL). The encapsulated ones keep all of their NON-pixel
+/// elements in
 /// Explicit VR LE - only the pixel data is wrapped in items - so a header
 /// attribute written that way is exactly what a reader expects. This is what
 /// makes the Weasis/RLE flow work: an RLE instance with an empty PatientID can
@@ -2248,6 +2249,9 @@ fn embeddable_transfer_syntax(meta: &InstanceMeta) -> bool {
             | "1.2.840.10008.1.2.4.201" // HTJ2K Lossless
             | "1.2.840.10008.1.2.4.202" // HTJ2K Lossless RPCL
             | "1.2.840.10008.1.2.4.203" // HTJ2K
+            | "1.2.840.10008.1.2.4.110" // JPEG XL Lossless
+            | "1.2.840.10008.1.2.4.111" // JPEG XL JPEG Recompression
+            | "1.2.840.10008.1.2.4.112" // JPEG XL
     )
 }
 
@@ -5630,5 +5634,48 @@ mod manifest_batch_tests {
             Some("DX"),
             "the single-modality accessor reads flushed studies too"
         );
+    }
+}
+
+#[cfg(test)]
+mod embeddable_ts_tests {
+    use super::embeddable_transfer_syntax;
+    use clarus_ports::dicom::InstanceMeta;
+
+    fn meta(ts: Option<&str>) -> InstanceMeta {
+        InstanceMeta {
+            transfer_syntax_uid: ts.map(|s| s.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// JPEG XL is Explicit VR LE encapsulated, so a generated PatientID/Name
+    /// may be spliced before PixelData - the same reasoning as the existing
+    /// compressed entries. Reverting the three arms turns this red.
+    #[test]
+    fn jxl_transfer_syntaxes_are_embeddable() {
+        for ts in [
+            "1.2.840.10008.1.2.4.110",
+            "1.2.840.10008.1.2.4.111",
+            "1.2.840.10008.1.2.4.112",
+        ] {
+            assert!(
+                embeddable_transfer_syntax(&meta(Some(ts))),
+                "{ts} must be embeddable"
+            );
+        }
+    }
+
+    /// The JXL arms are additive: Implicit VR LE, deflated explicit VR and an
+    /// absent syntax must stay refused.
+    #[test]
+    fn non_encapsulated_syntaxes_stay_refused() {
+        assert!(!embeddable_transfer_syntax(&meta(Some(
+            "1.2.840.10008.1.2"
+        ))));
+        assert!(!embeddable_transfer_syntax(&meta(Some(
+            "1.2.840.10008.1.2.1.99"
+        ))));
+        assert!(!embeddable_transfer_syntax(&meta(None)));
     }
 }

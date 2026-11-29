@@ -28,7 +28,7 @@ use super::{CodecError, DecodedPixels, DicomCodec, DicomMeta, ts_uid};
 // -- Shared helpers --------------------------------------------------------
 
 /// Extract the JPEG2000 codestream from a DICOM Encapsulated PixelData element.
-fn extract_codestream(data: &[u8]) -> Result<Vec<u8>, CodecError> {
+pub(crate) fn extract_codestream(data: &[u8]) -> Result<Vec<u8>, CodecError> {
     let pix_pos = find_tag_position(data, TAG_PIXEL_DATA)
         .ok_or_else(|| CodecError::DecodeFailed("PixelData (7FE0,0010) not found".into()))?;
 
@@ -130,7 +130,7 @@ fn extract_codestream(data: &[u8]) -> Result<Vec<u8>, CodecError> {
 /// A walk that adds `12 + 0xFFFFFFFF` for the sentinel leaves the buffer and
 /// finds nothing, which reads as "PixelData not found" for a file whose
 /// PixelData is a few hundred bytes further on.
-fn find_tag_position(data: &[u8], (target_g, target_e): (u16, u16)) -> Option<usize> {
+pub(crate) fn find_tag_position(data: &[u8], (target_g, target_e): (u16, u16)) -> Option<usize> {
     let mut pos = if data.len() >= 132 && &data[128..132] == b"DICM" {
         132
     } else {
@@ -211,7 +211,7 @@ fn find_tag_position(data: &[u8], (target_g, target_e): (u16, u16)) -> Option<us
 /// DICOM attribute), so the interpretation must survive the decode. Reporting a
 /// MONOCHROME1 source as MONOCHROME2 inverted the display polarity for every
 /// consumer that trusted the returned value.
-fn photometric_interpretation_of(data: &[u8]) -> Option<String> {
+pub(crate) fn photometric_interpretation_of(data: &[u8]) -> Option<String> {
     let pos = find_tag_position(data, super::TAG_PHOTOMETRIC_INTERPRETATION)?;
     let value = super::vr_widths::explicit_value(data, pos + 4, false)?;
     let end = value.start.checked_add(value.len)?;
@@ -229,7 +229,7 @@ fn photometric_interpretation_of(data: &[u8]) -> Option<String> {
 /// Returns 1 when the tag is absent or unreadable (the default assumed by
 /// `extract_frame`; PS3.3 requires SPP=1 for monochrome, so the permissive
 /// default never wrongly refuses a legal monochrome instance).
-fn samples_per_pixel_of(data: &[u8]) -> u16 {
+pub(crate) fn samples_per_pixel_of(data: &[u8]) -> u16 {
     let Some(pos) = find_tag_position(data, super::TAG_SAMPLES_PER_PIXEL) else {
         return 1;
     };

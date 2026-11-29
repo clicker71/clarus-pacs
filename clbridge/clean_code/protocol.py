@@ -137,6 +137,10 @@ IMAGE_TS_INCOMING = [
     "1.2.840.10008.1.2.4.201",  # 4.201 HTJ2K Lossless (server decodes)
     "1.2.840.10008.1.2.4.202",  # 4.202 HTJ2K Lossless RPCL (server decodes)
     "1.2.840.10008.1.2.4.203",  # 4.203 HTJ2K Lossy (server decodes)
+    # JPEG XL (server stores+serves as-is)
+    "1.2.840.10008.1.2.4.110",  # 4.110 JPEG XL Lossless
+    "1.2.840.10008.1.2.4.111",  # 4.111 JPEG XL JPEG Recompression
+    "1.2.840.10008.1.2.4.112",  # 4.112 JPEG XL
 ]
 
 

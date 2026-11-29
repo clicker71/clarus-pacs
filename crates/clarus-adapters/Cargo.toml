@@ -72,6 +72,16 @@ jpegls = { package = "pure_jpegls", version = "2", optional = true }
 # 0.10 pulls j2k-native itself.
 j2k = { version = "0.10", optional = true }
 
+# JPEG XL decode (ISO/IEC 18181) - decode-only via jxl-oxide.
+# jxl-oxide is pure Rust and was already RESOLVED in Cargo.lock as an optional
+# dependency of dicom-transfer-syntax-registry (used by cltranscode, feature
+# OFF), so enabling it here resolves 0 new crates. default-features=false drops
+# the rayon thread pool (the WADO decode runs inside the already-bounded
+# TranscodePool permit, single-threaded). The three JXL transfer syntaxes
+# (.110/.111/.112) share the one decode path: jxl-oxide renders VarDCT,
+# Modular and JPEG-recompression codestreams through the same JxlImage entry.
+jxl-oxide = { version = "0.12", optional = true, default-features = false }
+
 # png is no longer a dependency (1310): the /rendered route's RGB8/Gray8
 # preview encoder is the local `src/png.rs` module - stored DEFLATE blocks,
 # no compression and no decoder, so the crate had no remaining reason to link
@@ -127,7 +137,7 @@ s3 = ["reqwest", "dep:sha2", "dep:bytes"]
 # (dep:jpegls below) - NOT always-on.
 transcode = [
     "j2k",
-    "dep:jpeg-decoder", "dep:jpegls",
+    "dep:jpeg-decoder", "dep:jpegls", "dep:jxl-oxide",
 ]
 
 

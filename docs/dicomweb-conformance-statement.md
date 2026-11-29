@@ -643,9 +643,13 @@ the instance remains retrievable in its stored transfer syntax. Signed
 codestream samples are preserved bit-exactly; the output carries the
 `PixelRepresentation` (0028,0103) of the stored instance.
 
-**Not supported:** JPIP, JPX, JPEG XL, MPEG/HEVC, Deflated Explicit VR
-LE. Such instances are stored and served as-is; a transcode request for
-them returns `406`. High-Throughput JPEG 2000 (4.201-4.203) is
+**Not supported:** JPIP, JPX, MPEG/HEVC, Deflated Explicit VR LE.
+Such instances are stored and served as-is; a transcode request for
+them returns `406`. JPEG XL (`.110/.111/.112`) is accepted at STOW,
+stored as-is and served as-is with `image/jxl` and the mandatory
+`transfer-syntax=` parameter; in this build it is decode-only (decoded
+for rendering and for transcode to other targets, but never produced as
+an encode target). High-Throughput JPEG 2000 (4.201-4.203) is
 decode-only: accepted and served as-is, decoded for rendering and for
 transcode to other targets, but never produced as an encode target.
 
@@ -942,8 +946,11 @@ or PNG, and multi-frame instances 406 (frames are served natively via
 **13.14 HTJ2K and exotic transfer syntaxes** - High-Throughput JPEG 2000
 (4.201-4.203) is stored and served as-is and is decoded for transcode to
 other targets (decode-only, see 9.1); only a request to encode into HTJ2K
-returns `406`. JPIP, JPX, JPEG XL, MPEG/HEVC and other non-listed syntaxes
-are stored and served as-is; transcode requests for them return `406`.
+returns `406`. JPEG XL (`.110/.111/.112`) is accepted at STOW, stored
+as-is, served as-is with `image/jxl` and the mandatory `transfer-syntax=`
+parameter, and decoded (decode-only) in the `transcode` build. JPIP, JPX,
+MPEG/HEVC and other non-listed syntaxes are stored and served as-is;
+transcode requests for them return `406`.
 
 **13.15 STOW exact duplicates** - deliberately `200` (idempotent), see 2.1.
 

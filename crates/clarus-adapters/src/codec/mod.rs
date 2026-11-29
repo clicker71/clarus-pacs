@@ -58,6 +58,10 @@ pub mod jpeg2000_native;
 #[cfg(feature = "transcode")]
 pub mod jpegls;
 
+// JPEG XL codec (decode-only via jxl-oxide) - gated behind `transcode`.
+#[cfg(feature = "transcode")]
+pub mod jxl;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -116,6 +120,12 @@ pub mod ts_uid {
     pub const HTJ2K_LOSSLESS_RPCL: &str = "1.2.840.10008.1.2.4.202";
     /// HTJ2K Lossy (`HTJ2K`). Decode-only.
     pub const HTJ2K_LOSSY: &str = "1.2.840.10008.1.2.4.203";
+    /// JPEG XL Lossless (PS3.6 keyword `JPEGXLLossless`). Decode-only.
+    pub const JXL_LOSSLESS: &str = "1.2.840.10008.1.2.4.110";
+    /// JPEG XL JPEG Recompression (PS3.6 keyword `JPEGXLJPEGRecompression`). Decode-only.
+    pub const JXL_JPEG_RECOMPRESSION: &str = "1.2.840.10008.1.2.4.111";
+    /// JPEG XL (`JPEGXL`). Decode-only.
+    pub const JXL: &str = "1.2.840.10008.1.2.4.112";
 }
 
 // ===========================================================================
@@ -781,6 +791,15 @@ impl Default for CodecRegistry {
             registry.register(Box::new(jpeg2000_native::Htj2kLosslessCodec));
             registry.register(Box::new(jpeg2000_native::Htj2kLosslessRpclCodec));
             registry.register(Box::new(jpeg2000_native::Htj2kLossyCodec));
+
+            // JPEG XL (decode-only via jxl-oxide). .110 Lossless, .111 JPEG
+            // Recompression, .112 Lossy VarDCT. One decode path serves all
+            // three: jxl-oxide renders VarDCT, Modular and JPEG-recompression
+            // codestreams through the same JxlImage entry point. Decode-only
+            // because no JPEG XL encoder exists in this build.
+            registry.register(Box::new(jxl::JxlLosslessCodec));
+            registry.register(Box::new(jxl::JxlJpegRecompressionCodec));
+            registry.register(Box::new(jxl::JxlCodec));
         }
         registry
     }

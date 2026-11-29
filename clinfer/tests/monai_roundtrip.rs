@@ -231,6 +231,9 @@ impl Daemon {
         let child = Command::new(python)
             .arg(config.path().join("monai_worker.py"))
             .current_dir(config.path())
+            // Pinned to the dependency-free stub: an ambient variable on the
+            // test host must not select a torch adapter this gate cannot run.
+            .env("SEGMENTER_MODULE", "monai_bundle_stub")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -241,13 +244,18 @@ impl Daemon {
         daemon
     }
 
-    /// Wait for the daemon's own ready marker. Reported as a panic naming
-    /// the reason, so a demo that cannot start says why instead of hanging.
+    /// Wait for the daemon's own ready marker.
+    ///
+    /// The two platforms publish different things: Windows writes the bound
+    /// port (the client must know which port the OS handed out), Unix creates
+    /// the filesystem socket the client connects. Waiting for the Windows file
+    /// on Unix hung until the timeout against a daemon that was listening.
     fn wait_until_listening(&mut self) {
         let started = Instant::now();
         let port_file = self.config.path().join("monai_worker.port");
+        let socket_file = self.config.path().join("monai_worker.sock");
         loop {
-            if port_file.is_file() {
+            if cfg!(windows) && port_file.is_file() {
                 let port = std::fs::read_to_string(&port_file).expect("published port");
                 // The client reads the port from beside its own file, so the
                 // number is copied into the client's directory: a client and
@@ -257,8 +265,11 @@ impl Daemon {
                     .expect("client port copy");
                 return;
             }
+            if !cfg!(windows) && socket_file.exists() {
+                return;
+            }
             if started.elapsed() > Duration::from_secs(60) {
-                panic!("the daemon did not publish a port within 60 s");
+                panic!("the daemon did not become reachable within 60 s");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -405,4 +416,282 @@ fn value_after(source: &str, name: &str) -> f64 {
     literal
         .parse()
         .unwrap_or_else(|_| panic!("{name} is a number, got {literal:?}"))
+}
+
+// ---------------------------------------------------------------------------
+// Geometry, index and framing gates (run the daemon's own Python)
+// ---------------------------------------------------------------------------
+
+/// Run a Python snippet in the demo directory and return `(exit ok, output)`.
+///
+/// The gates below exercise the daemon's pure helpers (sort, affine, packing,
+/// line buffering) through the module the daemon itself imports, so they test
+/// the shipped code rather than a re-implementation of it in the harness.
+fn python_snippet(python: &Path, body: &str) -> (bool, String) {
+    let output = Command::new(python)
+        .args(["-c", body])
+        .current_dir(demo())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("python runs");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.success(), text)
+}
+
+/// The gate snippet's prologue: the daemon module, a manifest reader, and a
+/// helper that copies `study_ok` into a scratch directory with `edit()` applied
+/// to each frame before it is written.
+const PROLOGUE: &str = r#"
+import json, pathlib, shutil, sys, tempfile
+sys.path.insert(0, '.')
+import monai_worker
+
+def staged(edit=None):
+    root = pathlib.Path(tempfile.mkdtemp(prefix='monai-gate-'))
+    source = pathlib.Path('fixtures/study_ok')
+    shutil.copytree(source, root, dirs_exist_ok=True)
+    document = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+    if edit:
+        for frame in document['frames']:
+            edit(frame)
+    (root / 'manifest.json').write_text(json.dumps(document), encoding='utf-8')
+    return root, document
+
+def expect_refusal(fn, needle):
+    try:
+        fn()
+    except monai_worker.TaskError as error:
+        assert needle in str(error), f'expected {needle!r} in {error!r}'
+        return
+    raise AssertionError(f'the task was accepted; {needle!r} was not enforced')
+"#;
+
+/// A1: every slice must lie ON the line fitted through the stack. A slice
+/// shifted sideways keeps its projection onto the normal, so the projection
+/// alone cannot see it and the affine would drop the offset.
+#[test]
+fn a_slice_off_the_volume_normal_is_refused() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+root, document = staged()
+root2 = root
+
+def shifted():
+    manifest = monai_worker.read_manifest(root2)
+    frames = manifest['frames']
+    # 5 mm sideways: 50000x the tolerance, far inside the projection check.
+    frames[1]['position'] = [frames[1]['position'][0] + 5.0, frames[1]['position'][1], frames[1]['position'][2]]
+    monai_worker.plan_volume(frames)
+
+expect_refusal(shifted, 'off the volume normal')
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(ok, "a sideways-shifted slice must be refused, got: {text}");
+}
+
+/// A2: the affine's columns follow the ARRAY axes `build_volume` returns,
+/// `(z, rows, columns)`. Column 0 is therefore the slice normal at the slice
+/// step; putting the normal anywhere else shears the volume one way per slice.
+#[test]
+fn the_affine_slice_column_is_the_normal() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+root, _ = staged()
+manifest = monai_worker.read_manifest(root)
+ordered, spacing_z = monai_worker.plan_volume(manifest['frames'])
+_index, _file, position, orientation, spacing = ordered[0]
+affine = monai_worker.volume_affine(position, orientation, spacing, spacing_z)
+axis = monai_worker.normal(orientation)
+moved = [affine[r][0] for r in range(3)]
+assert all(abs(moved[r] - axis[r] * spacing_z) <= 1e-9 for r in range(3)), (moved, axis, spacing_z)
+# The in-plane columns must not be the normal: a stack that only moves along z
+# would otherwise be indistinguishable from one sheared in-plane.
+assert abs(affine[2][0]) > 1e-9, 'the slice column carries the normal'
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(ok, "the z column must be normal * spacing_z, got: {text}");
+}
+
+/// A4: the mask array is indexed by z RANK while `seg.files[].frame` names the
+/// SOURCE frame. With `study_ok`'s manifest order (z ranks are manifest frames
+/// 3, 1, 2) a lost index attaches every mask to the wrong image.
+///
+/// The check is on CONTENT, not on names: the stub's mask depends on that
+/// slice's own pixel values, so the bytes a declared file holds must be the
+/// bytes of the slice that frame's OWN position sorts to. A swapped rank puts
+/// another slice's mask in the file while every name stays plausible.
+#[test]
+fn masks_are_written_for_their_source_frames_not_their_z_rank() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+root, document = staged()
+monai_worker.run_task(root, lambda: None)
+result = json.loads((root / 'result.json').read_text(encoding='utf-8'))
+declared = {{entry['frame']: entry['file'] for entry in result['seg']['files']}}
+assert sorted(declared) == sorted(frame['index'] for frame in document['frames']), declared
+
+manifest = monai_worker.read_manifest(root)
+ordered, spacing_z = monai_worker.plan_volume(manifest['frames'])
+ranks = [entry[0] for entry in ordered]
+assert ranks != sorted(ranks), f'the fixture must not already be in z order: {{ranks}}'
+
+# The expected mask of each SOURCE frame, computed from that frame's own slice.
+volume, _affine = monai_worker.build_volume(root, manifest, numpy)
+segmenter = monai_worker.segmenter()
+expected = segmenter.segment(volume, None)
+for rank, (frame_index, _file, _pos, _ori, _spacing) in enumerate(ordered):
+    got = (root / declared[frame_index]).read_bytes()
+    want = monai_worker.pack_mask(expected[rank], numpy)
+    assert got == want, (
+        f'frame {{frame_index}} (z rank {{rank}}) was given a mask of '
+        f'{{len(got)}} bytes that is not this slice\'s own mask'
+    )
+print('ranks', ranks, 'files', declared)
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "masks must carry their source frame's own slice, got: {text}"
+    );
+}
+
+/// A3/B3: the packing order, asserted against a literal rather than against
+/// the daemon's own output. A big-endian pack writes 0x80 for a pixel at
+/// column 0 and reverses every byte of every mask.
+#[test]
+fn masks_are_packed_lsb_first() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+row = numpy.array([[1, 0, 0, 0, 0, 0, 0, 0]], dtype=numpy.uint8)
+packed = monai_worker.pack_mask(row, numpy)
+assert packed == b'\x01', f'PS3.5 8.1 / CP 1132: column 0 is the least significant bit, got {{packed!r}}'
+last = numpy.array([[0, 0, 0, 0, 0, 0, 0, 1]], dtype=numpy.uint8)
+assert monai_worker.pack_mask(last, numpy) == b'\x80', 'column 7 is the most significant bit'
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(ok, "pack_mask must be LSB-first, got: {text}");
+}
+
+/// A5: a client that sends WORKDIR and its first KEEPALIVE in ONE write is a
+/// valid request. Rejecting the leftover bytes refused a task the protocol
+/// allows, and the client's first keepalive can arrive exactly that way.
+#[test]
+fn a_keepalive_buffered_behind_the_work_directory_is_accepted() {
+    let Some(python) = interpreter() else { return };
+    let daemon = Daemon::start(&python);
+    let workdir = Scratch::new("buffered-keepalive");
+    stage("study_ok", workdir.path());
+
+    // One write, two lines, against the daemon's own socket.
+    let body = format!(
+        r#"
+import os, pathlib, socket, sys
+sys.path.insert(0, '.')
+import monai_worker
+workdir = {workdir:?}
+if os.name != 'nt':
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(120.0)
+    sock.connect(str(pathlib.Path('monai_worker.sock')))
+else:
+    port = int(pathlib.Path('monai_worker.port').read_text(encoding='utf-8').strip())
+    sock = socket.create_connection(('127.0.0.1', port), timeout=120.0)
+sock.sendall(b'WORKDIR ' + os.fsencode(workdir) + b'\nKEEPALIVE\n')
+reply = b''
+while not reply.endswith(b'\n'):
+    chunk = sock.recv(4096)
+    if not chunk:
+        break
+    reply += chunk
+sock.close()
+line = reply.decode('utf-8', 'replace').strip()
+assert line == 'OK', f'expected OK for a coalesced request, got {{line!r}}'
+print('ok')
+"#,
+        workdir = workdir.path().to_string_lossy()
+    );
+    let (ok, text) = python_snippet_in(&python, daemon.config.path(), &body);
+    assert!(
+        ok,
+        "a coalesced WORKDIR + KEEPALIVE must be served, got: {text}"
+    );
+}
+
+/// A6: a `worker.conf` that exists but cannot be used is a NON-ZERO exit.
+/// Falling back to the default reached a different daemon and reported the
+/// study done against an endpoint the operator did not choose.
+#[test]
+fn a_broken_worker_config_is_a_non_zero_exit() {
+    let Some(python) = interpreter() else { return };
+    if !cfg!(windows) {
+        // `worker.conf` only steers the Windows TCP transport; on Unix the
+        // filesystem socket is the address and there is nothing to misread.
+        println!("skipped: worker.conf does not select the Unix transport");
+        return;
+    }
+    let scratch = Scratch::new("broken-config");
+    std::fs::copy(
+        demo().join("worker_client.py"),
+        scratch.path().join("worker_client.py"),
+    )
+    .expect("client copy");
+    std::fs::write(scratch.path().join("worker.conf"), "{not json\n").expect("worker config");
+    let output = Command::new(&python)
+        .arg(scratch.path().join("worker_client.py"))
+        .arg(scratch.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("client runs");
+    assert!(
+        !output.status.success(),
+        "a malformed worker.conf must not fall back to the default endpoint"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("worker.conf"),
+        "the refusal names the file, got: {stderr}"
+    );
+    // A non-zero exit alone is not enough: falling back to the default
+    // endpoint also ends non-zero here, because nothing listens on it. The
+    // refusal has to be reported as a CONFIGURATION error (exit 7) rather than
+    // a connection failure (exit 3), which is what tells the operator the file
+    // is wrong instead of the daemon being down.
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "a malformed worker.conf must be a configuration error, not a connect failure"
+    );
+}
+
+/// Run a Python snippet with `dir` as the working directory.
+fn python_snippet_in(python: &Path, dir: &Path, body: &str) -> (bool, String) {
+    let output = Command::new(python)
+        .args(["-c", body])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("python runs");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.success(), text)
 }

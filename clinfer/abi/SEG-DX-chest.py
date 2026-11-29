@@ -161,7 +161,7 @@ def pack_masks(segments, frame):
     packed = []
     for number in range(1, len(CLASSES) + 1):
         plane = (segments == number).astype(np.uint8)
-        packed.append(np.packbits(plane, axis=1).tobytes())
+        packed.append(np.packbits(plane, axis=1, bitorder="little").tobytes())
     return packed
 
 

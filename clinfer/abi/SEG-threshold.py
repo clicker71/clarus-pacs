@@ -8,9 +8,11 @@ job is to prove the runtime is model-agnostic - a filter and a network
 reach the same `seg` schema key with no transport difference.
 
 The mask is packed with numpy.packbits, which pads each row to a byte
-boundary. That is exactly the layout PS3.3 C.8.20.2 requires for a
-Bits Allocated 1 segmentation, so clinfer copies the bytes into Pixel Data
-without touching them.
+boundary. PS3.5 8.1 (CP 1132) fixes the bit order inside a byte: the FIRST
+pixel is the LEAST significant bit, which is `bitorder="little"` - the
+default packs MSB-first and would reverse every byte of every row. clinfer
+copies the bytes into Pixel Data without touching them, so this packing is
+the only place the order is decided.
 
 Run by hand from the work directory, which is also how clinfer runs it:
 
@@ -71,7 +73,7 @@ def process_batch(workdir):
 
         # One mask, one bit per pixel, packed along each row.
         mask = (image > threshold).astype(np.uint8)
-        packed = np.packbits(mask, axis=1)
+        packed = np.packbits(mask, axis=1, bitorder="little")
 
         # The mask is a new file, never the frame itself: a derived object
         # may not overwrite the input the run was given.

@@ -38,7 +38,33 @@ def run(fixture):
         shutil.rmtree(scratch)
 
 
+def assert_bit_order(numpy):
+    """Pin the mask packing order with a pattern that has no symmetry.
+
+    The golden is produced BY `pack_mask`, so a reversed bit order is invisible
+    to the roundtrip test: both sides move together and the document still
+    parses. The convention has to be asserted against a literal. PS3.5 8.1 /
+    CP 1132 puts the FIRST pixel in the LEAST significant bit, so a lone pixel
+    at column 0 is 0x01; MSB-first (numpy's default) writes 0x80.
+    """
+    row = numpy.array([[1, 0, 0, 0, 0, 0, 0, 0]], dtype=numpy.uint8)
+    packed = monai_worker.pack_mask(row, numpy)
+    if packed != b"\x01":
+        raise AssertionError(
+            f"pack_mask must be LSB-first (PS3.5 8.1 / CP 1132): a pixel at column 0 is "
+            f"0x01, got {packed!r}"
+        )
+    # The mirror case: the LAST pixel of the byte is the most significant bit.
+    last = numpy.array([[0, 0, 0, 0, 0, 0, 0, 1]], dtype=numpy.uint8)
+    if monai_worker.pack_mask(last, numpy) != b"\x80":
+        raise AssertionError("pack_mask must put column 7 in the most significant bit")
+    print("pack_mask is LSB-first (0x01 for column 0, 0x80 for column 7)")
+
+
 def main():
+    import numpy  # noqa: PLC0415 - the demo's own numpy, imported where it is needed
+
+    assert_bit_order(numpy)
     ok = run(HERE / "fixtures" / "study_ok")
     golden = HERE / "fixtures" / "result.seg.json"
     golden.write_text(json.dumps(ok, indent=2) + "\n", encoding="utf-8", newline="\n")

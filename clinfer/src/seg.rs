@@ -28,11 +28,14 @@
 //!
 //! # Why the masks are copied rather than packed here
 //!
-//! Bits Allocated 1 means the pixel data is bit-packed, and the layout the
-//! standard requires (PS3.3 C.8.20.2: rows padded to byte boundaries, bit k
-//! of a byte is pixel k) is exactly what `numpy.packbits(axis=1)` produces
-//! for a 2-D mask. So the processor writes the packed bytes and this writer
-//! copies them VERBATIM into the Pixel Data element.
+//! Bits Allocated 1 means the pixel data is bit-packed. PS3.5 8.1 (CP 1132)
+//! fixes the order: within a byte the FIRST pixel is the LEAST significant
+//! bit, and each row is padded to a byte boundary (PS3.3 C.8.20.2). That is
+//! `numpy.packbits(mask, axis=1, bitorder="little")` - NOT the default
+//! `bitorder="big"`, which puts pixel k in bit 7-k and produces a mask whose
+//! bits are reversed within every byte. So the processor writes the packed
+//! bytes, this writer copies them VERBATIM into the Pixel Data element, and
+//! the packing order is the processor's single point of responsibility.
 //!
 //! That is a deliberate choice over unpacking and repacking in Rust: it
 //! keeps the payload a single memcpy, it removes any chance of this writer
@@ -45,7 +48,8 @@
 //! One bit plane is `rows * ceil(cols / 8)` bytes: rows are padded to byte
 //! boundaries, so a width that is not a multiple of 8 costs a whole extra
 //! byte on every row rather than a fraction of one across the frame. That
-//! is exactly what `numpy.packbits(..., axis=1)` produces for a 2-D mask.
+//! padding is the same row-major packing the processors produce; only the
+//! bit order inside each byte is theirs to get wrong.
 //!
 //! A written frame is exactly one plane ([`plane_bytes`]); an ABI mask
 //! FILE is `segments.len() * plane_bytes` ([`frame_bytes`]), one plane per

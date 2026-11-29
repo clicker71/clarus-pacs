@@ -28,6 +28,13 @@ before the reply, or `ERROR` is a non-zero exit, which clinfer turns into
 `external processor failed (exit N)`. The daemon's own words go to stderr,
 where clinfer already forwards them with the model's prefix.
 
+Transport. Unix connects the daemon's filesystem socket (`monai_worker.sock`
+beside this file), whose 0600 permissions are the access control; Windows
+connects loopback TCP, where the port comes from `worker.conf` (or the
+documented default when that file is absent). A `worker.conf` that EXISTS but
+cannot be read, parsed or completed is exit 7 - never a silent fallback, which
+would report a study done against an endpoint the operator did not choose.
+
 No environment: clinfer clears the child's environment (abi/README.md 2), so
 the address comes from `worker.conf` beside this file.
 
@@ -48,6 +55,11 @@ DEFAULT_HOST = "127.0.0.1"
 # service on the same station would look like a daemon that never answers.
 DEFAULT_PORT = 8757
 
+# The daemon's filesystem socket on Unix. `listen()` binds exactly this path
+# beside the daemon's own file, so the client must look for it there: a client
+# that always dialled TCP got ECONNREFUSED against a perfectly healthy daemon.
+SOCKET_NAME = "monai_worker.sock"
+
 # Seconds between keepalives. The daemon aborts a task whose client has been
 # silent for longer than this, so the two numbers have to agree; a unit test
 # in tests/monai_roundtrip.rs pins them against each other.
@@ -61,36 +73,64 @@ REPLY_TIMEOUT_SECS = 3600.0
 
 
 def load_address():
-    """Return `(host, port)`, preferring `worker.conf` beside this file."""
+    """Return `("unix", path)` or `("tcp", (host, port))`.
+
+    The default applies ONLY when `worker.conf` is absent. A config that exists
+    but cannot be read, parsed or completed is fatal to the caller: falling
+    back would contact a different daemon than the operator configured, and the
+    study would be reported as done against an endpoint nobody chose.
+    """
+    if os.name != "nt":
+        return ("unix", pathlib.Path(__file__).with_name(SOCKET_NAME))
     config = pathlib.Path(__file__).with_name("worker.conf")
-    address = (DEFAULT_HOST, DEFAULT_PORT)
     if not config.is_file():
-        return address
+        return ("tcp", (DEFAULT_HOST, DEFAULT_PORT))
     try:
         settings = json.loads(config.read_text(encoding="utf-8"))
-        host = str(settings.get("host", address[0]))
-        port = int(settings.get("port", address[1]))
+        host = str(settings.get("host", DEFAULT_HOST))
+        port = int(settings.get("port", DEFAULT_PORT))
         if port == 0:
             # Port 0 asks the daemon which port it took. The daemon writes the
             # number into `monai_worker.port` beside this file, so the two
             # processes agree without either one guessing.
             published = pathlib.Path(__file__).with_name("monai_worker.port")
             port = int(published.read_text(encoding="utf-8").strip())
-        return (host, port)
+        return ("tcp", (host, port))
     except (OSError, ValueError) as error:
-        # A config that cannot be read is reported by the caller's own
-        # connect failure; falling back to the default here would reach a
-        # different daemon than the operator configured.
-        print(f"worker_client: {config}: {error}", file=sys.stderr)
-        return address
+        raise ConfigError(f"{config}: {error}") from None
+
+
+class ConfigError(Exception):
+    """A configuration that exists but cannot be used."""
+
+
+def connect(address):
+    """Open the connection to the daemon for the address `load_address` gave."""
+    family, where = address
+    if family == "unix":
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(30.0)
+        sock.connect(str(where))
+        return sock
+    return socket.create_connection(where, timeout=30.0)
+
+
+def describe(address):
+    """The endpoint, for a message an operator can act on."""
+    family, where = address
+    return str(where) if family == "unix" else f"{where[0]}:{where[1]}"
 
 
 def run(workdir):
-    host, port = load_address()
     try:
-        sock = socket.create_connection((host, port), timeout=30.0)
+        address = load_address()
+    except ConfigError as error:
+        print(f"worker_client: {error}", file=sys.stderr)
+        return 7
+    try:
+        sock = connect(address)
     except OSError as error:
-        print(f"worker_client: cannot reach the daemon at {host}:{port}: {error}", file=sys.stderr)
+        print(f"worker_client: cannot reach the daemon at {describe(address)}: {error}", file=sys.stderr)
         return 3
     try:
         sock.sendall(b"WORKDIR " + os.fsencode(workdir) + b"\n")

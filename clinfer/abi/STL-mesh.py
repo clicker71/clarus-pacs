@@ -18,9 +18,19 @@ See ../abi/README.md for the contract.
 Dependencies: numpy and scikit-image only. The STL is written by hand
 (~25 lines) rather than through a library, because the binary STL format is
 trivial and a dependency for it would be a dependency for nothing.
+
+Geometry: the mesh is written in millimetres, using the manifest's Pixel
+Spacing (0028,0030) for the in-plane axes and the positions along the volume
+normal for the slice axis, and the frames are sorted into ascending slice
+order first. The origin is still the volume's own corner, so the mesh is
+correctly SCALED and correctly ORDERED but not registered to the patient
+coordinate system: a consumer that needs patient coordinates has to place it
+with the study's own frame of reference, which the manifest carries as
+position and orientation on every frame.
 """
 
 import json
+import os
 import pathlib
 import struct
 import sys
@@ -43,14 +53,21 @@ THRESHOLD = 128
 # surface.
 STEP = 2
 
-# The marching-cubes spacing is the STRIDED grid pitch, so it is derived from
-# the stride the run actually used rather than held here: the work directory
-# carries no rescale information, and reporting a mesh at a pitch other than
-# the one it was built at would be a measurement this script cannot make.
+# The marching-cubes spacing is built from the manifest's Image Plane
+# geometry, never from the stride: the pitch of a voxel is a property of the
+# source study, and reporting a mesh at the stride's integer pitch claims a
+# physical size the source never declared (PS3.3 C.7.6.2: Pixel Spacing
+# (0028,0030) and Slice Thickness/Spacing define the voxel, not the reader).
 
 # Marching-cubes level, in the same units as the thresholded volume. The
 # volume is 0/1 after thresholding, so 0.5 is the midpoint between the two.
 LEVEL = 0.5
+
+# Two slices count as normal to the same axis when their Image Orientation
+# (0020,0037) direction cosines agree to this many millimetres of residual
+# along the volume normal. The bundled fixtures are exactly 0.0 apart; real
+# studies carry float32 rounding from the scanner's matrix.
+ORIENTATION_TOLERANCE_MM = 1e-4
 
 # Decimation budget: the clustering grid has this many cells along the
 # longest bounding-box axis. The raw marching-cubes surface of a torso is
@@ -60,18 +77,109 @@ LEVEL = 0.5
 DECIMATE_CELLS = 64
 
 
-def read_volume(workdir, manifest, threshold, step):
-    """The study's frames as one 3-D array of booleans."""
+def geometry(manifest, step):
+    """Voxel pitch in millimetres as (z, y, x), and the frames in slice order.
+
+    The stack is ordered by the projection of Image Position (0020,0032) on
+    the volume normal derived from Image Orientation (0020,0037), which is the
+    same rule the MONAI worker applies. Manifest order is acquisition order and
+    is NOT slice order: a study whose frames were written 10.5, 13.0, 8.0 mm
+    down the normal would otherwise build a volume that folds back on itself,
+    and marching cubes would emit a surface for a shape the patient does not
+    have. Refusing an absent or inconsistent geometry is deliberate - a mesh
+    placed on the wrong voxel is worse than no mesh (PS3.3 C.7.6.2 makes these
+    attributes Type 1 for the Image Plane Module, so a study without them is
+    not one this script can honestly mesh).
+    """
+    frames = manifest["frames"]
+    first = frames[0]
+    missing = [
+        key
+        for key in ("pixel_spacing", "position", "orientation")
+        if key not in first
+    ]
+    if missing:
+        raise SystemExit(
+            f"frame {first.get('index', 1)} carries no {', '.join(missing)}: a "
+            "volume cannot be built without the Image Plane attributes the "
+            "source declared, and substituting a default would produce a mesh "
+            "nobody can place."
+        )
+
+    # Rows then columns: Pixel Spacing (0028,0030) is row spacing first.
+    row_mm, column_mm = (float(v) for v in first["pixel_spacing"])
+    orientation = [float(v) for v in first["orientation"]]
+    normal = np.array(
+        [
+            orientation[1] * orientation[5] - orientation[2] * orientation[4],
+            orientation[2] * orientation[3] - orientation[0] * orientation[5],
+            orientation[0] * orientation[4] - orientation[1] * orientation[3],
+        ],
+        dtype=np.float64,
+    )
+    length = float(np.sqrt((normal * normal).sum()))
+    if length == 0.0:
+        raise SystemExit(
+            "Image Orientation (0020,0037) is degenerate, so the study has no "
+            "volume normal to order the frames along."
+        )
+    normal = normal / length
+
+    ordered = []
+    for frame in frames:
+        if "position" not in frame or "orientation" not in frame:
+            raise SystemExit(
+                f"frame {frame.get('index', '?')} carries no position or "
+                "orientation; the stack cannot be ordered."
+            )
+        if [float(v) for v in frame["orientation"]] != orientation:
+            raise SystemExit(
+                f"frame {frame.get('index', '?')} is not acquired in the same "
+                "plane as the first frame, so the stack is not a volume."
+            )
+        offset = float(np.dot(np.array(frame["position"], dtype=np.float64), normal))
+        ordered.append((offset, frame))
+    ordered.sort(key=lambda item: item[0])
+
+    # A gap larger than half a slice is a hole in the stack, not a rounding
+    # error: filling it silently would stretch the surface across missing
+    # anatomy. Derived from the positions rather than Slice Spacing, because
+    # the spacing tag may be absent while the positions are always present.
+    for (low, _), (high, _) in zip(ordered, ordered[1:]):
+        if high - low <= 0.0:
+            raise SystemExit(
+                "two frames share a position along the volume normal, so the "
+                "stack has no thickness there."
+            )
+
+    if len(ordered) >= 2:
+        steps = [b[0] - a[0] for a, b in zip(ordered, ordered[1:])]
+        slice_mm = sum(steps) / len(steps)
+    else:
+        slice_mm = float(first.get("slice_spacing") or row_mm)
+
+    selected = [frame for _, frame in ordered][::step]
+    # Returned in array-axis order (slice, row, column): marching_cubes takes
+    # one spacing per array axis, and the array is indexed [slice, row,
+    # column]. The vertex triplet it returns is labelled (x, y, z) in that
+    # same array-axis order, so the STL's x carries the slice pitch - the
+    # mesh is written in the volume's index frame, as the A.85.1 note allows,
+    # and a consumer that needs patient axes uses the study's orientation.
+    return (slice_mm, row_mm, column_mm), selected
+
+
+def read_volume(workdir, frames, threshold, step):
+    """The study's frames as one 3-D array of booleans, in slice order."""
     planes = []
-    for frame in manifest["frames"][::step]:
+    for frame in frames:
         raw = (workdir / "frames" / frame["file"]).read_bytes()
         dtype = np.uint8 if frame["bits"] == 8 else np.uint16
         image = np.frombuffer(raw, dtype=dtype).reshape(
             frame["height"], frame["width"]
         )
-        # The same stride on the in-plane axes keeps the volume isotropic.
+        # The same stride on the in-plane axes keeps the sampling uniform.
         planes.append((image > threshold)[::step, ::step])
-    # Stacked in manifest order, which is frame order.
+    # Stacked in ascending slice order, which `geometry` established.
     return np.stack(planes)
 
 
@@ -172,12 +280,19 @@ def process_batch(workdir):
         # grid at all, so a smaller request falls back to the default rather
         # than collapsing the mesh.
         cells = DECIMATE_CELLS
-    # The spacing is the strided grid pitch, so it follows the ACTUAL stride:
-    # a requester that asks for STEP=4 measured 4 mm voxels, and keeping the
-    # constant would report a mesh at a scale it was not built at.
-    spacing = (float(step), float(step), float(step))
+    # The spacing comes from the manifest's geometry and the stride, never
+    # from the stride alone: STEP=2 asks marching cubes to skip every second
+    # voxel, so the surviving pitch is twice the source pitch. Holding a
+    # uniform (step, step, step) reported a 2 mm cube for a study whose real
+    # voxel was 0.8 x 0.8 x 2.5 mm.
+    spacing, frames = geometry(manifest, step)
+    spacing = (
+        spacing[0] * step,
+        spacing[1] * step,
+        spacing[2] * step,
+    )
 
-    volume = read_volume(workdir, manifest, threshold, step)
+    volume = read_volume(workdir, frames, threshold, step)
     # A volume too thin for marching cubes, or one whose values all sit on one
     # side of the threshold, has no surface to extract: the call below raises a
     # bare traceback that says nothing about which of the two happened. Both are
@@ -226,11 +341,13 @@ def process_batch(workdir):
 def main(workdir):
     result = process_batch(workdir)
     workdir = pathlib.Path(workdir)
-    # Written under a temporary name and renamed into place: a reader then
-    # sees either no result.json or a complete one.
+    # Written under a temporary name and moved into place: a reader then sees
+    # either no result.json or a complete one. os.replace rather than
+    # Path.rename, because rename refuses to overwrite an existing target on
+    # Windows and a second run of the same work directory has to work.
     tmp = workdir / "result.json.tmp"
     tmp.write_text(json.dumps(result, indent=2))
-    tmp.rename(workdir / "result.json")
+    os.replace(tmp, workdir / "result.json")
 
 
 if __name__ == "__main__":

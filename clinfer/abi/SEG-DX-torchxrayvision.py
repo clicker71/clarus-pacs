@@ -250,7 +250,7 @@ def pack_masks(binary_masks):
     """One packed bit plane per segment, in row-major mask order."""
     packed = []
     for plane in binary_masks:
-        packed.append(np.packbits(plane.astype(np.uint8), axis=1).tobytes())
+        packed.append(np.packbits(plane.astype(np.uint8), axis=1, bitorder="little").tobytes())
     return b"".join(packed)
 
 

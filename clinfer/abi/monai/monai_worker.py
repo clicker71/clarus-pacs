@@ -27,13 +27,25 @@ Operational rules, in the order they bite:
   abandoned at the next checkpoint. The client keepalives at half of that.
   A failed send reports the same thing even faster, and it is the signal
   that does not lie: `recv` on a half-open socket reports the peer alive
-  until the OS gives up, which is why the CLIENT keeps sending.
+  until the OS gives up, which is why the CLIENT keeps sending. The
+  checkpoints are at the task's boundaries, so a client that dies DURING the
+  inference is not noticed until it returns: the delay in noticing abandoned
+  work is bounded by one inference run, which is the same budget the study
+  itself was given (clinfer's `timeout_secs`).
 
 Geometry (abi/README.md 3.1.1): the manifest carries per-frame
 `pixel_spacing`, `position` and `orientation` only when the source instance
 declared them. A 3-D bundle needs all three, so a study that lacks any of
 them is refused with `ERROR` rather than given a default: a fabricated
-spacing produces a mask that is wrong in a way no later check catches.
+spacing produces a mask that is wrong in a way no later check catches. The
+slices must also lie ON the line fitted through the stack - a sideways-shifted
+slice keeps its projection onto the normal, so projecting alone would place it
+on a line it is not on and the affine would drop the offset.
+
+Masks are bit-packed LSB-first (PS3.5 8.1, CP 1132): the first pixel of a row
+is the least significant bit, which is `numpy.packbits(..., bitorder="little")`.
+The bytes go into Pixel Data verbatim; clinfer never re-packs them.
+The bytes go into Pixel Data verbatim; clinfer never re-packs them.
 
 Start the daemon (once, by the operator, outside any timed run):
 
@@ -77,6 +89,12 @@ HEARTBEAT_SECS = 5.0
 # Largest request line accepted. `WORKDIR <path>` is far shorter; the bound
 # only stops a peer that never sends a newline from growing the buffer.
 MAX_REQUEST_BYTES = 4096
+
+# Bound on the connection's unread buffer. It holds whole protocol lines, so a
+# peer that never terminates a line is refused once this much has queued rather
+# than growing the buffer for the life of the connection. Several KEEPALIVE
+# lines may sit in it at once, which is why it is a multiple of the line bound.
+MAX_BUFFERED_BYTES = MAX_REQUEST_BYTES * 4
 
 # The segment this producer declares. The category is "Anatomical Structure"
 # (CID 7150, UID 1.2.840.10008.6.1.496) and the type is Spleen (CID 4030
@@ -154,6 +172,15 @@ def same_orientation(first, second):
     return all(abs(a - b) <= 1e-4 for a, b in zip(first, second))
 
 
+# Largest distance, in millimetres, a slice centre may sit from the line fitted
+# through the stack. 1e-4 mm is a tenth of a micrometre: two orders below the
+# thickness of a single CT voxel (0.05 mm at the finest clinical pitch) and well
+# above the rounding of a DS-coded position (a 6-significant-digit DS in a
+# whole-body coordinate resolves to ~0.001 mm only when the default Template
+# TID is used, so this stays an order finer than the source's own precision).
+ORIENTATION_TOLERANCE_MM = 1e-4
+
+
 def normal(orientation):
     """The slice normal (PS3.3 C.7.6.2.1-1): the cross product of the row and
     column direction cosines."""
@@ -170,12 +197,15 @@ def plan_volume(frames):
     """Order the frames along the slice normal.
 
     Returns `(ordered, spacing_z)`, where `ordered` is
-    `[(file, position, orientation, pixel_spacing), ...]` ascending along the
-    normal. The manifest's frame order is series order and then instance
-    order (abi/README.md 3), which is not z order, so the sort happens here.
+    `[(manifest_index, file, position, orientation, pixel_spacing), ...]`
+    ascending along the normal. The manifest's frame order is series order and
+    then instance order (abi/README.md 3), which is not z order, so the sort
+    happens here - and the manifest index travels WITH each slice, because the
+    mask that comes back is indexed by z rank while `seg.files[].frame` names
+    the SOURCE frame.
 
     The z direction follows from where the sorted positions landed: nothing
-    is assumed about acquisition direction, and the affine's third column
+    is assumed about acquisition direction, and the affine's slice column
     carries the normal as the slice order proves it to be.
     """
     if len(frames) < 2:
@@ -215,9 +245,28 @@ def plan_volume(frames):
             f"the slice spacing is not uniform ({min(steps):.4f}..{max(steps):.4f} mm); "
             "a resampled grid would move every voxel off its own slice"
         )
+    # Sorting by the projection onto the normal says nothing about where a slice
+    # sits SIDEWAYS. A stack shifted in x or y keeps every projection and loses
+    # the shift, which the affine then drops - so the slice would be placed on
+    # a line it is not on. Each position must therefore lie on the fitted line:
+    # first slice plus k steps along the normal, within the same tolerance the
+    # geometry checks use. The residual is the distance OFF that line.
+    axis = normal(planned[0][4])
+    origin = planned[0][3]
+    for rank, entry in enumerate(planned):
+        _, index, _, position, _, _ = entry
+        expected = [origin[c] + rank * spacing_z * axis[c] for c in range(3)]
+        residual = max(abs(position[c] - expected[c]) for c in range(3))
+        if residual > ORIENTATION_TOLERANCE_MM:
+            raise TaskError(
+                f"frame {index} sits {residual:.3f} mm off the volume normal (position "
+                f"{position}, expected {['%.3f' % v for v in expected]}); slices displaced "
+                "sideways are not one stack, and placing them on the line would move "
+                "voxels the source did not move"
+            )
     ordered = [
-        (file, position, orientation, spacing)
-        for _, _, file, position, orientation, spacing in planned
+        (index, file, position, orientation, spacing)
+        for _, index, file, position, orientation, spacing in planned
     ]
     return ordered, spacing_z
 
@@ -226,17 +275,23 @@ def volume_affine(position, orientation, spacing, spacing_z):
     """The 4x4 affine of the sorted stack, in the NIfTI layout a MONAI
     Bundle's loader reads.
 
-    Columns 0 and 1 are the row and column direction cosines at their own
-    spacing, column 2 is the slice normal at the measured slice step, and
-    column 3 is the first sorted slice's position. Row 3 is 0 0 0 1.
+    The columns follow the ARRAY's own axes, which is what an affine maps:
+    `build_volume` returns `(z, rows, columns)`, so column 0 is the slice
+    normal at the measured slice step, column 1 is the COLUMN direction cosine
+    at `spacing[0]` (the row index advancing), and column 2 is the ROW
+    direction cosine at `spacing[1]` (the column index advancing). Putting the
+    slice normal anywhere but column 0 moves a point in-plane for every slice
+    step, which is a volume sheared one way per slice.
+
+    Column 3 is the first sorted slice's position, row 3 is 0 0 0 1.
     """
     row = orientation[0:3]
     column = orientation[3:6]
     axis = normal(orientation)
     return [
-        [row[0] * spacing[1], column[0] * spacing[0], axis[0] * spacing_z, position[0]],
-        [row[1] * spacing[1], column[1] * spacing[0], axis[1] * spacing_z, position[1]],
-        [row[2] * spacing[1], column[2] * spacing[0], axis[2] * spacing_z, position[2]],
+        [axis[0] * spacing_z, column[0] * spacing[0], row[0] * spacing[1], position[0]],
+        [axis[1] * spacing_z, column[1] * spacing[0], row[1] * spacing[1], position[1]],
+        [axis[2] * spacing_z, column[2] * spacing[0], row[2] * spacing[1], position[2]],
         [0.0, 0.0, 0.0, 1.0],
     ]
 
@@ -279,7 +334,7 @@ def build_volume(workdir, manifest, numpy):
     declared = {frame["file"]: frame for frame in manifest["frames"]}
     planes = []
     extent = None
-    for name, _, _, _ in ordered:
+    for _manifest_index, name, _, _, _ in ordered:
         frame = declared[name]
         raw = (workdir / "frames" / name).read_bytes()
         bits = int(frame["bits"])
@@ -308,20 +363,23 @@ def build_volume(workdir, manifest, numpy):
         else:
             dtype = numpy.uint16
         planes.append(numpy.frombuffer(raw, dtype=dtype).reshape(rows, columns))
-    first_file, first_position, first_orientation, first_spacing = ordered[0]
-    del first_file
+    first_index, first_file, first_position, first_orientation, first_spacing = ordered[0]
+    del first_file, first_index
     affine = volume_affine(first_position, first_orientation, first_spacing, spacing_z)
     return numpy.stack(planes, axis=0), affine
 
 
 def pack_mask(mask, numpy):
-    """Bit-pack a 2-D mask the way PS3.3 C.8.20.2 expects.
+    """Bit-pack a 2-D mask the way PS3.5 8.1 / PS3.3 C.8.20.2 expect.
 
-    One bit per pixel, each row padded to a byte boundary, which is exactly
-    `numpy.packbits(mask, axis=1)`: clinfer copies the bytes into Pixel Data
-    verbatim and never repacks them.
+    One bit per pixel, each row padded to a byte boundary, and - CP 1132 - the
+    FIRST pixel of a row is the LEAST significant bit of its byte. That last
+    part is `bitorder="little"`. numpy's default is big-endian bit packing,
+    which reverses every byte of every row: a mask is then legible as a
+    picture only after a bit reversal, and DICOM viewers (which decode
+    LSB-first) draw it mirrored inside each byte.
     """
-    return numpy.packbits((mask > 0).astype(numpy.uint8), axis=1).tobytes()
+    return numpy.packbits((mask > 0).astype(numpy.uint8), axis=1, bitorder="little").tobytes()
 
 
 def write_result(workdir, result):
@@ -420,10 +478,13 @@ def run_task(workdir, checkpoint):
             f"the bundle returned {mask.shape[0]} slices for {len(frames)} frames; "
             "a mask per frame is the contract"
         )
-    # One mask file per source frame, numbered by the manifest's own index, so
-    # `seg.files[].frame` and the file name agree by construction.
-    for index in range(1, len(frames) + 1):
-        (workdir / f"mask-{index - 1:04d}.raw").write_bytes(pack_mask(mask[index - 1], numpy))
+    # The mask array is indexed by z RANK, the manifest by SOURCE frame: the
+    # mask for z-rank k belongs to `ordered[k]`'s manifest frame, and writing
+    # `mask-{k}.raw` with `frame: k` attached every mask to the wrong image
+    # whenever the manifest order was not already z order.
+    ordered, _ = plan_volume(frames)
+    for rank, (index, _file, _position, _orientation, _spacing) in enumerate(ordered):
+        (workdir / f"mask-{index - 1:04d}.raw").write_bytes(pack_mask(mask[rank], numpy))
     write_result(workdir, result_document(range(1, len(frames) + 1)))
 
 
@@ -433,14 +494,35 @@ def run_task(workdir, checkpoint):
 
 
 class Client(object):
-    """One connected client and its last sign of life."""
+    """One connected client, its receive buffer, and its last sign of life."""
 
     def __init__(self, sock):
         self.sock = sock
         self.last_seen = time.monotonic()
+        # Bytes received but not yet consumed as protocol lines. A client may
+        # send WORKDIR and its first KEEPALIVE in ONE write, and dropping the
+        # remainder refused a task the protocol allows - the buffered bytes are
+        # the next line, not an error.
+        self.pending = b""
 
     def send(self, line):
         self.sock.sendall(line.encode("utf-8") + b"\n")
+
+    def read_line(self):
+        """Return the next protocol line, reading only when the buffer is dry."""
+        while b"\n" not in self.pending:
+            try:
+                chunk = self.sock.recv(1024)
+            except OSError as error:
+                raise TaskError(f"the client is not reachable: {error}") from None
+            if not chunk:
+                raise TaskError("the client closed the connection")
+            self.pending += chunk
+            if len(self.pending) > MAX_BUFFERED_BYTES:
+                raise TaskError("the client sent a line longer than the protocol allows")
+        line, _, self.pending = self.pending.partition(b"\n")
+        self.last_seen = time.monotonic()
+        return line.decode("utf-8", "replace")
 
     def checkpoint(self):
         """Raise `TaskError` when the client has gone silent or its send fails."""
@@ -470,34 +552,14 @@ class Client(object):
             self.sock.settimeout(None)
 
 
-def read_line(client):
-    """Read one line from the client as bytes, with the request bound applied."""
-    buffer = b""
-    while b"\n" not in buffer:
-        try:
-            chunk = client.sock.recv(1024)
-        except OSError as error:
-            raise TaskError(f"the client is not reachable: {error}") from None
-        if not chunk:
-            raise TaskError("the client closed the connection")
-        buffer += chunk
-        if len(buffer) > MAX_REQUEST_BYTES:
-            raise TaskError("the request line is too long")
-    line, _, rest = buffer.partition(b"\n")
-    if rest:
-        # The client sends nothing after its first line but keepalives, and a
-        # pipelined second task would break the one-at-a-time rule.
-        raise TaskError("unexpected data after the work directory")
-    client.last_seen = time.monotonic()
-    return line.decode("utf-8", "replace")
-
-
 def serve_connection(client):
     """Handle one client: the request line, then the task, then the verdict."""
     try:
-        request = read_line(client)
+        request = client.read_line()
+        # A KEEPALIVE may legitimately arrive before the WORKDIR; it carries
+        # nothing and only restarts the silence timer.
         while request == "KEEPALIVE":
-            request = read_line(client)
+            request = client.read_line()
         prefix = "WORKDIR "
         if not request.startswith(prefix):
             raise TaskError(f"unexpected request {request!r}")

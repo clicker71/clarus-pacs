@@ -96,9 +96,12 @@ def write(name, with_geometry, uid):
     for at, entry in enumerate(document["frames"]):
         slice_index = MANIFEST_ORDER[at]
         (root / "frames" / entry["file"]).write_bytes(frames()[slice_index])
-    (root / "manifest.json").write_text(
-        json.dumps(document, indent=2) + "\n", encoding="utf-8", newline="\n"
-    )
+    # `open()` rather than `Path.write_text(newline=...)`: `newline` is a 3.10
+    # parameter, and the fixture builder has to run on the same interpreter
+    # the daemon does. The explicit "\n" keeps the file LF on every platform,
+    # which is what the committed fixture has.
+    with open(root / "manifest.json", "w", encoding="utf-8", newline="\n") as out:
+        out.write(json.dumps(document, indent=2) + "\n")
     print(f"wrote {root / 'manifest.json'}")
 
 

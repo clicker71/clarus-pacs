@@ -100,7 +100,12 @@ and clinfer's own `timeout_secs` decides when waiting has gone on too long.
   a stack whose steps differ would invent slices;
 - builds the affine from the row and column direction cosines scaled by their
   spacing, the slice normal scaled by the measured step, and the first sorted
-  slice's position (the NIfTI layout a bundle loader reads).
+  slice's position (the RAS layout MONAI expects: DICOM LPS converted by
+  `diag(-1,-1,1,1) @ affine`);
+- refuses a slice that sits off the line fitted through the stack, measuring
+  the PERPENDICULAR part of the offset only - the along-axis part is the
+  slice's own rank times the step, and a source that rounded z would otherwise
+  read as a sideways shift. The step-uniformity check above is the axial gate.
 
 A refusal is an `ERROR` reply, which is a non-zero client exit, which is a
 cancelled workitem. That is the intended outcome: a mask built on an invented

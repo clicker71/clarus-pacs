@@ -98,6 +98,22 @@ MAX_REQUEST_BYTES = 4096
 # write after `connect`, and well below the timeout clinfer would wait.
 LINE_DEADLINE_SECS = 30.0
 
+# Seconds the whole PRE-WORKDIR phase may last, KEEPALIVE lines included. Each
+# line gets its own LINE_DEADLINE_SECS, so a peer that sends one keepalive just
+# before every deadline would restart the per-line timer forever and never
+# name a work directory - on a listener with a backlog of one, that starves
+# every real client. This is the ceiling for the phase as a whole: three
+# keepalive intervals (the client sends one every 2 s) plus connect slack,
+# which is ample for a client that is about to send WORKDIR and no time at all
+# for one that is not.
+REQUEST_PHASE_SECS = 60.0
+
+# Seconds the close may spend draining what the peer already queued. The peer
+# is gone or giving up by then, so this only has to cover a socket's send
+# buffer, not a conversation; a longer wait would let one peer hold the serve
+# loop after its verdict.
+CLOSE_DRAIN_SECS = 2.0
+
 # Bound on the connection's unread buffer. It holds whole protocol lines, so a
 # peer that never terminates a line is refused once this much has queued rather
 # than growing the buffer for the life of the connection. Several KEEPALIVE
@@ -201,6 +217,21 @@ def normal(orientation):
     ]
 
 
+def unit(vector):
+    """`vector` at length one.
+
+    The cross product of two unit direction cosines is a unit vector only when
+    they are perpendicular AND exact. A source that rounds the cosines to six
+    decimals leaves a normal a few parts in a million off unit length, which is
+    invisible when projecting a position but not when measuring a residual
+    against 1e-4 mm: an unnormalised axis scales the along-axis subtraction.
+    """
+    length = sum(component * component for component in vector) ** 0.5
+    if length == 0.0:
+        raise TaskError("the direction cosines are degenerate; the stack has no normal")
+    return [component / length for component in vector]
+
+
 def plan_volume(frames):
     """Order the frames along the slice normal.
 
@@ -258,13 +289,24 @@ def plan_volume(frames):
     # the shift, which the affine then drops - so the slice would be placed on
     # a line it is not on. Each position must therefore lie on the fitted line:
     # first slice plus k steps along the normal, within the same tolerance the
-    # geometry checks use. The residual is the distance OFF that line.
-    axis = normal(planned[0][4])
+    # geometry checks use.
+    #
+    # The residual is the PERPENDICULAR part of the offset, not a max over all
+    # three components: the along-axis part is the slice's own rank times the
+    # step, and a source that rounded z to three decimals makes it differ from
+    # the fitted step by up to half a micron while the slice still sits exactly
+    # on the line. Measuring the components would report that rounding as a
+    # sideways shift. The step-uniformity check above is the axial gate.
+    axis = unit(normal(planned[0][4]))
     origin = planned[0][3]
     for rank, entry in enumerate(planned):
         _, index, _, position, _, _ = entry
         expected = [origin[c] + rank * spacing_z * axis[c] for c in range(3)]
-        residual = max(abs(position[c] - expected[c]) for c in range(3))
+        offset = [position[c] - expected[c] for c in range(3)]
+        # Remove the along-axis part, then measure what is left.
+        along = sum(o * a for o, a in zip(offset, axis))
+        perpendicular = [offset[c] - along * axis[c] for c in range(3)]
+        residual = max(abs(component) for component in perpendicular)
         if residual > ORIENTATION_TOLERANCE_MM:
             raise TaskError(
                 f"frame {index} sits {residual:.3f} mm off the volume normal (position "
@@ -280,8 +322,7 @@ def plan_volume(frames):
 
 
 def volume_affine(position, orientation, spacing, spacing_z):
-    """The 4x4 affine of the sorted stack, in the NIfTI layout a MONAI
-    Bundle's loader reads.
+    """The 4x4 affine of the sorted stack, in RAS space.
 
     The columns follow the ARRAY's own axes, which is what an affine maps:
     `build_volume` returns `(z, rows, columns)`, so column 0 is the slice
@@ -292,16 +333,56 @@ def volume_affine(position, orientation, spacing, spacing_z):
     step, which is a volume sheared one way per slice.
 
     Column 3 is the first sorted slice's position, row 3 is 0 0 0 1.
+
+    The result is in RAS (right-anterior-superior), the space MONAI's
+    MetaTensor defaults to, NOT the DICOM LPS the manifest carries: the
+    geometry above is built from (0020,0032)/(0020,0037) verbatim and then
+    converted by [`to_ras_affine`], which is what MONAI's own DICOM readers do
+    (`affine_lps_to_ras=True`). The ARRAY is not reordered by that conversion -
+    it negates the x and y rows of the affine, never touches the data.
     """
     row = orientation[0:3]
     column = orientation[3:6]
     axis = normal(orientation)
-    return [
+    lps = [
         [axis[0] * spacing_z, column[0] * spacing[0], row[0] * spacing[1], position[0]],
         [axis[1] * spacing_z, column[1] * spacing[0], row[1] * spacing[1], position[1]],
         [axis[2] * spacing_z, column[2] * spacing[0], row[2] * spacing[1], position[2]],
         [0.0, 0.0, 0.0, 1.0],
     ]
+    return to_ras_affine(lps)
+
+
+def to_ras_affine(affine):
+    """Convert an LPS affine to RAS: `diag(-1,-1,1,1) @ affine`.
+
+    This is MONAI's `orientation_ras_lps` recipe (`monai/data/utils.py`), which
+    its ITKReader and PydicomReader apply by default (`affine_lps_to_ras=True`)
+    so a reader path and a path reading a MetaTensor agree. The operation
+    negates the two COORDINATE rows that carry x and y - never the array axes -
+    and it is valid for any stack orientation (axial, sagittal, coronal,
+    oblique), because a row of the affine is a point's coordinate, not a
+    slice's position in the array.
+
+    Involutive: the same call converts RAS back to LPS, which is why
+    [`from_ras_affine`] exists as a named partner rather than a second formula.
+    """
+    return [[-affine[r][c] if r < 2 else affine[r][c] for c in range(4)] for r in range(4)]
+
+
+def from_ras_affine(affine):
+    """Convert an affine from RAS back to DICOM LPS.
+
+    The inverse of [`to_ras_affine`], and the same arithmetic: the conversion
+    is its own inverse, so a producer that maps a RAS output back onto the
+    source grid lands in the LPS the manifest and the SEG writer speak.
+
+    Nothing on the mask path needs it today - a mask is per frame on the
+    source grid and clinfer re-attaches the source's own LPS geometry - but the
+    boundary contract has to be symmetric, and a real bundle adapter has to
+    have the documented way back.
+    """
+    return to_ras_affine(affine)
 
 
 # ---------------------------------------------------------------------------
@@ -492,9 +573,15 @@ def reject_mask_shape(mask, source_shape, frame_count):
     shape = tuple(mask.shape)
     expected = (frame_count,) + tuple(source_shape[1:])
     if shape != expected:
+        # Formatted with a join rather than by indexing: a 1-D or 2-D mask is
+        # exactly the case this guard exists to refuse, and indexing
+        # `shape[1]`/`shape[2]` on it would raise IndexError INSTEAD of the
+        # refusal, turning a wrong-shaped mask into an unexplained crash.
+        returned = "x".join(map(str, shape))
+        wanted = "x".join(map(str, expected))
         raise TaskError(
-            f"the bundle returned a mask of {shape[0]}x{shape[1]}x{shape[2]}, but the "
-            f"volume is {expected[0]}x{expected[1]}x{expected[2]}; a mask that is not "
+            f"the bundle returned a mask of {returned}, but the "
+            f"volume is {wanted}; a mask that is not "
             "the source's own shape covers a different grid, and resampling it back "
             "would move every voxel off its own slice"
         )
@@ -528,6 +615,20 @@ def run_task(workdir, checkpoint):
 # ---------------------------------------------------------------------------
 
 
+def request_timeout_error(phase_bounded):
+    """The message for a request phase that ran out, naming which limit did.
+
+    Two limits can end it - the per-line deadline and the phase deadline - and
+    an operator reading "no complete request within 30s" about a connection
+    that was cut off at 60 s would chase the wrong number.
+    """
+    limit = REQUEST_PHASE_SECS if phase_bounded else LINE_DEADLINE_SECS
+    return (
+        f"the client sent no complete request within {limit:.0f}s; closing a "
+        "connection that would otherwise stall the serve loop"
+    )
+
+
 class Client(object):
     """One connected client, its receive buffer, and its last sign of life."""
 
@@ -543,7 +644,7 @@ class Client(object):
     def send(self, line):
         self.sock.sendall(line.encode("utf-8") + b"\n")
 
-    def read_line(self):
+    def read_line(self, phase_deadline=None):
         """Return the next protocol line, reading only when the buffer is dry.
 
         Every `recv` that is needed to complete a line runs under
@@ -555,23 +656,30 @@ class Client(object):
         task's own checkpoints and `HEARTBEAT_SECS` take over, and a client
         that has already committed to a task is not abandoned mid-inference
         for being slow to type its first line.
+
+        `phase_deadline` is the absolute time the WHOLE request phase ends.
+        It bounds the wait as well as the per-line timer, so a peer that
+        sends a keepalive just before each deadline cannot extend the phase
+        for as long as it likes.
         """
         deadline = time.monotonic() + LINE_DEADLINE_SECS
+        if phase_deadline is not None:
+            deadline = min(deadline, phase_deadline)
+        # The phase is checked even when a WHOLE line is already buffered:
+        # a peer that sends several KEEPALIVE lines in one write would
+        # otherwise walk the buffer past the phase deadline without a single
+        # `recv`, and the phase cap would never be consulted.
+        if phase_deadline is not None and time.monotonic() > phase_deadline:
+            raise TaskError(request_timeout_error(True))
         while b"\n" not in self.pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                raise TaskError(
-                    f"the client sent no complete line within {LINE_DEADLINE_SECS:.0f}s; "
-                    "closing a connection that would otherwise stall the serve loop"
-                )
+                raise TaskError(request_timeout_error(phase_deadline is not None))
             try:
                 self.sock.settimeout(remaining)
                 chunk = self.sock.recv(1024)
             except socket.timeout:
-                raise TaskError(
-                    f"the client sent no complete line within {LINE_DEADLINE_SECS:.0f}s; "
-                    "closing a connection that would otherwise stall the serve loop"
-                ) from None
+                raise TaskError(request_timeout_error(phase_deadline is not None)) from None
             except OSError as error:
                 raise TaskError(f"the client is not reachable: {error}") from None
             finally:
@@ -616,11 +724,14 @@ class Client(object):
 def serve_connection(client):
     """Handle one client: the request line, then the task, then the verdict."""
     try:
-        request = client.read_line()
+        phase_deadline = time.monotonic() + REQUEST_PHASE_SECS
+        request = client.read_line(phase_deadline)
         # A KEEPALIVE may legitimately arrive before the WORKDIR; it carries
-        # nothing and only restarts the silence timer.
+        # nothing and only restarts the silence timer. The PHASE deadline does
+        # not restart, so a peer that keeps itself alive without ever naming a
+        # work directory is cut off instead of holding the only listener.
         while request == "KEEPALIVE":
-            request = client.read_line()
+            request = client.read_line(phase_deadline)
         prefix = "WORKDIR "
         if not request.startswith(prefix):
             raise TaskError(f"unexpected request {request!r}")
@@ -640,25 +751,93 @@ def serve_connection(client):
             pass
         print(f"monai_worker: {type(error).__name__}: {error}", file=sys.stderr)
     finally:
-        client.sock.close()
+        close_gracefully(client.sock)
+
+
+def close_gracefully(sock):
+    """Half-close, drain, then close - so the verdict is not lost to an RST.
+
+    A `close()` with unread bytes still in the receive buffer makes Windows
+    send a reset instead of a FIN, and a reset DISCARDS the data already sent:
+    a peer that queued keepalives but has not read the reply loses the
+    `OK`/`ERROR` and reports a connection it never got an answer on. This was
+    reproduced on loopback before the change.
+
+    `shutdown(SHUT_WR)` sends the FIN while the read side stays open, so the
+    kernel can finish delivering the reply. The bounded drain then empties
+    what the peer had already sent - the peer is gone, or about to be, so
+    there is nothing else to wait for - and only then is the socket closed
+    with nothing left unread. The shutdown is best-effort: a peer that already
+    reset the connection has nothing to half-close, and that is not an error.
+    """
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError:
+        return
+    try:
+        sock.settimeout(CLOSE_DRAIN_SECS)
+        while sock.recv(1024):
+            pass
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def load_config():
     """Return `(host, port)` for the listener, preferring `worker.conf`.
 
     An absent file means the documented default. A file that exists but
-    cannot be parsed is FATAL rather than silently replaced by the default:
-    a daemon listening somewhere the client is not looking is a daemon that
-    answers every study with a connect timeout.
+    cannot be parsed or completed is FATAL rather than silently replaced by
+    the default: a daemon listening somewhere the client is not looking is a
+    daemon that answers every study with a connect timeout.
+
+    Validation is the CLIENT's (`worker_client.load_address`), rule for rule,
+    and for the same reason: a document that is not an object, a non-string
+    host or a port that is not an integer would otherwise raise
+    `AttributeError`/`TypeError` out of startup and reach the operator as a
+    traceback with no statement of what is wrong. `bool` is an `int` in Python
+    and `true` is not a port, so it is refused too.
     """
     config = pathlib.Path(__file__).with_name("worker.conf")
     if not config.is_file():
         return (TCP_HOST, TCP_PORT)
     try:
         settings = json.loads(config.read_text(encoding="utf-8"))
-        return (str(settings.get("host", TCP_HOST)), int(settings.get("port", TCP_PORT)))
     except (OSError, ValueError) as error:
         raise SystemExit(f"monai_worker: {config}: {error}") from None
+    if not isinstance(settings, dict):
+        raise SystemExit(
+            f"monai_worker: {config}: the document is a {type(settings).__name__}, not an object"
+        )
+    host = settings.get("host", TCP_HOST)
+    if not isinstance(host, str):
+        raise SystemExit(f"monai_worker: {config}: host is {host!r}, not a string")
+    port = settings.get("port", TCP_PORT)
+    if not isinstance(port, int) or isinstance(port, bool):
+        raise SystemExit(f"monai_worker: {config}: port is {port!r}, not an integer")
+    if not 0 <= port <= 65535:
+        raise SystemExit(f"monai_worker: {config}: port {port} is not in 0..65535")
+    return (host, port)
+
+
+def write_published_port(bound):
+    """Publish the bound port beside this file, atomically.
+
+    Written through `open()` and `os.replace` rather than
+    `Path.write_text(newline=...)`: `newline` is a 3.10 parameter, and this
+    file runs on whatever interpreter a site has for its bundle. The rename
+    keeps the same guarantee `result.json` has - a reader sees the number or
+    no file, never a prefix.
+    """
+    published = pathlib.Path(__file__).with_name("monai_worker.port")
+    temporary = published.with_name(published.name + ".tmp")
+    with open(temporary, "w", encoding="utf-8", newline="\n") as out:
+        out.write(f"{bound}\n")
+    os.replace(temporary, published)
 
 
 def listen():
@@ -678,10 +857,7 @@ def listen():
         # publishes the one it actually took so the client needs no second
         # file. Renamed into place for the same reason `result.json` is.
         bound = listener.getsockname()[1]
-        published = pathlib.Path(__file__).with_name("monai_worker.port")
-        temporary = published.with_name(published.name + ".tmp")
-        temporary.write_text(f"{bound}\n", encoding="utf-8", newline="\n")
-        os.replace(temporary, published)
+        write_published_port(bound)
         print(f"monai_worker: listening on {host}:{bound}", file=sys.stderr)
         return listener
     if SOCKET_PATH.exists():
@@ -697,7 +873,17 @@ def listen():
         finally:
             probe.close()
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    listener.bind(str(SOCKET_PATH))
+    # The socket is created with the process umask applied and chmod'ed to 0600
+    # afterwards, which leaves a window in which a permissive umask makes it
+    # world-readable and -connectable. Creating and binding it under 0177 (no
+    # group or other bits at all) closes that window; the chmod stays because
+    # it states the mode the file must end up with rather than relying on the
+    # umask arithmetic.
+    previous = os.umask(0o177)
+    try:
+        listener.bind(str(SOCKET_PATH))
+    finally:
+        os.umask(previous)
     os.chmod(SOCKET_PATH, stat.S_IRUSR | stat.S_IWUSR)
     listener.listen(1)
     return listener

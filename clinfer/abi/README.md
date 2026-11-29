@@ -203,6 +203,17 @@ so** rather than substitute a value: a fabricated spacing produces a
 result that is wrong in a way no later check catches, and a wrong result
 stored is worse than a cancelled workitem.
 
+**`position` and `orientation` are DICOM LPS** - they are the
+(0020,0032) and (0020,0037) values copied verbatim, and so is every
+geometry clinfer writes back out. MONAI's `MetaTensor` defaults to **RAS**
+("right-anterior-superior"), and its own DICOM readers bridge the two with
+`affine_lps_to_ras=True`, which is `diag(-1,-1,1,1) @ affine` (MONAI
+`orientation_ras_lps`, "flipping the first two spatial dimensions"). A 3-D
+producer building an affine from these keys must do the same before
+handing it to MONAI; the conversion touches the **affine only** and never
+reorders the array. `monai/monai_worker.py` does exactly that in
+`to_ras_affine` / `from_ras_affine`, and the operation is its own inverse.
+
 If you need geometry a frame does not carry, the fix belongs in the
 source data or in the configuration. Editing a manifest to add it is
 editing the run's own question, and the frames and manifest are written

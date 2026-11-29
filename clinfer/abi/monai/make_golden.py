@@ -100,7 +100,11 @@ def main():
     assert_continuity(numpy)
     ok = run(HERE / "fixtures" / "study_ok")
     golden = HERE / "fixtures" / "result.seg.json"
-    golden.write_text(json.dumps(ok, indent=2) + "\n", encoding="utf-8", newline="\n")
+    # `open()` rather than `Path.write_text(newline=...)`: `newline` is a 3.10
+    # parameter, and this script runs on the same interpreter as the daemon.
+    # The explicit "\n" keeps the committed golden LF on every platform.
+    with open(golden, "w", encoding="utf-8", newline="\n") as out:
+        out.write(json.dumps(ok, indent=2) + "\n")
     print(f"wrote {golden}")
     frames = len(ok["seg"]["files"])
     print(f"{frames} mask file(s) declared for {frames} frame(s)")

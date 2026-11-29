@@ -527,6 +527,10 @@ print('ok')
 /// A2: the affine's columns follow the ARRAY axes `build_volume` returns,
 /// `(z, rows, columns)`. Column 0 is therefore the slice normal at the slice
 /// step; putting the normal anywhere else shears the volume one way per slice.
+///
+/// `volume_affine` returns RAS, so the column is compared with the LPS one
+/// after removing the coordinate-row flip: row 2 (z) is untouched by the
+/// conversion, and that is the row an axial stack's slice column lives in.
 #[test]
 fn the_affine_slice_column_is_the_normal() {
     let Some(python) = interpreter() else { return };
@@ -550,6 +554,196 @@ print('ok')
     assert!(ok, "the z column must be normal * spacing_z, got: {text}");
 }
 
+/// The RAS seam, part 1: `to_ras_affine` is exactly `diag(-1,-1,1,1) @ a`.
+///
+/// MONAI's `MetaTensor` defaults to RAS and its DICOM readers apply
+/// `orientation_ras_lps` by default (`affine_lps_to_ras=True`), so the seam
+/// must negate the x and y COORDINATE rows and touch nothing else. Rows 0 and
+/// 1 negated - the corner in column 3 included, because a point's x and y are
+/// what change - while row 2, row 3 and every z entry are untouched.
+#[test]
+fn to_ras_affine_negates_rows_zero_and_one() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import sys
+sys.path.insert(0, '.')
+import monai_worker
+
+affine = [
+    [1.5, 2.25, 3.125, 11.5],
+    [4.75, 5.5, 6.25, 22.5],
+    [7.125, 8.0, 9.875, 33.25],
+    [0.0, 0.0, 0.0, 1.0],
+]
+expected = [[-affine[0][c] for c in range(4)], [-affine[1][c] for c in range(4)], affine[2], affine[3]]
+got = monai_worker.to_ras_affine(affine)
+assert got == expected, f'diag(-1,-1,1,1) @ affine, got {got!r}'
+assert got[2] == affine[2], 'row 2 (z) is not a flipped coordinate'
+assert got[2][3] == affine[2][3], 'and neither is its corner'
+assert got[3] == [0.0, 0.0, 0.0, 1.0], 'row 3 stays 0 0 0 1'
+# The corner moves with the coordinates: x and y are negated, z is not.
+assert got[0][3] == -affine[0][3] and got[1][3] == -affine[1][3], 'the x and y corner is negated'
+print('ok')
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(ok, "to_ras_affine must be diag(-1,-1,1,1) @ a, got: {text}");
+}
+
+/// The RAS seam, part 2: the conversion is its own inverse, and it changes
+/// the AFFINE only - the mask bytes for the fixture are the ones the packing
+/// gate pins (three distinct 2-byte masks on the source grid).
+#[test]
+fn the_ras_seam_round_trips_and_leaves_the_mask_bytes_alone() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+root, document = staged()
+manifest = monai_worker.read_manifest(root)
+ordered, spacing_z = monai_worker.plan_volume(manifest['frames'])
+_index, _file, position, orientation, spacing = ordered[0]
+ras = monai_worker.volume_affine(position, orientation, spacing, spacing_z)
+lps = monai_worker.from_ras_affine(ras)
+# The conversion negates the x and y coordinate rows, the corner included, so
+# converting back leaves the LPS corner exactly where the source put it.
+assert abs(lps[0][3] - position[0]) <= 1e-12, f'the LPS x corner is the source x: {{lps}} {{position}}'
+assert abs(lps[1][3] - position[1]) <= 1e-12, f'the LPS y corner is the source y: {{lps}} {{position}}'
+assert lps[2][3] == position[2], f'the LPS z corner is unchanged: {{lps}} {{position}}'
+# And the RAS corner carries the negated x and y, the flipped coordinates.
+assert abs(ras[0][3] - (-position[0])) <= 1e-12 and abs(ras[1][3] - (-position[1])) <= 1e-12, ras
+assert monai_worker.to_ras_affine(lps) == ras, 'from_ras_affine then to_ras_affine is the identity'
+assert monai_worker.from_ras_affine(ras) == lps, 'and so is the other order'
+
+# The array is NOT reordered: every SOURCE frame keeps the mask its own plate
+# implies (frame 1 is the 13-plate, 2 the 7-plate, 3 the 19-plate; see
+# build_fixtures.py MANIFEST_ORDER). Checked per frame, not as a set, so a
+# reordered array cannot pass by presenting the same three masks.
+monai_worker.run_task(root, lambda: None)
+result = json.loads((root / 'result.json').read_text(encoding='utf-8'))
+declared = {{entry['frame']: entry['file'] for entry in result['seg']['files']}}
+EXPECTED = {{1: '6000', 2: '2000', 3: 'e000'}}
+for index, want in EXPECTED.items():
+    got = (root / declared[index]).read_bytes().hex()
+    assert got == want, f'frame {{index}} (plate per MANIFEST_ORDER) is {{got}}, expected {{want}}'
+print('ok', EXPECTED)
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "the seam must round-trip and leave the mask identical, got: {text}"
+    );
+}
+
+/// The RAS seam, part 3: the conversion is a COORDINATE-row flip, not a
+/// hardcoded axial array flip. A sagittal stack has its slice normal along x,
+/// where the flip lands on a different component than it does for an axial
+/// one, and the affine still has to come back as `diag(-1,-1,1,1) @` its LPS
+/// form with the slice column intact.
+#[test]
+fn the_ras_seam_is_a_coordinate_flip_for_a_sagittal_stack() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import sys
+sys.path.insert(0, '.')
+import monai_worker
+
+# Sagittal: rows run along +y, columns along +z, so the normal is +x and the
+# slices advance along x. Nothing here is axial.
+orientation = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+position = [12.5, -3.25, 7.75]
+spacing = [0.7, 0.9]
+spacing_z = 2.0
+axis = monai_worker.normal(orientation)
+assert axis == [1.0, 0.0, 0.0], f'a sagittal stack advances along +x, got {axis}'
+
+ras = monai_worker.volume_affine(position, orientation, spacing, spacing_z)
+# Column 0 is the slice normal * step; row 0 is negated by the conversion and
+# rows 1 and 2 are not, which is what makes this a coordinate flip.
+assert abs(ras[0][0] + 1.0 * spacing_z) <= 1e-12, f'the x component is flipped: {ras}'
+assert ras[1][0] == 0.0 and ras[2][0] == 0.0, 'the normal has no y or z component here'
+assert abs(ras[0][3] + position[0]) <= 1e-12, 'the x corner is negated'
+assert abs(ras[1][3] + position[1]) <= 1e-12, 'the y corner is negated'
+assert abs(ras[2][3] - position[2]) <= 1e-12, 'the z corner is not'
+
+lps = monai_worker.from_ras_affine(ras)
+assert abs(lps[0][0] - spacing_z) <= 1e-12, 'back in LPS the slice column is +step again'
+assert lps[0][3] == position[0], 'and the corner is the source position'
+
+# The off-diagonal columns carry the sagittal direction cosines, unflipped
+# where they belong to z and flipped where they belong to y.
+assert abs(lps[1][1] - orientation[4] * spacing[0]) <= 1e-12, lps
+assert abs(lps[2][2] - orientation[0] * spacing[1]) <= 1e-12, lps
+print('ok', axis)
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(
+        ok,
+        "a sagittal stack must be flipped by coordinate rows too, got: {text}"
+    );
+}
+
+/// P0: the lateral check measures the PERPENDICULAR part of the offset, so a
+/// stack whose z was rounded to three decimals is ACCEPTED, while the same
+/// stack with a genuine sideways shift is still REFUSED.
+///
+/// Measured over all three components, z = [8, 10.501, 13] against a fitted
+/// step of 2.5005 leaves a 0.0005 mm gap that trips a 1e-4 mm tolerance - a
+/// slice sitting exactly on the line reported as displaced sideways.
+#[test]
+fn a_rounded_slice_position_on_the_normal_is_accepted() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+AXIAL = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+def stack(z_of_rank, x_of_rank=None):
+    """A 3-slice axial stack whose frame k sits at (x, 0, z_of_rank[k]).
+
+    The rank of each frame is its z order, so an edit is independent of the
+    manifest's own (scrambled) order: frame 1 is the middle slice.
+    """
+    x_of_rank = x_of_rank or [0.0, 0.0, 0.0]
+    by_frame = {{}}
+    for rank in (0, 1, 2):
+        by_frame[MANIFEST_RANK[rank]] = [10.0 + x_of_rank[rank], 20.0, z_of_rank[rank]]
+    frames = []
+    for index in (1, 2, 3):
+        frames.append({{
+            'index': index,
+            'file': f'{{index - 1:04d}}.raw',
+            'width': 4, 'height': 4, 'bits': 16,
+            'pixel_spacing': [0.8, 0.8],
+            'position': by_frame[index],
+            'orientation': AXIAL,
+        }})
+    return frames
+
+# The fixture's manifest order is 1, 0, 2 (frame 1 = middle slice), so z rank
+# k lives in manifest frame MANIFEST_RANK[k].
+MANIFEST_RANK = (3, 1, 2)
+
+def accepted(frames):
+    monai_worker.plan_volume(frames)
+
+def refused(frames, needle):
+    expect_refusal(lambda: monai_worker.plan_volume(frames), needle)
+
+# z rounded to three decimals: the middle slice is 1 um off the fitted step,
+# and it is still exactly on the line.
+accepted(stack([8.0, 10.501, 13.0]))
+
+# A genuine 0.25 mm sideways shift on the middle slice is still refused.
+refused(stack([8.0, 10.5, 13.0], [0.0, 0.25, 0.0]), 'off the volume normal')
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "a z-rounded slice on the normal must be accepted and a sideways one refused, got: {text}"
+    );
+}
+
 /// A4: the mask array is indexed by z RANK while `seg.files[].frame` names the
 /// SOURCE frame. With `study_ok`'s manifest order (z ranks are manifest frames
 /// 3, 1, 2) a lost index attaches every mask to the wrong image.
@@ -563,7 +757,6 @@ fn masks_are_written_for_their_source_frames_not_their_z_rank() {
     let Some(python) = interpreter() else { return };
     let body = format!(
         r#"{PROLOGUE}
-import numpy
 root, document = staged()
 monai_worker.run_task(root, lambda: None)
 result = json.loads((root / 'result.json').read_text(encoding='utf-8'))
@@ -575,16 +768,35 @@ ordered, spacing_z = monai_worker.plan_volume(manifest['frames'])
 ranks = [entry[0] for entry in ordered]
 assert ranks != sorted(ranks), f'the fixture must not already be in z order: {{ranks}}'
 
-# The expected mask of each SOURCE frame, computed from that frame's own slice.
-volume, _affine = monai_worker.build_volume(root, manifest, numpy)
-segmenter = monai_worker.segmenter()
-expected = segmenter.segment(volume, None)
-for rank, (frame_index, _file, _pos, _ori, _spacing) in enumerate(ordered):
+# The expected mask of each SOURCE frame, derived INDEPENDENTLY of the daemon's
+# own volume builder: the fixture's slices are flat plates at 7, 13 and 19
+# (build_fixtures.py), and the stub paints 1, 2 or 3 pixels of the inner
+# region's first row from the mean. Reading the frame bytes directly means a
+# defect in build_volume/plan_volume cannot make this gate agree with itself.
+by_file = {{frame['file']: frame for frame in manifest['frames']}}
+PLATE = {{7.0: 1, 13.0: 2, 19.0: 3}}
+for rank, (frame_index, name, _pos, _ori, _spacing) in enumerate(ordered):
+    frame = by_file[name]
+    raw = (root / 'frames' / name).read_bytes()
+    samples = [raw[i] | (raw[i + 1] << 8) for i in range(0, len(raw), 2)]
+    mean = sum(samples) / len(samples)
+    assert mean in PLATE, f'{{name}} is a plate at {{mean}}, not one of {{sorted(PLATE)}}'
+    marked = PLATE[mean]
+    # Independent expected bytes: the inner quarter's first row starts at
+    # (rows//4, cols//4) of a 4x4 frame, so pixels 5, 6 and 7 of the flattened
+    # frame are the ones the stub may set.
+    flat = [0] * (frame['height'] * frame['width'])
+    first = (frame['height'] // 4) * frame['width'] + frame['width'] // 4
+    for step in range(marked):
+        flat[first + step] = 1
+    expected = bytearray((len(flat) + 7) // 8)
+    for bit, value in enumerate(flat):
+        if value:
+            expected[bit // 8] |= 1 << (bit % 8)
     got = (root / declared[frame_index]).read_bytes()
-    want = monai_worker.pack_mask(expected[rank], numpy)
-    assert got == want, (
-        f'frame {{frame_index}} (z rank {{rank}}) was given a mask of '
-        f'{{len(got)}} bytes that is not this slice\'s own mask'
+    assert got == bytes(expected), (
+        f'frame {{frame_index}} (z rank {{rank}}, plate {{mean}}) holds {{got.hex()}}, '
+        f'the independent expectation is {{bytes(expected).hex()}}'
     )
 print('ranks', ranks, 'files', declared)
 "#
@@ -898,6 +1110,162 @@ print('ok')
         ok,
         "a mask on the bundle's own grid must be refused, got: {text}"
     );
+}
+
+/// P1: the daemon validates `worker.conf` exactly as the client does, and an
+/// unusable one is a clean REFUSAL, not a traceback.
+///
+/// `{"port": null}` is the shape that used to reach `int(None)` and raise
+/// `TypeError` out of startup. The daemon must exit non-zero with the file
+/// and the reason named, and must never bind a port the operator did not
+/// choose.
+#[test]
+fn the_daemon_refuses_an_unusable_worker_config_cleanly() {
+    let Some(python) = interpreter() else { return };
+    if !cfg!(windows) {
+        // `worker.conf` only steers the Windows TCP transport; on Unix the
+        // filesystem socket is the address and there is nothing to misread.
+        println!("skipped: worker.conf does not select the Unix transport");
+        return;
+    }
+    for settings in [
+        "null\n",
+        "[]\n",
+        "{\"port\": null}\n",
+        "{\"port\": \"8757\"}\n",
+        "{\"port\": true}\n",
+        "{\"port\": 70000}\n",
+        "{\"host\": 5}\n",
+    ] {
+        let scratch = Scratch::new("daemon-config");
+        for name in ["monai_worker.py", "monai_bundle_stub.py"] {
+            std::fs::copy(demo().join(name), scratch.path().join(name)).expect("demo copy");
+        }
+        std::fs::write(scratch.path().join("worker.conf"), settings).expect("worker config");
+        let output = Command::new(&python)
+            .arg(scratch.path().join("monai_worker.py"))
+            .current_dir(scratch.path())
+            .env("SEGMENTER_MODULE", "monai_bundle_stub")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("daemon runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "a worker.conf of {settings:?} must stop the daemon"
+        );
+        assert!(
+            stderr.contains("worker.conf") && !stderr.contains("Traceback"),
+            "the refusal names the file and is not a traceback, got: {stderr}"
+        );
+        assert!(
+            !scratch.path().join("monai_worker.port").exists(),
+            "a daemon that refuses its config must not publish a port"
+        );
+    }
+}
+
+/// P1: a keepalive flood cannot hold the only listener. The per-line deadline
+/// restarts with every KEEPALIVE, so the phase needs a deadline OF ITS OWN -
+/// otherwise a peer that sends one keepalive just before each deadline never
+/// sends WORKDIR and never gets cut off.
+#[test]
+fn a_keepalive_flood_is_cut_off_by_the_phase_deadline() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import socket, sys, time
+sys.path.insert(0, '.')
+import monai_worker
+
+LISTENER = socket.socket()
+LISTENER.bind(('127.0.0.1', 0))
+LISTENER.listen(1)
+client_sock = socket.create_connection(LISTENER.getsockname(), timeout=10.0)
+server_sock, _ = LISTENER.accept()
+
+client = monai_worker.Client(server_sock)
+# Already past the phase deadline: the FIRST read must refuse, even though the
+# peer is alive and talking. This is the flood in miniature - the phase
+# deadline bounds the wait regardless of what arrives line by line.
+client.pending = b'KEEPALIVE\n'
+past = time.monotonic() - 1.0
+try:
+    client.read_line(past)
+except monai_worker.TaskError as error:
+    assert 'no complete request' in str(error), error
+else:
+    raise AssertionError('a keepalive flood past the phase deadline was served')
+
+# And the healthy case still works: a request line inside the phase is read.
+client.pending = b'WORKDIR /tmp/study\n'
+line = client.read_line(past + 60.0)
+assert line == 'WORKDIR /tmp/study', line
+
+client_sock.close()
+server_sock.close()
+LISTENER.close()
+print('ok')
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(
+        ok,
+        "the phase deadline must bound a keepalive flood, got: {text}"
+    );
+}
+
+/// Verify-only: does `close()` with an unread keepalive in the receive buffer
+/// send RST on Windows loopback and discard the final OK/ERROR?
+///
+/// The daemon writes the verdict and then closes. If unread bytes turn that
+/// close into a reset, the client can lose the reply and report a dropped
+/// connection for a task that succeeded. This pins the observed behaviour so a
+/// change in either direction is visible.
+#[test]
+fn a_verdict_sent_before_close_reaches_a_peer_with_unread_keepalives() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import socket, sys
+sys.path.insert(0, '.')
+import monai_worker
+
+LISTENER = socket.socket()
+LISTENER.bind(('127.0.0.1', 0))
+LISTENER.listen(1)
+client_sock = socket.create_connection(LISTENER.getsockname(), timeout=10.0)
+server_sock, _ = LISTENER.accept()
+
+client_sock.sendall(b'KEEPALIVE\nKEEPALIVE\nKEEPALIVE\n')
+client = monai_worker.Client(server_sock)
+# Leave the keepalives UNREAD in the buffer, then answer and close through the
+# daemon's own close path.
+client.send('OK')
+monai_worker.close_gracefully(client.sock)
+
+reply = b''
+client_sock.settimeout(5.0)
+try:
+    while not reply.endswith(b'\n'):
+        chunk = client_sock.recv(4096)
+        if not chunk:
+            break
+        reply += chunk
+except OSError as error:
+    print('recv-error', type(error).__name__)
+print('reply', reply)
+assert reply.strip() == b'OK', f'the verdict was lost to the close: {reply!r}'
+
+client_sock.close()
+LISTENER.close()
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(
+        ok,
+        "an unread keepalive must not swallow the verdict, got: {text}"
+    );
+    // Surface the observation for the report rather than hiding it.
+    println!("{text}");
 }
 
 /// Run a Python snippet with `dir` as the working directory.

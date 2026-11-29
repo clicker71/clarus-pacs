@@ -140,6 +140,10 @@ def describe(address):
 
 
 def run(workdir):
+    # Owned here rather than read from the `__main__` block: `run()` is
+    # importable, and a caller that imported it got a NameError as soon as the
+    # first reply timed out. The budget below is measured from this moment.
+    start = time.monotonic()
     try:
         address = load_address()
     except ConfigError as error:
@@ -169,6 +173,13 @@ def run(workdir):
                     print("worker_client: no reply from the daemon", file=sys.stderr)
                     return 5
                 continue
+            except OSError as error:
+                # A reset, or a daemon that was killed, is the DROPPED case the
+                # contract names - not a crash. Letting it escape produced a
+                # traceback and exit 1, which reads as a failed task rather
+                # than a lost connection.
+                print(f"worker_client: the daemon closed the connection: {error}", file=sys.stderr)
+                return 4
             if not chunk:
                 print("worker_client: the daemon closed the connection before replying", file=sys.stderr)
                 return 4
@@ -189,5 +200,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} <workdir>", file=sys.stderr)
         raise SystemExit(2)
-    start = time.monotonic()
     raise SystemExit(run(sys.argv[1]))

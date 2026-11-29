@@ -209,11 +209,21 @@ def geometry(manifest, step):
         # would be built as if the slices shared one axis. Each position must
         # therefore lie on the fitted line - the first position plus k steps
         # along the normal, within the same tolerance.
+        #
+        # Only the PERPENDICULAR part of the offset counts. The along-axis part
+        # is the slice's own rank times the step, so a source that rounded z to
+        # three decimals differs from the fitted step by half a micron while
+        # the slice still sits exactly on the line; measuring all three
+        # components would report that rounding as a sideways shift. The
+        # step-uniformity check above is the axial gate. `normal` is already a
+        # unit vector here.
         origin = np.array(ordered[0][1]["position"], dtype=np.float64)
         for rank, (_, frame) in enumerate(ordered):
             position = np.array(frame["position"], dtype=np.float64)
             expected = origin + rank * slice_mm * normal
-            residual = float(np.abs(position - expected).max())
+            offset = position - expected
+            offset -= float(np.dot(offset, normal)) * normal
+            residual = float(np.abs(offset).max())
             if residual > LINE_TOLERANCE_MM:
                 raise SystemExit(
                     f"frame {frame.get('index', '?')} sits {residual:.3f} mm off "

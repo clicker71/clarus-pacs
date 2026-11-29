@@ -1,0 +1,50 @@
+{
+  "protocol": {
+    "name": "clinfer-abi",
+    "version": 1
+  },
+  "producer": {
+    "script": "monai_worker.py",
+    "script_version": "1.0.0",
+    "model": "spleen_ct_segmentation",
+    "model_version": "0.1.0"
+  },
+  "seg": {
+    "segments": [
+      {
+        "label": "SPLEEN",
+        "category": {
+          "code": "T-D0005",
+          "scheme": "SRT",
+          "meaning": "Anatomical Structure"
+        },
+        "type": {
+          "code": "T-C3000",
+          "scheme": "SRT",
+          "meaning": "Spleen"
+        },
+        "color": [
+          34891,
+          53479,
+          50166
+        ],
+        "algorithm": "AUTOMATIC"
+      }
+    ],
+    "files": [
+      {
+        "file": "mask-0000.raw",
+        "frame": 1
+      },
+      {
+        "file": "mask-0001.raw",
+        "frame": 2
+      },
+      {
+        "file": "mask-0002.raw",
+        "frame": 3
+      }
+    ],
+    "overlap": "NO"
+  }
+}

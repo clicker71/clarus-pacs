@@ -244,7 +244,11 @@ impl DicomCodec for JpegBaselineCodec {
 /// frame split in two, and must be joined before the JPEG decoder sees them.
 /// An empty table says nothing about frame boundaries, so a single-frame
 /// image is the only case where joining everything is correct.
-fn group_fragments_by_frame(
+///
+/// Shared with the JPEG 2000 decoder: J2K, unlike JPEG Baseline, may split one
+/// frame across fragments (PS3.5 A.4), so its decoder uses the same BOT-based
+/// per-frame grouping instead of joining the whole item stream.
+pub(crate) fn group_fragments_by_frame(
     fragments: Vec<Vec<u8>>,
     bot: Vec<u32>,
     frames: usize,

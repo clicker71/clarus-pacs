@@ -20,106 +20,173 @@ use jxl_oxide::JxlImage;
 
 use super::{CodecError, DecodedPixels, DicomCodec, DicomMeta, ts_uid};
 
-/// Decode an encapsulated DICOM object whose fragment is a JPEG XL codestream.
+/// Decode an encapsulated DICOM object whose fragments are JPEG XL codestreams.
 ///
-/// The fragment is the full codestream (the empty Basic Offset Table carries
-/// no frame boundaries for a single-frame image, and JPEG XL permits a frame
-/// split across fragments - PS3.5 A.4), so it is joined before the decoder
-/// sees it, by the same walk the JPEG 2000 codec uses.
+/// PS3.5 A.4.12: "For JPEG XL encoding, each Frame shall be encoded separately
+/// as a single Fragment." A multi-frame image therefore arrives as one
+/// Fragment per frame, each Fragment a complete single-frame JPEG XL
+/// codestream, so the frame count equals the fragment count. (JPEG 2000 is
+/// the opposite: it MAY split one frame across fragments, which is why that
+/// codec joins fragments - joining them here would fuse independent
+/// codestreams.)
 fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-    let codestream = super::jpeg2000_native::extract_codestream(dicom_bytes)?;
-    let image = JxlImage::builder()
-        .read(codestream.as_slice())
-        .map_err(|e| CodecError::DecodeFailed(format!("jxl parse: {e}")))?;
+    let meta = super::jpegls::parse_jpegls_meta(dicom_bytes)?;
+    let fragments = super::jpegls::extract_encapsulated_fragments(dicom_bytes)?;
+    let frames = meta.frames.max(1) as usize;
 
-    let w = image.width() as usize;
-    let h = image.height() as usize;
-    // The codestream's own colour bit depth decides the container width, the
-    // same rule the JPEG 2000 codec applies: DICOM BitsAllocated (0028,0100)
-    // is the CONTAINER width - PS3.5 7.1 - so a 10-bit codestream decodes
-    // into 16-bit samples and must be reported as 16, not 10.
-    let bits = image.image_header().metadata.bit_depth.bits_per_sample();
-    let bps = (bits.max(8) as usize).div_ceil(8);
-    if bps > 2 {
-        return Err(CodecError::DecodeFailed(format!(
-            "Unsupported JXL bit depth: {bits} bits/sample"
-        )));
-    }
-
-    let render = image
-        .render_frame(0)
-        .map_err(|e| CodecError::DecodeFailed(format!("jxl render: {e}")))?;
-    // stream_no_alpha drops a stored alpha channel (DICOM has no alpha) but
-    // keeps the black channel of a CMYK codestream, which the channel-count
-    // check below then refuses.
-    let mut stream = render.stream_no_alpha();
-    let channels = stream.channels() as usize;
-
-    // Conformance gate: every codestream channel must be described by
-    // Samples per Pixel (0028,0002). A mismatch has no legal DICOM
-    // representation (PS3.3 C.7.6.3.1.1/C.7.6.3.1.2, PS3.5 A.4.4), so any
-    // channel selection would be arbitrary -> refuse, never guess a plane.
-    let spp = super::jpeg2000_native::samples_per_pixel_of(dicom_bytes) as usize;
-    if channels != spp {
+    // PS3.5 A.4.12: one Fragment per Frame. The fragment count IS the frame
+    // count; a mismatch means the value contradicts its own NumberOfFrames.
+    if fragments.len() != frames {
         return Err(CodecError::NonConformantCodestream(format!(
-            "JXL codestream has {channels} channels but SamplesPerPixel={spp}: non-conformant DICOM"
+            "JXL: {} fragment(s) for NumberOfFrames {}: PS3.5 A.4.12 requires one fragment per frame",
+            fragments.len(),
+            frames
         )));
     }
 
-    let pixels = w
-        .checked_mul(h)
+    let spp = meta.samples_per_pixel as usize;
+    let rows = meta.rows as usize;
+    let columns = meta.columns as usize;
+    let pixels = rows
+        .checked_mul(columns)
         .ok_or_else(|| CodecError::DecodeFailed("JXL dimensions overflow".into()))?;
-    let samples = pixels
-        .checked_mul(channels)
-        .ok_or_else(|| CodecError::DecodeFailed("JXL sample count overflow".into()))?;
 
-    // DecodedPixels is planar (RRR...GGG...BBB...). jxl-oxide streams
-    // interleaved (RGBRGB...), so colour is de-interleaved; monochrome is a
-    // single plane and passes through unchanged.
-    let mut data = Vec::with_capacity(
-        samples
-            .checked_mul(bps)
-            .ok_or_else(|| CodecError::DecodeFailed("JXL byte count overflow".into()))?,
-    );
-    if bps == 1 {
-        let mut interleaved = vec![0u8; samples];
-        let written = stream.write_to_buffer::<u8>(&mut interleaved);
-        if written != samples {
-            return Err(CodecError::DecodeFailed(format!(
-                "JXL stream short: {written} of {samples} samples"
+    let mut bps: Option<usize> = None;
+    // DecodedPixels is planar, whole-image, frame-major: all frames of plane
+    // R, then all frames of plane G... Each Fragment decodes into one frame's
+    // planes, appended here in frame order (the jpegls layout).
+    let mut planes: Vec<Vec<u8>> = (0..spp).map(|_| Vec::with_capacity(pixels)).collect();
+
+    for (frame, fragment) in fragments.iter().enumerate() {
+        let image = JxlImage::builder()
+            .read(fragment.as_slice())
+            .map_err(|e| CodecError::DecodeFailed(format!("jxl parse: {e}")))?;
+
+        // PS3.5 8.2.15: the Pixel Data attributes (Rows, Columns) "shall
+        // contain Values that are consistent with the characteristics of the
+        // compressed data stream". Checking the codestream's own size against
+        // the (u16) DICOM metadata BEFORE rendering makes the u16 dimensions
+        // authoritative, so the values returned below cannot be a truncated
+        // reading of a larger codestream.
+        if image.width() != meta.columns as u32 || image.height() != meta.rows as u32 {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "JXL codestream is {}x{} but DICOM metadata is {}x{}",
+                image.width(),
+                image.height(),
+                meta.columns,
+                meta.rows
             )));
         }
-        for c in 0..channels {
-            for p in 0..pixels {
-                data.push(interleaved[p * channels + c]);
+
+        // The codestream's own colour bit depth decides the container width,
+        // the same rule the JPEG 2000 codec applies: DICOM BitsAllocated
+        // (0028,0100) is the CONTAINER width - PS3.5 7.1 - so a 10-bit
+        // codestream decodes into 16-bit samples and must be reported as 16,
+        // not 10.
+        let bits = image.image_header().metadata.bit_depth.bits_per_sample();
+        let frame_bps = (bits.max(8) as usize).div_ceil(8);
+        if frame_bps > 2 {
+            return Err(CodecError::DecodeFailed(format!(
+                "Unsupported JXL bit depth: {bits} bits/sample"
+            )));
+        }
+        match bps {
+            None => bps = Some(frame_bps),
+            Some(b) if b != frame_bps => {
+                // A conformant multi-frame image declares one BitsAllocated /
+                // BitsStored for every frame (PS3.5 8.1.1); a frame that
+                // changes the container width cannot be described by a single
+                // set of attributes.
+                return Err(CodecError::NonConformantCodestream(format!(
+                    "JXL frame {frame} bit depth {bits} differs from the first frame"
+                )));
             }
+            Some(_) => {}
         }
-    } else {
-        let mut interleaved = vec![0u16; samples];
-        let written = stream.write_to_buffer::<u16>(&mut interleaved);
-        if written != samples {
-            return Err(CodecError::DecodeFailed(format!(
-                "JXL stream short: {written} of {samples} samples"
+
+        let render = image
+            .render_frame(0)
+            .map_err(|e| CodecError::DecodeFailed(format!("jxl render: {e}")))?;
+        // stream_no_alpha drops a stored alpha channel (DICOM has no alpha) but
+        // keeps the black channel of a CMYK codestream, which the channel-count
+        // check below then refuses.
+        let mut stream = render.stream_no_alpha();
+        let channels = stream.channels() as usize;
+
+        // Conformance gate: every codestream channel must be described by
+        // Samples per Pixel (0028,0002). A mismatch has no legal DICOM
+        // representation (PS3.3 C.7.6.3.1.1/C.7.6.3.1.2, PS3.5 8.2.15), so any
+        // channel selection would be arbitrary -> refuse, never guess a plane.
+        if channels != spp {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "JXL codestream has {channels} channels but SamplesPerPixel={spp}: non-conformant DICOM"
             )));
         }
-        for c in 0..channels {
-            for p in 0..pixels {
-                data.extend_from_slice(&interleaved[p * channels + c].to_le_bytes());
+
+        let samples = pixels
+            .checked_mul(channels)
+            .ok_or_else(|| CodecError::DecodeFailed("JXL sample count overflow".into()))?;
+
+        // DecodedPixels is planar (RRR...GGG...BBB...). jxl-oxide streams
+        // interleaved (RGBRGB...), so colour is de-interleaved; monochrome is a
+        // single plane and passes through unchanged.
+        if frame_bps == 1 {
+            let mut interleaved = vec![0u8; samples];
+            let written = stream.write_to_buffer::<u8>(&mut interleaved);
+            if written != samples {
+                return Err(CodecError::DecodeFailed(format!(
+                    "JXL stream short: {written} of {samples} samples"
+                )));
+            }
+            for c in 0..channels {
+                let plane = &mut planes[c];
+                for p in 0..pixels {
+                    plane.push(interleaved[p * channels + c]);
+                }
+            }
+        } else {
+            let mut interleaved = vec![0u16; samples];
+            let written = stream.write_to_buffer::<u16>(&mut interleaved);
+            if written != samples {
+                return Err(CodecError::DecodeFailed(format!(
+                    "JXL stream short: {written} of {samples} samples"
+                )));
+            }
+            // jxl-oxide write_to_buffer::<u16> scales integer samples to the
+            // FULL u16 range: parse_integer_sample normalises a 12-bit sample
+            // to [0,1] and the u16 writer then multiplies by 65535, so the
+            // original 4095 comes back as 65535. DICOM stores the sample in a
+            // 16-bit container with BitsStored=12 (PS3.5 8.1.1), so the low 12
+            // bits must carry the original value: downshift by 16 - bits.
+            // Lossless must preserve the original bits (PS3.5 8.2.15).
+            if (9..16).contains(&bits) {
+                let shift = 16 - bits;
+                for v in &mut interleaved {
+                    *v >>= shift;
+                }
+            }
+            for c in 0..channels {
+                let plane = &mut planes[c];
+                for p in 0..pixels {
+                    plane.extend_from_slice(&interleaved[p * channels + c].to_le_bytes());
+                }
             }
         }
     }
 
+    let bps = bps.ok_or_else(|| CodecError::DecodeFailed("JXL: no frame decoded".into()))?;
+    let data: Vec<u8> = planes.into_iter().flatten().collect();
     Ok(DecodedPixels {
         data,
-        rows: h as u16,
-        columns: w as u16,
-        samples_per_pixel: channels as u8,
+        rows: meta.rows,
+        columns: meta.columns,
+        samples_per_pixel: meta.samples_per_pixel,
         bits_allocated: (bps * 8) as u8,
         // PS3.3 C.7.6.3.1.1: the colour interpretation is fixed by the channel
         // count, but the grayscale polarity is NOT - a MONOCHROME1 source
         // keeps its polarity through the decode (same rule as the JPEG 2000
         // codec).
-        photometric_interpretation: if channels == 3 {
+        photometric_interpretation: if spp == 3 {
             "RGB".into()
         } else {
             super::jpeg2000_native::photometric_interpretation_of(dicom_bytes)

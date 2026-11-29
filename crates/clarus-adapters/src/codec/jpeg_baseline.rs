@@ -36,6 +36,16 @@ pub struct JpegBaselineCodec;
 /// partial row without opening the door to a second frame.
 const DECODE_BUFFER_SLACK_BYTES: usize = 64 * 1024;
 
+/// Ceiling on the sample count the DECLARED DICOM geometry may ask for, in
+/// bytes at three bytes per pixel (1 GiB).
+///
+/// Rows and Columns are u16, so a header can declare 65535 x 65535 - about
+/// 12.9 GiB at three bytes per pixel - and nothing downstream could carry such
+/// a frame. The check runs before the first frame is parsed, so a lying header
+/// is refused without the decoder seeing it at all. The same ceiling the JPEG
+/// XL output budget uses, so the two codecs refuse the same sizes.
+const JPEG_DECODE_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+
 impl DicomCodec for JpegBaselineCodec {
     fn transfer_syntax_uid(&self) -> &'static str {
         ts_uid::JPEG_BASELINE
@@ -73,6 +83,32 @@ impl DicomCodec for JpegBaselineCodec {
         }
 
         let pixel_count = meta.rows as usize * meta.columns as usize;
+        // Budget from the VALIDATED DICOM geometry, applied before any frame is
+        // parsed. This is deliberately the FIRST bound, ahead of the decoder's:
+        // Rows/Columns are u16, so the metadata alone can declare a size no
+        // consumer could hold, and refusing it here costs nothing.
+        //
+        // What the decoder's own limit does and does not do, verified against
+        // jpeg-decoder 0.3.2 (decoder.rs): `read_info` calls
+        // `decode_internal(true, ..)` and returns right after `parse_sof`
+        // (line 383), BEFORE the SOS branch that allocates the coefficient
+        // planes (line 401). `set_max_decoding_buffer_size` is consulted only
+        // in `decode_planes` (line 636), i.e. inside `decode()`. So the header
+        // parse allocates nothing sized by the codestream's declared geometry,
+        // and setting the limit between `read_info` and `decode` - where the
+        // code below sets it - is early enough. The residual is the coefficient
+        // planes of a codestream the dims check ACCEPTED, which are bounded by
+        // the same u16 geometry as the budget below.
+        let declared = pixel_count
+            .checked_mul(3)
+            .ok_or_else(|| CodecError::DecodeFailed("JPEG Baseline: size overflow".into()))?;
+        if declared > JPEG_DECODE_BUDGET_BYTES {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "JPEG Baseline: declared geometry {}x{} needs up to {declared} bytes, \
+                 above the {JPEG_DECODE_BUDGET_BYTES}-byte decode budget",
+                meta.columns, meta.rows
+            )));
+        }
         let mut samples = 0usize;
         // Per-frame planar buffers, then assembled per-plane frame-major
         // (all frames of R, then all frames of G... - codec convention).
@@ -355,11 +391,42 @@ const MARKER_END_OF_CODESTREAM: [u8; 2] = [0xFF, 0xD9];
 /// A marker inside compressed entropy data is impossible by construction: JPEG
 /// byte-stuffs every 0xFF in entropy-coded segments (T.81 B.1.1.5), and a JPEG
 /// 2000 code-block segment is protected by the bit-stuffing of its arithmetic
-/// coder (A.4.4), so the only 0xFFD9 in either codestream is its end.
-fn split_at_codestream_endings(
+/// coder (A.4.4), so the only 0xFFD9 in either codestream's ENTROPY data is
+/// its end.
+///
+/// That is not the same as "the only 0xFFD9 in the codestream". A COM or APPn
+/// segment payload is NOT entropy-coded and may legally contain the byte pair,
+/// so a raw byte scan counts a comment as a frame boundary. Those two segment
+/// families are the ones skipped here, by their declared length (T.81 B.1.1.4:
+/// the length includes its own two bytes): after a COM (0xFFFE) or APPn
+/// (0xFFE0-0xFFEF) marker, that many bytes are consumed as payload, so a 0xFFD9
+/// inside a comment does not end the frame.
+///
+/// The skip is deliberately limited to COM/APPn rather than every marker with
+/// a length field. JPEG 2000's tile-part structure (SOT with its fixed 10-byte
+/// segment followed by tile-part data, PS3.5 A.4.4 / ISO 15444-1 A.4.4) does
+/// not follow the JPEG segment chain, so a general "skip every length" walk
+/// breaks J2K frame splitting - and the J2K entropy-coded data is bit-stuffed
+/// anyway, so COM is the only J2K segment that can carry a false 0xFFD9.
+pub(crate) fn split_at_codestream_endings(
     fragments: Vec<Vec<u8>>,
     frames: usize,
 ) -> Result<Vec<Vec<u8>>, CodecError> {
+    /// What the scanner expects next.
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        /// Scanning codestream bytes for 0xFF.
+        Code,
+        /// Saw 0xFF; the next byte is a marker code.
+        AfterMarker,
+        /// Waiting for the HIGH byte of a COM/APPn segment length.
+        LengthHigh,
+        /// Waiting for the LOW byte of a COM/APPn segment length.
+        LengthLow(u8),
+        /// Owing `n` payload bytes of the current COM/APPn segment.
+        Payload(usize),
+    }
+
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(frames);
     let mut current: Vec<u8> = Vec::new();
     // A marker may be split across two Items, so the scan runs over the
@@ -374,7 +441,7 @@ fn split_at_codestream_endings(
     // codestreams both begin with 0xFF (SOI / SOC), so no real codestream
     // starts with the byte this removes.
     let mut skip_pad = false;
-    let mut pending_ff = false;
+    let mut state = State::Code;
     for fragment in fragments {
         for &byte in &fragment {
             if skip_pad {
@@ -383,23 +450,82 @@ fn split_at_codestream_endings(
                     continue;
                 }
             }
-            if pending_ff {
-                pending_ff = false;
-                current.push(0xFF);
-                if byte == MARKER_END_OF_CODESTREAM[1] {
+            state = match state {
+                State::Payload(remaining) => {
                     current.push(byte);
-                    out.push(std::mem::take(&mut current));
-                    skip_pad = true;
-                    continue;
+                    if remaining <= 1 {
+                        State::Code
+                    } else {
+                        State::Payload(remaining - 1)
+                    }
                 }
-            }
-            if byte == MARKER_END_OF_CODESTREAM[0] {
-                pending_ff = true;
-            } else {
-                current.push(byte);
-            }
+                State::LengthHigh => {
+                    current.push(byte);
+                    State::LengthLow(byte)
+                }
+                State::LengthLow(high) => {
+                    current.push(byte);
+                    let length = (u16::from(high) << 8) | u16::from(byte);
+                    // T.81 B.1.1.4: the length includes its own two bytes, so a
+                    // length below 2 cannot cover itself.
+                    if length < 2 {
+                        return Err(CodecError::DecodeFailed(format!(
+                            "JPEG: marker segment declares length {length}, which cannot \
+                             cover its own length field"
+                        )));
+                    }
+                    let owed = usize::from(length - 2);
+                    if owed == 0 {
+                        State::Code
+                    } else {
+                        State::Payload(owed)
+                    }
+                }
+                State::AfterMarker => {
+                    current.push(0xFF);
+                    match byte {
+                        0xD9 => {
+                            current.push(byte);
+                            out.push(std::mem::take(&mut current));
+                            skip_pad = true;
+                            State::Code
+                        }
+                        // T.81 B.2.4.5 / ISO 15444-1 A.4.4: COM (FFFE) and the
+                        // APPn family (FFE0..FFEF) carry a length field and are
+                        // the only segments in either format whose payload may
+                        // hold a bare 0xFFD9. Everything else keeps the original
+                        // byte scan, which is what the J2K tile-part structure
+                        // needs.
+                        0xFE | 0xE0..=0xEF => {
+                            current.push(byte);
+                            State::LengthHigh
+                        }
+                        // A second 0xFF is not a marker code: entropy-coded
+                        // data can contain FF followed by FF (the J2K coder
+                        // emits it, and JPEG's byte-stuffing inserts at most one
+                        // 00). Dropping the first and rescanning the second
+                        // keeps the scanner in step; keeping both and pushing
+                        // the following D9 as data is how a real EOI got
+                        // swallowed.
+                        0xFF => State::AfterMarker,
+                        _ => {
+                            current.push(byte);
+                            State::Code
+                        }
+                    }
+                }
+                State::Code => {
+                    if byte == MARKER_END_OF_CODESTREAM[0] {
+                        State::AfterMarker
+                    } else {
+                        current.push(byte);
+                        State::Code
+                    }
+                }
+            };
         }
     }
+    let pending_ff = state == State::AfterMarker;
     if pending_ff {
         // The value ended on a lone 0xFF that is not part of a marker.
         current.push(0xFF);
@@ -860,6 +986,54 @@ fn planar_to_interleaved(data: &[u8], rows: usize, cols: usize) -> Vec<u8> {
         interleaved[i * 3 + 2] = data[2 * pc + i];
     }
     interleaved
+}
+
+/// The inverse of [`interleaved_to_planar_into`]: one flat PLANAR buffer to
+/// one frame of INTERLEAVED samples.
+///
+/// The encode boundary needs this because `DecodedPixels.data` is planar (the
+/// decode contract: plane R for every pixel, then plane G, then plane B) while
+/// the JPEG 2000 encoder and the baseline JPEG encoder both take interleaved
+/// samples. Getting it wrong is silent and produces a picture whose channel
+/// COUNT is right and whose channel ORDER is not, so the same function serves
+/// every encoder rather than each carrying its own loop. Any component count
+/// and a sample width of 1 or 2 bytes, matching the decode-side helper.
+pub(crate) fn planar_to_interleaved_into(
+    planar: &[u8],
+    components: usize,
+    columns: usize,
+    rows: usize,
+    bytes_per_sample: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    let pixels = rows
+        .checked_mul(columns)
+        .ok_or_else(|| CodecError::EncodeFailed("pixel count overflow".into()))?;
+    let channel_bytes = pixels
+        .checked_mul(bytes_per_sample)
+        .ok_or_else(|| CodecError::EncodeFailed("plane size overflow".into()))?;
+    let expected = channel_bytes
+        .checked_mul(components)
+        .ok_or_else(|| CodecError::EncodeFailed("planar size overflow".into()))?;
+    if planar.len() != expected {
+        return Err(CodecError::EncodeFailed(format!(
+            "planar buffer is {} bytes for {columns}x{rows}x{components} component(s) of \
+             {bytes_per_sample} byte(s), expected {expected}",
+            planar.len()
+        )));
+    }
+    let stride = components * bytes_per_sample;
+    out.clear();
+    out.resize(pixels * stride, 0);
+    for component in 0..components {
+        let plane = component * channel_bytes;
+        for pixel in 0..pixels {
+            let from = plane + pixel * bytes_per_sample;
+            let to = pixel * stride + component * bytes_per_sample;
+            out[to..to + bytes_per_sample].copy_from_slice(&planar[from..from + bytes_per_sample]);
+        }
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -1328,6 +1502,72 @@ mod tests {
         assert!(text.contains("4x8"), "the declared Columns x Rows: {text}");
     }
 
+    /// A codestream with a valid frame header but NO scan data proves the dims
+    /// check runs BEFORE the entropy decode: a mismatched size is refused for
+    /// the size (a conformance error), while a matching size gets past the
+    /// check and fails later, in the decoder. Without the ordering the two
+    /// cases would be indistinguishable, because both end in an error.
+    #[test]
+    fn the_dims_check_runs_before_the_entropy_decode() {
+        // A real frame's header, then everything from SOS onwards removed: the
+        // headers (SOI..SOF/DHT/SOS) remain, the scans do not.
+        let frame = encode_frame(9, 8, 8);
+        let sos = frame
+            .windows(2)
+            .position(|w| w == [0xFF, 0xDA])
+            .expect("an encoded frame carries an SOS marker");
+        let header_only = &frame[..sos];
+
+        // Same declared geometry as the codestream: the size check passes and
+        // the failure comes from the missing scan.
+        let matching = build_instance(8, 8, 1, &[], &[header_only.to_vec()]);
+        let err = JpegBaselineCodec.decode(&matching).unwrap_err();
+        assert!(
+            !matches!(err, CodecError::NonConformantCodestream(_)),
+            "with matching dims the failure must come from the missing scan, not the \
+             size check - got a conformance refusal, which would mean the size check ran \
+             after the decode: {err:?}"
+        );
+
+        // Different declared geometry: the size check fires first, so the error
+        // IS a conformance refusal and names the two sizes.
+        let mismatched = build_instance(4, 4, 1, &[], &[header_only.to_vec()]);
+        let err = JpegBaselineCodec.decode(&mismatched).unwrap_err();
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "a dims mismatch is refused for the size, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("8x8"),
+            "names the codestream's size: {err}"
+        );
+    }
+
+    /// The declared DICOM geometry is capped before any frame is parsed. Rows
+    /// and Columns are u16, so a header can ask for 65535 x 65535 (~12.9 GiB at
+    /// three bytes per pixel) with no codestream to justify it. The refusal
+    /// must happen on the metadata alone.
+    #[test]
+    fn a_declared_geometry_above_the_budget_is_refused_before_parsing() {
+        // A tiny valid 8x8 frame, declared as 65535 x 65535.
+        let frame = encode_frame(3, 8, 8);
+        let data = build_instance(65535, 65535, 1, &[], &[frame]);
+        let err = JpegBaselineCodec.decode(&data).unwrap_err();
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "an impossible declared size is a conformance refusal, got {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("budget"),
+            "the refusal names the budget: {text}"
+        );
+        assert!(
+            text.contains("65535"),
+            "the refusal names the declared size: {text}"
+        );
+    }
+
     fn encode_frame(v: u8, rows: u16, columns: u16) -> Vec<u8> {
         let pixels = DecodedPixels {
             data: vec![v; rows as usize * columns as usize],
@@ -1669,6 +1909,32 @@ mod tests {
         );
         // Fewer fragments than frames cannot carry enough markers.
         assert!(group_fragments_by_frame(vec![vec![1u8, 2]], Vec::new(), 2).is_err());
+    }
+
+    /// T81 B.2.4.5: a COM segment payload is not entropy-coded, so it may hold
+    /// the two bytes of EOI. A raw byte scan counted that comment as a frame
+    /// boundary and then failed the frame count. The length must be parsed.
+    #[test]
+    fn an_eoi_inside_a_com_segment_does_not_split_the_frame() {
+        // Frame 1: data, then COM (FFFE) with length 6 and a payload of
+        // "FF D9 00 00", then real data and the real EOI.
+        let frame_one = vec![
+            0x11u8, 0xFF, 0xFE, 0x00, 0x06, 0xFF, 0xD9, 0x00, 0x00, 0x22, 0xFF, 0xD9,
+        ];
+        let frame_two = vec![0x33u8, 0xFF, 0xD9];
+        let out =
+            group_fragments_by_frame(vec![frame_one.clone(), frame_two.clone()], Vec::new(), 2)
+                .expect("a COM payload containing 0xFFD9 is not a frame boundary");
+        assert_eq!(out.len(), 2, "two frames");
+        assert_eq!(out[0], frame_one, "frame 1 kept its comment intact");
+        assert_eq!(out[1], frame_two);
+
+        // An APPn segment behaves the same way (FFE1 = APP1).
+        let with_app = vec![0x44u8, 0xFF, 0xE1, 0x00, 0x04, 0xFF, 0xD9, 0x55, 0xFF, 0xD9];
+        let out =
+            group_fragments_by_frame(vec![with_app.clone(), frame_two.clone()], Vec::new(), 2)
+                .expect("an APPn payload containing 0xFFD9 is not a frame boundary");
+        assert_eq!(out[0], with_app, "frame 1 kept its APPn intact");
     }
 
     /// PS3.5 6.2 Table 6.2-1: an SV element inside an item must not be read

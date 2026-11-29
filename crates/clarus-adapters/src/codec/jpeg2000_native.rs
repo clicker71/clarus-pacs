@@ -233,8 +233,9 @@ pub(crate) fn photometric_interpretation_of(data: &[u8]) -> Option<String> {
 }
 
 fn encode_lossless(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
+    let interleaved = encoder_samples(pixels)?;
     let samples = J2kLosslessSamples::new(
-        &pixels.data,
+        &interleaved,
         pixels.columns as u32,
         pixels.rows as u32,
         pixels.samples_per_pixel as u16,
@@ -254,8 +255,9 @@ fn encode_lossless(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, 
 }
 
 fn encode_lossy(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
+    let interleaved = encoder_samples(pixels)?;
     let samples = J2kLossySamples::new(
-        &pixels.data,
+        &interleaved,
         pixels.columns as u32,
         pixels.rows as u32,
         pixels.samples_per_pixel as u16,
@@ -269,6 +271,34 @@ fn encode_lossy(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, Cod
     let encoded: EncodedLossyJ2k = j2k::encode_j2k_lossy(samples, &options)
         .map_err(|e| CodecError::EncodeFailed(format!("j2k encode: {e}")))?;
     Ok(encoded.codestream)
+}
+
+/// The sample bytes the JPEG 2000 encoders take, in the layout they expect.
+///
+/// `DecodedPixels.data` is PLANAR (plane R for every pixel, then G, then B),
+/// which is the decode contract every consumer of this crate shares, while
+/// `J2kLosslessSamples::new` / `J2kLossySamples::new` read INTERLEAVED samples
+/// (R,G,B per pixel) when spp==3. Handing the planar buffer straight to the
+/// encoder fed successive red samples as one pixel's R,G,B: the output had the
+/// right channel count and the wrong channel order, so a J2K -> J2K colour
+/// transcode came back striped or grey and the codestream was still valid.
+/// Monochrome is one plane and needs no conversion.
+fn encoder_samples(pixels: &DecodedPixels) -> Result<Vec<u8>, CodecError> {
+    let components = pixels.samples_per_pixel as usize;
+    if components <= 1 {
+        return Ok(pixels.data.clone());
+    }
+    let bytes_per_sample = (pixels.bits_allocated as usize).div_ceil(8);
+    let mut interleaved = Vec::new();
+    super::jpeg_baseline::planar_to_interleaved_into(
+        &pixels.data,
+        components,
+        pixels.columns as usize,
+        pixels.rows as usize,
+        bytes_per_sample,
+        &mut interleaved,
+    )?;
+    Ok(interleaved)
 }
 
 // -- Codec structs ---------------------------------------------------------
@@ -430,11 +460,48 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
         // MONOCHROME2 did not invert the samples, so the returned value
         // contradicted both the file and the bytes.
         photometric_interpretation: if spp == 3 {
-            "RGB".into()
+            // PS3.3 C.7.6.3.1.1 with PS3.5 8.2.4: the codestream's component
+            // samples are returned in the colour space the codestream was
+            // encoded in, and the j2k engine performs no colour transform - a
+            // YBR_FULL source asked for as Rgb8 yields the Y, Cb and Cr planes
+            // UNCHANGED (fixture: Y=100, Cb=Cr=128 comes back as
+            // [100,128,128]). Labelling those samples "RGB" presented Cb and Cr
+            // as green and blue, which is a wrong picture with a right size.
+            // No YCbCr->RGB conversion exists in this crate, so anything but
+            // RGB is refused rather than mislabelled.
+            let pi = photometric_interpretation_of(dicom_bytes);
+            match pi.as_deref() {
+                None | Some("RGB") => "RGB".into(),
+                Some(other) => {
+                    return Err(CodecError::NonConformantCodestream(format!(
+                        "J2K: PhotometricInterpretation {other} is not RGB, and this decoder \
+                         performs no colour transform - the samples are returned in the \
+                         codestream's own colour space, so they cannot be relabelled RGB"
+                    )));
+                }
+            }
         } else {
-            photometric_interpretation_of(dicom_bytes)
-                .filter(|pi| pi == "MONOCHROME1")
-                .unwrap_or_else(|| "MONOCHROME2".into())
+            // PS3.3 C.7.6.3.1.2: PALETTE COLOR stores INDICES, and the colour
+            // comes from the Red/Green/Blue Palette Color Lookup Table
+            // (0028,1101-1103 / 0028,1201-1203). This decoder returns the
+            // indices (fixture: a 0..6 ramp comes back as 0,1,2,3...) and no
+            // LUT path exists anywhere in the pipeline, so emitting them as
+            // MONOCHROME2 drew the index number as if it were luminance - a
+            // different picture, not a degraded one.
+            match photometric_interpretation_of(dicom_bytes).as_deref() {
+                Some("PALETTE COLOR") => {
+                    return Err(CodecError::NonConformantCodestream(
+                        "J2K: PALETTE COLOR needs the palette lookup table, which this \
+                         decoder does not implement - the decoded samples are indices, \
+                         not luminance"
+                            .into(),
+                    ));
+                }
+                other => other
+                    .filter(|pi| *pi == "MONOCHROME1")
+                    .unwrap_or("MONOCHROME2")
+                    .into(),
+            }
         },
     })
 }
@@ -653,12 +720,136 @@ mod tests {
         encoded.codestream
     }
 
+    /// PS3.3 C.7.6.3.1.1: a YBR_FULL codestream is NOT converted by the j2k
+    /// engine - the fixture's Y=100, Cb=Cr=128 comes back as the planes
+    /// [100,128,128]. Relabelling those planes RGB presented Cb and Cr as green
+    /// and blue, so the decoder refuses instead of emitting a wrong picture.
+    #[test]
+    fn a_ybr_full_codestream_is_refused_not_mislabelled_rgb() {
+        let (w, h) = (4u32, 4u32);
+        let plane = (w * h) as usize;
+        let mut ybr = Vec::with_capacity(plane * 3);
+        for _ in 0..plane {
+            ybr.push(100u8); // Y
+            ybr.push(128u8); // Cb
+            ybr.push(128u8); // Cr
+        }
+        let codestream = encode_j2k(&ybr, w, h, 3, 8, false);
+        let dicom = wrap_j2k("YBR_FULL", 3, &codestream);
+        let err = Jpeg2000NativeLosslessCodec.decode(&dicom).unwrap_err();
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("YBR_FULL"),
+            "the refusal names the interpretation: {err}"
+        );
+    }
+
+    /// PS3.3 C.7.6.3.1.2: PALETTE COLOR samples are INDICES and the colour
+    /// comes from a lookup table this decoder does not implement. Emitting the
+    /// indices as MONOCHROME2 drew the index number as luminance.
+    #[test]
+    fn a_palette_color_codestream_is_refused() {
+        let (w, h) = (4u32, 4u32);
+        let plane = (w * h) as usize;
+        let indices: Vec<u8> = (0..plane).map(|i| (i % 7) as u8).collect();
+        let codestream = encode_j2k(&indices, w, h, 1, 8, false);
+        let dicom = wrap_j2k("PALETTE COLOR", 1, &codestream);
+        let err = Jpeg2000NativeLosslessCodec.decode(&dicom).unwrap_err();
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("PALETTE COLOR"),
+            "the refusal names the interpretation: {err}"
+        );
+    }
+
+    /// A plain RGB source still decodes: the new gate must not refuse the
+    /// honest case. Without this, "refuse everything colour" would pass the
+    /// two tests above.
+    #[test]
+    fn an_rgb_codestream_still_decodes_as_rgb() {
+        let (w, h) = (4u32, 4u32);
+        let plane = (w * h) as usize;
+        let mut rgb = Vec::with_capacity(plane * 3);
+        for i in 0..plane {
+            rgb.push(10u8);
+            rgb.push(100u8);
+            rgb.push(200u8 + i as u8);
+        }
+        let codestream = encode_j2k(&rgb, w, h, 3, 8, false);
+        let dicom = wrap_j2k("RGB", 3, &codestream);
+        let px = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect("a conformant RGB codestream decodes");
+        assert_eq!(px.photometric_interpretation, "RGB");
+        assert_eq!(px.data[0], 10);
+        assert_eq!(px.data[plane], 100);
+        assert_eq!(px.data[2 * plane], 200);
+    }
+
+    /// T1: the ENCODE boundary takes INTERLEAVED samples, `DecodedPixels` is
+    /// planar. Feeding planar bytes straight in fed successive red samples as
+    /// one pixel's R,G,B - a valid codestream with the wrong channel order.
+    /// Distinct per-channel values make the swap observable.
+    #[test]
+    fn planar_decode_reencodes_to_the_same_interleaved_samples() {
+        let (w, h) = (4u32, 4u32);
+        let plane = (w * h) as usize;
+        // Distinct constants per channel: any rotation or interleave mistake
+        // moves 10/100/200 into the wrong plane.
+        let mut planar = Vec::with_capacity(plane * 3);
+        planar.extend(std::iter::repeat_n(10u8, plane)); // R
+        planar.extend(std::iter::repeat_n(100u8, plane)); // G
+        planar.extend(std::iter::repeat_n(200u8, plane)); // B
+        let pixels = DecodedPixels {
+            data: planar,
+            rows: h as u16,
+            columns: w as u16,
+            samples_per_pixel: 3,
+            bits_allocated: 8,
+            photometric_interpretation: "RGB".into(),
+        };
+        let meta = DicomMeta {
+            rows: h as u16,
+            columns: w as u16,
+            samples_per_pixel: 3,
+            bits_allocated: 8,
+            bits_stored: 8,
+            photometric_interpretation: "RGB".into(),
+            planar_configuration: Some(0),
+            pixel_representation: 0,
+            frames: 1,
+        };
+        let codestream = encode_lossless(&pixels, &meta).expect("encode");
+        let dicom = wrap_j2k("RGB", 3, &codestream);
+        let back = Jpeg2000NativeLosslessCodec.decode(&dicom).expect("decode");
+        let n = (w * h) as usize;
+        for plane_index in 0..3 {
+            let expected = [10u8, 100, 200][plane_index];
+            let actual = back.data[plane_index * n];
+            assert_eq!(
+                actual, expected,
+                "plane {plane_index} came back {actual}, expected {expected}"
+            );
+        }
+    }
+
     /// Every truncation of the PixelData header must return Ok or Err, never
     /// an index-out-of-bounds panic. The length reads after the VR/reserved
     /// bytes used to index the buffer without checking the slice end. A cut
     /// past the fragment is still a valid extraction, so Ok is acceptable per
     /// cut - the property under test is "no panic", plus that the full buffer
     /// decodes and some cut is an error (so the loop is not vacuous).
+    ///
+    /// The walk is exercised through BOTH readers: the test-only extractor and
+    /// the production decoder. Testing only the extractor left the decode path
+    /// (the one a request actually reaches) with no truncation coverage at all,
+    /// so a panic there would have shipped.
     #[test]
     fn a_truncated_pixel_data_header_is_an_error_not_a_panic() {
         let codestream = encode_j2k(&[0u8; 4], 2, 2, 1, 8, false);
@@ -667,15 +858,29 @@ mod tests {
             extract_codestream(&full).is_ok(),
             "the full buffer extracts"
         );
+        assert!(
+            Jpeg2000NativeLosslessCodec.decode(&full).is_ok(),
+            "the full buffer decodes"
+        );
+
         let mut saw_err = false;
+        let mut decode_ok = 0usize;
         for cut in 0..full.len() {
             let truncated = &full[..cut];
             match extract_codestream(truncated) {
                 Ok(_) => {}
                 Err(_) => saw_err = true,
             }
+            // The production path must also survive every cut without a panic.
+            if Jpeg2000NativeLosslessCodec.decode(truncated).is_ok() {
+                decode_ok += 1;
+            }
         }
         assert!(saw_err, "at least one truncation must be an error");
+        assert!(
+            decode_ok < full.len(),
+            "some truncation must be refused by the production decoder too"
+        );
     }
 
     /// A 5-component MONOCHROME codestream with SPP=1 has no legal DICOM

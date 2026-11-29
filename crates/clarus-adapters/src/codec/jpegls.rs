@@ -701,15 +701,61 @@ pub(crate) fn parse_jpegls_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
     // carry signal and shall never exceed BitsAllocated (0028,0100). Reading
     // BitsAllocated here declared a 12-bit-in-16 CT as 16-bit, so the
     // re-encoded output carried BitsStored=16 / HighBit=15.
-    let bits_stored: u8 = find_tag_u16(data, TAG_BITS_STORED)
-        .map(|v| v as u8)
-        .filter(|v| *v > 0 && *v <= bits_allocated)
-        .unwrap_or(bits_allocated);
-    let photometric_interpretation = find_tag_str(data, TAG_PHOTOMETRIC_INTERPRETATION)
-        .unwrap_or_else(|| "MONOCHROME2".to_string());
-    let frames: u32 = find_tag_str(data, TAG_NUMBER_OF_FRAMES)
-        .and_then(|s| s.trim().trim_end_matches('\0').parse().ok())
-        .unwrap_or(1);
+    //
+    // ABSENT means "the source did not state it", and BitsAllocated is the only
+    // defensible default; PRESENT but outside 1..=BitsAllocated is a value that
+    // would silently change the output (HighBit follows from it), so it is
+    // refused rather than replaced.
+    let bits_stored: u8 = match find_tag_u16(data, TAG_BITS_STORED) {
+        None => bits_allocated,
+        Some(0) => {
+            return Err(CodecError::InvalidMetadata(
+                "BitsStored (0028,0101) is present but 0".into(),
+            ));
+        }
+        Some(v) if v > u16::from(bits_allocated) => {
+            return Err(CodecError::InvalidMetadata(format!(
+                "BitsStored {v} exceeds BitsAllocated {bits_allocated} (PS3.5 8.1.1)"
+            )));
+        }
+        Some(v) => v as u8,
+    };
+    // An empty value is present-but-unusable, not absent: PS3.3 C.7.6.3.1.2
+    // makes PhotometricInterpretation Type 1, so a zero-length element is a
+    // malformed file rather than a request for the default.
+    let photometric_interpretation: String =
+        match find_tag_str(data, TAG_PHOTOMETRIC_INTERPRETATION) {
+            None => "MONOCHROME2".to_string(),
+            Some(text) if text.trim().is_empty() => {
+                return Err(CodecError::InvalidMetadata(
+                    "PhotometricInterpretation (0028,0004) is present but empty".into(),
+                ));
+            }
+            Some(text) => text,
+        };
+    // PS3.3 C.7.6.3.1.4: NumberOfFrames is an IS value. An ABSENT element means
+    // one frame; a PRESENT one that will not parse, or that names zero frames,
+    // is a malformed file. `parse().ok().unwrap_or(1)` turned a present "abc"
+    // into a single-frame image with no complaint, and this helper is shared by
+    // the JPEG-LS, JPEG 2000 and JPEG XL decoders, so the same silence reached
+    // three codecs.
+    let frames: u32 = match find_tag_str(data, TAG_NUMBER_OF_FRAMES) {
+        None => 1,
+        Some(text) => {
+            let trimmed = text.trim().trim_end_matches('\0').trim();
+            let parsed: u32 = trimmed.parse().map_err(|_| {
+                CodecError::InvalidMetadata(format!(
+                    "NumberOfFrames (0028,0008) is not a number: {trimmed:?}"
+                ))
+            })?;
+            if parsed == 0 {
+                return Err(CodecError::InvalidMetadata(
+                    "NumberOfFrames (0028,0008) is present but 0".into(),
+                ));
+            }
+            parsed
+        }
+    };
 
     Ok(DicomMeta {
         rows,
@@ -719,7 +765,21 @@ pub(crate) fn parse_jpegls_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
         bits_stored,
         photometric_interpretation,
         planar_configuration: None,
-        pixel_representation: find_tag_u16(data, TAG_PIXEL_REPRESENTATION).unwrap_or(0),
+        // PS3.3 C.7.6.3.1.3: PixelRepresentation is Type 1, but 0 (unsigned) is
+        // also what every consumer here expects, and an out-of-range value has
+        // no other legal reading - unlike BitsStored it does not scale the
+        // samples, it only picks the sign convention, so a stray value is a
+        // refusable file rather than a defaultable one. 0/1 are the only legal
+        // values (PS3.5 8.1.1 Table 8.1-2).
+        pixel_representation: match find_tag_u16(data, TAG_PIXEL_REPRESENTATION) {
+            None | Some(0) => 0,
+            Some(1) => 1,
+            Some(other) => {
+                return Err(CodecError::InvalidMetadata(format!(
+                    "PixelRepresentation (0028,0103) must be 0 or 1, got {other}"
+                )));
+            }
+        },
         frames,
     })
 }
@@ -872,6 +932,137 @@ fn find_tag_u16(data: &[u8], target: (u16, u16)) -> Option<u16> {
             None
         }
     })
+}
+
+/// Read a US element by tag, refusing one whose VR or length is not US.
+///
+/// [`find_tag_u16`] returns the first two bytes of whatever the element holds,
+/// so an SS (signed short) Rows read back as an unsigned count and a zero-length
+/// element read back as 0 - both silently. PS3.5 6.2 with the PS3.3 Image Pixel
+/// Module fixes the VR of Rows/Columns at US and the length at exactly 2 bytes
+/// (one Value, 16 bits), so a value element that is not US/2 is a malformed
+/// file rather than a number to reinterpret. `None` distinguishes "absent" (the
+/// caller reports a missing attribute) from `Some(Err)` "present but wrong".
+pub(crate) fn find_tag_us_checked(
+    data: &[u8],
+    target: (u16, u16),
+) -> Result<Option<u16>, CodecError> {
+    let Some((bytes, vr)) = find_tag_bytes_with_vr(data, target)? else {
+        return Ok(None);
+    };
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    // PS3.5 Table 6.2-1: US is a short-form VR, so `vr` is the two VR bytes.
+    if &vr != b"US" {
+        return Err(CodecError::InvalidMetadata(format!(
+            "({:04X},{:04X}) has VR {:?}, expected US",
+            target.0,
+            target.1,
+            String::from_utf8_lossy(&vr)
+        )));
+    }
+    if bytes.len() != 2 {
+        return Err(CodecError::InvalidMetadata(format!(
+            "({:04X},{:04X}) is {} bytes, expected 2 for a single US value",
+            target.0,
+            target.1,
+            bytes.len()
+        )));
+    }
+    Ok(Some(u16::from_le_bytes([bytes[0], bytes[1]])))
+}
+
+/// An element's raw value together with its VR.
+type TagValueAndVr = (Option<Vec<u8>>, [u8; 2]);
+
+/// [`find_tag_bytes`] with the element's VR alongside the value.
+fn find_tag_bytes_with_vr(
+    data: &[u8],
+    target: (u16, u16),
+) -> Result<Option<TagValueAndVr>, CodecError> {
+    let mut pos = dicom_start(data).ok_or_else(|| {
+        CodecError::InvalidMetadata("no DICOM preamble or meta group to parse".into())
+    })?;
+    let end = data.len();
+
+    while pos + 4 <= end {
+        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        if g != 0x0002 {
+            break;
+        }
+        pos += 4;
+        if !skip_explicit(data, &mut pos) {
+            return Err(CodecError::InvalidMetadata(
+                "malformed meta-header element".into(),
+            ));
+        }
+    }
+
+    let mut depth: usize = 0;
+    while pos + 4 <= end {
+        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let e = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+
+        if g == 0xFFFE {
+            if pos + 8 > end {
+                return Ok(None);
+            }
+            let len =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                    as usize;
+            match (e, len) {
+                (0xE000, 0xFFFF_FFFF) => {
+                    depth += 1;
+                    pos += 8;
+                }
+                (0xE000, _) => pos = pos.saturating_add(8).saturating_add(len),
+                (0xE00D | 0xE0DD, _) => {
+                    depth = depth.saturating_sub(1);
+                    pos += 8;
+                }
+                _ => pos += 8,
+            }
+            continue;
+        }
+
+        pos += 4;
+        let vr_bytes = data.get(pos..pos + 2).ok_or_else(|| {
+            CodecError::InvalidMetadata(format!("({g:04X},{e:04X}) has a truncated VR"))
+        })?;
+        let vr = [vr_bytes[0], vr_bytes[1]];
+        let value = super::vr_widths::explicit_value(data, pos, false).ok_or_else(|| {
+            CodecError::InvalidMetadata(format!("({g:04X},{e:04X}) has a malformed header"))
+        })?;
+
+        if depth == 0 && (g, e) == target {
+            if value.len == super::vr_widths::UNDEFINED_LENGTH {
+                return Ok(Some((Some(Vec::new()), vr)));
+            }
+            let bytes = data
+                .get(value.start..value.start + value.len)
+                .ok_or_else(|| {
+                    CodecError::InvalidMetadata(format!(
+                        "({g:04X},{e:04X}) value runs past the end of the dataset"
+                    ))
+                })?;
+            return Ok(Some((Some(bytes.to_vec()), vr)));
+        }
+
+        if value.len == super::vr_widths::UNDEFINED_LENGTH {
+            pos = pos.saturating_add(value.header_len);
+            depth += 1;
+        } else {
+            pos = pos
+                .saturating_add(value.header_len)
+                .saturating_add(value.len);
+            if !value.len.is_multiple_of(2) {
+                pos = pos.saturating_add(1); // PS3.5 7.1 pad byte
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 fn find_tag_str(data: &[u8], target: (u16, u16)) -> Option<String> {
@@ -1218,6 +1409,129 @@ mod tests {
         roundtrip_mono(&data, w, h, 8, &JpeglsLosslessCodec);
     }
 
+    /// PS3.3 C.7.6.3.1.4: NumberOfFrames is IS. A PRESENT value that will not
+    /// parse used to fall back to one frame, so "abc" decoded as a single-frame
+    /// image with no complaint - and this helper is shared by the JPEG-LS,
+    /// JPEG 2000 and JPEG XL decoders, so the silence reached all three.
+    #[test]
+    fn a_present_but_unparsable_frame_count_is_refused() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut out, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 2);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 2);
+        append_dicom_tag_u16(&mut out, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut out, TAG_BITS_ALLOCATED, 8);
+        append_dicom_tag_str(&mut out, TAG_NUMBER_OF_FRAMES, "IS", "abc");
+
+        let err = parse_jpegls_meta(&out).expect_err("a present \"abc\" must be refused");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("NumberOfFrames"),
+            "the refusal names the attribute: {err}"
+        );
+
+        // Zero frames is equally impossible to honour.
+        let zero = {
+            let mut z = Vec::new();
+            z.extend_from_slice(&[0u8; 128]);
+            z.extend_from_slice(b"DICM");
+            append_dicom_tag_str(&mut z, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+            append_dicom_tag_u16(&mut z, TAG_ROWS, 2);
+            append_dicom_tag_u16(&mut z, TAG_COLUMNS, 2);
+            append_dicom_tag_u16(&mut z, TAG_SAMPLES_PER_PIXEL, 1);
+            append_dicom_tag_u16(&mut z, TAG_BITS_ALLOCATED, 8);
+            append_dicom_tag_str(&mut z, TAG_NUMBER_OF_FRAMES, "IS", "0");
+            z
+        };
+        let err = parse_jpegls_meta(&zero).expect_err("zero frames is refused");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+
+        // An ABSENT NumberOfFrames still means one frame (PS3.3 C.7.6.3.1.4).
+        let mut absent = Vec::new();
+        absent.extend_from_slice(&[0u8; 128]);
+        absent.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut absent, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        append_dicom_tag_u16(&mut absent, TAG_ROWS, 2);
+        append_dicom_tag_u16(&mut absent, TAG_COLUMNS, 2);
+        append_dicom_tag_u16(&mut absent, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut absent, TAG_BITS_ALLOCATED, 8);
+        let meta = parse_jpegls_meta(&absent).expect("metadata");
+        assert_eq!(meta.frames, 1, "absent means one frame");
+    }
+
+    /// PS3.5 6.2: Rows/Columns are US with a length of exactly 2. The shared
+    /// reader used to take the first two bytes whatever the VR said, so an SS
+    /// element was read as an unsigned count.
+    #[test]
+    fn an_ss_rows_element_is_refused() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut out, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        // (0028,0010) declared SS instead of US.
+        out.extend_from_slice(&0x0028u16.to_le_bytes());
+        out.extend_from_slice(&0x0010u16.to_le_bytes());
+        out.extend_from_slice(b"SS");
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&(-4i16).to_le_bytes());
+        let err = find_tag_us_checked(&out, TAG_ROWS).expect_err("SS is not US");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("expected US"),
+            "the refusal names the VR: {err}"
+        );
+
+        // A US element of the wrong length is refused too.
+        let mut short = Vec::new();
+        short.extend_from_slice(&[0u8; 128]);
+        short.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut short, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        short.extend_from_slice(&0x0028u16.to_le_bytes());
+        short.extend_from_slice(&0x0010u16.to_le_bytes());
+        short.extend_from_slice(b"US");
+        short.extend_from_slice(&4u16.to_le_bytes());
+        short.extend_from_slice(&[1u8, 0, 2, 0]);
+        let err = find_tag_us_checked(&short, TAG_ROWS).expect_err("4 bytes is not one US");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+    }
+
+    /// PS3.5 7.5: an undefined-length sequence BEFORE Rows must be stepped
+    /// over, not entered. The deleted `extract_us` walked into the item stream
+    /// and reported Rows missing.
+    #[test]
+    fn rows_after_an_undefined_length_sequence_is_still_found() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut out, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        // (0008,1190) SQ, undefined length, one defined item, then the close.
+        out.extend_from_slice(&0x0008u16.to_le_bytes());
+        out.extend_from_slice(&0x1190u16.to_le_bytes());
+        out.extend_from_slice(b"SQ");
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&[0xAA; 4]);
+        out.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        // Now Rows and Columns, top level.
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 7);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 9);
+
+        assert_eq!(
+            find_tag_us_checked(&out, TAG_ROWS).expect("walk"),
+            Some(7),
+            "Rows is found after the undefined-length sequence"
+        );
+        assert_eq!(
+            find_tag_us_checked(&out, TAG_COLUMNS).expect("walk"),
+            Some(9)
+        );
+    }
+
     #[test]
     fn jpegls_nearlossless_roundtrip_8bit() {
         let w = 16u16;
@@ -1312,11 +1626,39 @@ mod tests {
             "BitsStored decides, not BitsAllocated"
         );
 
-        // A BitsStored above BitsAllocated is not a legal declaration, so it
-        // is clamped rather than believed (PS3.5 8.1.1).
+        // A BitsStored above BitsAllocated is not a legal declaration (PS3.5
+        // 8.1.1). It used to be CLAMPED to BitsAllocated, which silently
+        // replaced a value the source stated with one it did not - the
+        // HighBit that follows from it then described different samples. A
+        // PRESENT-but-impossible value is now refused; only an ABSENT one
+        // defaults to BitsAllocated.
         let wider = replace_u16_value(&out, TAG_BITS_STORED, 20).expect("replace");
-        let meta = parse_jpegls_meta(&wider).expect("metadata");
-        assert_eq!(meta.bits_stored, 16, "clamped to BitsAllocated");
+        let err = parse_jpegls_meta(&wider).expect_err("BitsStored > BitsAllocated is refused");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("BitsStored 20"),
+            "the refusal names the value: {err}"
+        );
+
+        // An ABSENT BitsStored still falls back to BitsAllocated: that is a
+        // missing declaration, not a wrong one.
+        let mut absent = Vec::new();
+        absent.extend_from_slice(&[0u8; 128]);
+        absent.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut absent, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        append_dicom_tag_u16(&mut absent, TAG_ROWS, 2);
+        append_dicom_tag_u16(&mut absent, TAG_COLUMNS, 2);
+        append_dicom_tag_u16(&mut absent, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut absent, TAG_BITS_ALLOCATED, 16);
+        append_dicom_tag_u16(&mut absent, TAG_PIXEL_REPRESENTATION, 1);
+        append_dicom_tag_str(
+            &mut absent,
+            TAG_PHOTOMETRIC_INTERPRETATION,
+            "CS",
+            "MONOCHROME2",
+        );
+        let meta = parse_jpegls_meta(&absent).expect("metadata");
+        assert_eq!(meta.bits_stored, 16, "absent defaults to BitsAllocated");
     }
 
     /// Overwrite a US element's value in place (same length, so every offset

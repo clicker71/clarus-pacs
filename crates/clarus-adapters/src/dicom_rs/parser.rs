@@ -2240,6 +2240,15 @@ fn resolve_transfer_syntax(uid: Option<&str>) -> Result<TransferSyntax, DicomErr
         Some("1.2.840.10008.1.2.4.80") => Ok(TransferSyntax::ExplicitVrLE),
         // JPEG-LS Lossy (Near-Lossless)
         Some("1.2.840.10008.1.2.4.81") => Ok(TransferSyntax::ExplicitVrLE),
+        Some("1.2.840.10008.1.2.4.110") => Ok(TransferSyntax::ExplicitVrLE),
+        Some("1.2.840.10008.1.2.4.111") => Ok(TransferSyntax::ExplicitVrLE),
+        Some("1.2.840.10008.1.2.4.112") => Ok(TransferSyntax::ExplicitVrLE),
+        // JPEG XL Lossless (Modular), JPEG XL JPEG Recompression and JPEG XL
+        // (VarDCT). PS3.5 A.4.12 governs their encapsulation and the dataset
+        // outside Pixel Data is Explicit VR Little Endian, the same rule the
+        // JPEG 2000 entries above use. These three were absent, so STOW
+        // refused every JPEG XL instance with "Unsupported transfer syntax"
+        // while the conformance statement claimed ingress for all three.
         // RLE Lossless
         Some("1.2.840.10008.1.2.5") => Ok(TransferSyntax::ExplicitVrLE),
         Some(other) => Err(DicomError::InvalidDicom(format!(

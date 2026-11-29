@@ -38,6 +38,18 @@ use super::{CodecError, DecodedPixels, DicomCodec, DicomMeta, ts_uid};
 /// output is bounded separately and only this transient needs a number.
 const JXL_READ_ALLOC_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 
+/// Budget for the DECODED output of one instance, in bytes (1 GiB).
+///
+/// The per-frame reserve is `rows * columns * samples * 2`, and Rows/Columns
+/// are u16: a conformant 65535 x 65535 8-bit RGB study declares ~12 GiB of
+/// output, which is far past anything this pipeline can hand to a consumer and
+/// past what the decode is willing to allocate. The budget is checked from the
+/// VERIFIED geometry (after the codestream dimensions agree with the metadata),
+/// so it bounds real geometry rather than a metadata lie - the lie itself is
+/// refused by `verify_codestream_dims`. 1 GiB holds a 16-bit RGB 8192 x 8192
+/// study, well past any clinical single frame.
+const JXL_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+
 /// Decode an encapsulated DICOM object whose fragments are JPEG XL codestreams.
 ///
 /// PS3.5 A.4.12: "For JPEG XL encoding, each Frame shall be encoded separately
@@ -74,7 +86,14 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
     // DecodedPixels is planar, whole-image, frame-major: all frames of plane
     // R, then all frames of plane G... Each Fragment decodes into one frame's
     // planes, appended here in frame order (the jpegls layout).
-    let mut planes: Vec<Vec<u8>> = (0..spp).map(|_| Vec::with_capacity(pixels)).collect();
+    //
+    // Created EMPTY on purpose. Rows/Columns are u16, so a metadata lie
+    // (65535 x 65535) asks for ~4 GiB per plane in one `with_capacity` call -
+    // and that call would run BEFORE the codestream dimensions are checked, so
+    // no later refusal could undo it. The reserve happens once the first
+    // codestream has been verified against the metadata (see below), which is
+    // the allocate-after-validate rule `rle.rs` applies to its output buffer.
+    let mut planes: Vec<Vec<u8>> = (0..spp).map(|_| Vec::new()).collect();
 
     for (frame, fragment) in fragments.iter().enumerate() {
         // The header parse allocates for whatever size the codestream declares,
@@ -95,12 +114,51 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
         // reading of a larger codestream.
         super::verify_codestream_dims(image.width(), image.height(), meta.columns, meta.rows)?;
 
+        // The dimensions are now known to agree with the DICOM metadata, so the
+        // per-frame output size is bounded by the u16 Rows/Columns and the
+        // reserve is safe to make. Checked against an explicit budget anyway:
+        // the reserve is `pixels * spp * bytes` for EVERY frame, so a legitimate
+        // 65535x65535 8-bit RGB study would still be 12 GiB of output, and an
+        // allocation that large is a refusal rather than a decode.
+        let frame_bytes = pixels
+            .checked_mul(spp)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| CodecError::DecodeFailed("JXL output size overflow".into()))?;
+        let total_bytes = frame_bytes
+            .checked_mul(frames)
+            .ok_or_else(|| CodecError::DecodeFailed("JXL output size overflow".into()))?;
+        if total_bytes > JXL_OUTPUT_LIMIT_BYTES {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "JXL: {columns}x{rows}x{spp} x {frames} frame(s) needs {total_bytes} bytes, \
+                 above the {JXL_OUTPUT_LIMIT_BYTES}-byte decode budget"
+            )));
+        }
+        if planes[0].capacity() < pixels {
+            for plane in &mut planes {
+                plane.reserve_exact(pixels);
+            }
+        }
+
         // The codestream's own colour bit depth decides the container width,
         // the same rule the JPEG 2000 codec applies: DICOM BitsAllocated
         // (0028,0100) is the CONTAINER width - PS3.5 7.1 - so a 10-bit
         // codestream decodes into 16-bit samples and must be reported as 16,
         // not 10.
         let bits = image.image_header().metadata.bit_depth.bits_per_sample();
+        // A floating-point codestream has no DICOM representation: the integer
+        // path below normalises to a full-scale range and the writer would
+        // scale and clamp values whose contract is a float exponent and
+        // mantissa. Refusing is the only honest answer until a float DICOM
+        // container exists.
+        if matches!(
+            image.image_header().metadata.bit_depth,
+            jxl_oxide::image::BitDepth::FloatSample { .. }
+        ) {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "JXL frame {frame} carries floating-point samples ({bits} bits/sample): \
+                 DICOM has no float pixel container"
+            )));
+        }
         let frame_bps = (bits.max(8) as usize).div_ceil(8);
         if frame_bps > 2 {
             return Err(CodecError::DecodeFailed(format!(
@@ -122,6 +180,25 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
             Some(_) => {}
         }
         bps.get_or_insert(frame_bps);
+
+        // PS3.5 8.1.1 / 8.2.15: Bits Stored (0028,0101) is the number of bits
+        // that carry the sample, and the codestream precision "shall be
+        // consistent with" it. Comparing frames to each other (above) says
+        // nothing about the DICOM attribute: a 12-bit codestream laboured
+        // under BitsStored=10 decodes fine here and is then written out with
+        // HighBit=9, which silently reinterprets the top two bits as padding.
+        // A source that declares MORE precision than the codestream carries is
+        // a different fault - the sample would be up-shifted into a container
+        // whose padding bits the source claimed held data - so the two
+        // directions are both refused, and only when the attribute is PRESENT.
+        if let Some(stored) = super::bits_stored_of(dicom_bytes)
+            && stored as u32 != bits
+        {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "JXL codestream is {bits} bits/sample but BitsStored is {stored}: \
+                 PS3.5 8.2.15 requires the stream to be consistent with the attribute"
+            )));
+        }
 
         let render = image
             .render_frame(0)
@@ -224,13 +301,35 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
         // PS3.3 C.7.6.3.1.1: the colour interpretation is fixed by the channel
         // count, but the grayscale polarity is NOT - a MONOCHROME1 source
         // keeps its polarity through the decode (same rule as the JPEG 2000
-        // codec).
+        // codec). A colour codestream is only honestly RGB when the source
+        // says so: jxl-oxide returns the channels as stored, so a YBR_FULL
+        // source would be presented as R,G,B with Cb and Cr in the wrong
+        // planes - the same mislabelling the JPEG 2000 decoder refuses.
         photometric_interpretation: if spp == 3 {
-            "RGB".into()
+            match super::jpeg2000_native::photometric_interpretation_of(dicom_bytes).as_deref() {
+                None | Some("RGB") => "RGB".into(),
+                Some(other) => {
+                    return Err(CodecError::NonConformantCodestream(format!(
+                        "JXL: PhotometricInterpretation {other} is not RGB, and this decoder \
+                         performs no colour transform - the channels are returned as stored"
+                    )));
+                }
+            }
         } else {
-            super::jpeg2000_native::photometric_interpretation_of(dicom_bytes)
-                .filter(|pi| pi == "MONOCHROME1")
-                .unwrap_or_else(|| "MONOCHROME2".into())
+            match super::jpeg2000_native::photometric_interpretation_of(dicom_bytes).as_deref() {
+                Some("PALETTE COLOR") => {
+                    return Err(CodecError::NonConformantCodestream(
+                        "JXL: PALETTE COLOR needs the palette lookup table, which this \
+                         decoder does not implement - the decoded samples are indices, \
+                         not luminance"
+                            .into(),
+                    ));
+                }
+                other => other
+                    .filter(|pi| *pi == "MONOCHROME1")
+                    .unwrap_or("MONOCHROME2")
+                    .into(),
+            }
         },
     })
 }

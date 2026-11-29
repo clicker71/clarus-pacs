@@ -115,11 +115,18 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError>
         meta_columns,
         meta_rows,
     )?;
-    // Second bound, with the geometry verified: 16-bit samples make the
-    // widest output two bytes per pixel, and the slack covers a padded row.
-    decoder.set_max_decoding_buffer_size(
-        usize::from(meta_rows) * usize::from(meta_columns) * 2 + 64 * 1024,
-    );
+    // Second bound, with the geometry verified. `set_max_decoding_buffer_size`
+    // counts SAMPLES, not bytes (jpeg-decoder 0.3.2 decoder.rs:636 multiplies
+    // components x width x height and compares that number directly), so the
+    // limit has to be the DECODED sample count. Two bytes per pixel assumed
+    // monochrome-16-bit and rejected every valid 3-component frame: a 512x512
+    // 8-bit RGB frame is 786432 samples against a `rows*cols*2` limit of
+    // 589824.
+    let components = decoded_sample_count_per_pixel(header.pixel_format);
+    let samples_limit = usize::from(meta_rows)
+        .saturating_mul(usize::from(meta_columns))
+        .saturating_mul(components);
+    decoder.set_max_decoding_buffer_size(samples_limit.saturating_add(64 * 1024));
 
     let pixels = decoder
         .decode()
@@ -168,6 +175,21 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError>
         bits_allocated: bits,
         photometric_interpretation: pi,
     })
+}
+
+/// How many SAMPLES one output pixel carries for a jpeg-decoder pixel format.
+///
+/// This is the unit `set_max_decoding_buffer_size` is expressed in: the crate
+/// multiplies components x width x height and compares the product against the
+/// limit (decoder.rs:636), so the limit must be a sample count, not a byte
+/// count. A three-component format therefore needs three samples per pixel
+/// even though an 8-bit sample is a single byte.
+fn decoded_sample_count_per_pixel(format: jpeg_decoder::PixelFormat) -> usize {
+    match format {
+        jpeg_decoder::PixelFormat::L8 | jpeg_decoder::PixelFormat::L16 => 1,
+        jpeg_decoder::PixelFormat::RGB24 => 3,
+        jpeg_decoder::PixelFormat::CMYK32 => 4,
+    }
 }
 
 // -- Helpers -----------------------------------------------------------
@@ -302,73 +324,19 @@ fn number_of_frames(dicom_bytes: &[u8]) -> Result<u32, CodecError> {
 /// codestream against - and decoding it would report the codestream's own size
 /// as the image geometry, which is how this path behaved before the check
 /// existed. A missing value is therefore a metadata error, not a default.
+///
+/// The read goes through `jpegls::find_tag_us_checked`, the depth-tracking
+/// walker that handles undefined-length sequences and validates the VR. This
+/// file used to carry its own [`extract_us`], which did neither: an
+/// undefined-length sequence BEFORE Rows made the walker step into the item
+/// stream and report Rows "missing", and an SS-VR element was read as an
+/// unsigned count. Two walkers for one job is how they drifted apart.
 fn parse_lossless_meta(dicom_bytes: &[u8]) -> Result<(u16, u16), CodecError> {
-    let rows = extract_us(dicom_bytes, super::TAG_ROWS)
+    let rows = super::jpegls::find_tag_us_checked(dicom_bytes, super::TAG_ROWS)?
         .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
-    let columns = extract_us(dicom_bytes, super::TAG_COLUMNS)
+    let columns = super::jpegls::find_tag_us_checked(dicom_bytes, super::TAG_COLUMNS)?
         .ok_or_else(|| CodecError::InvalidMetadata("Missing Columns (0028,0011)".into()))?;
     Ok((columns, rows))
-}
-
-/// Read a US element by tag from the dataset (Explicit VR Little Endian).
-fn extract_us(dicom_bytes: &[u8], (target_g, target_e): (u16, u16)) -> Option<u16> {
-    let mut pos = if dicom_bytes.len() >= 132 && &dicom_bytes[128..132] == b"DICM" {
-        132
-    } else {
-        0
-    };
-    while pos + 4 <= dicom_bytes.len() && u16_le(dicom_bytes, pos) == 0x0002 {
-        pos += 4;
-        if pos + 2 > dicom_bytes.len() {
-            return None;
-        }
-        let long = super::is_long_form_vr(dicom_bytes.get(pos..pos + 2)?);
-        pos += 2;
-        let length = if long {
-            pos += 2;
-            let value = u32_from_slice(dicom_bytes.get(pos..pos + 4)?) as usize;
-            pos += 4;
-            value
-        } else {
-            let value = u16_le(dicom_bytes, pos) as usize;
-            pos += 2;
-            value
-        };
-        pos += length;
-    }
-    while pos + 4 <= dicom_bytes.len() {
-        let group = u16_le(dicom_bytes, pos);
-        let element = u16_le(dicom_bytes, pos + 2);
-        pos += 4;
-        if group == 0xFFFE {
-            pos += 4;
-            continue;
-        }
-        if pos + 2 > dicom_bytes.len() {
-            return None;
-        }
-        let long = super::is_long_form_vr(dicom_bytes.get(pos..pos + 2)?);
-        pos += 2;
-        let length = if long {
-            pos += 2;
-            let value = u32_from_slice(dicom_bytes.get(pos..pos + 4)?) as usize;
-            pos += 4;
-            value
-        } else {
-            let value = u16_le(dicom_bytes, pos) as usize;
-            pos += 2;
-            value
-        };
-        if (group, element) == (target_g, target_e) {
-            let raw = dicom_bytes.get(pos..pos + length)?;
-            return Some(u16_le(raw, 0));
-        }
-        if group == 0x7FE0 {
-            return None;
-        }
-        pos += length;
-    }
-    None
 }
 
 /// Read the text of a SHORT-form text element (IS/DS/CS/LO/SH) by tag.
@@ -741,6 +709,52 @@ mod tests {
         out.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
         out.extend_from_slice(&0u32.to_le_bytes());
         out
+    }
+
+    /// The decoded-sample budget must be sized from the header's COMPONENT
+    /// count, not from an assumed two bytes per pixel. The old `rows*cols*2`
+    /// formula rejected a valid 512x512 8-bit RGB frame before its first scan
+    /// was read: 786432 samples against a 589824 limit.
+    ///
+    /// LIMIT OF THIS GATE: it pins the arithmetic, not the wiring. Producing a
+    /// real 3-component JPEG Lossless codestream needs an encoder this crate
+    /// does not have, so there is no fixture that would make the decode path
+    /// itself fail with a byte-count limit. The call site reads the component
+    /// count from the header through this function (`decode` above), and the
+    /// comment there states the crate contract; this test keeps the function
+    /// from silently reverting to a constant 2, which is the value that caused
+    /// the rejection.
+    #[test]
+    fn the_decoding_limit_counts_samples_not_bytes() {
+        let (rows, columns) = (512usize, 512usize);
+        let pixels = rows * columns;
+        for (format, expected_components) in [
+            (jpeg_decoder::PixelFormat::L8, 1usize),
+            (jpeg_decoder::PixelFormat::L16, 1),
+            (jpeg_decoder::PixelFormat::RGB24, 3),
+            (jpeg_decoder::PixelFormat::CMYK32, 4),
+        ] {
+            let components = decoded_sample_count_per_pixel(format);
+            assert_eq!(components, expected_components, "{format:?}");
+            let limit = rows * columns * components + 64 * 1024;
+            assert!(
+                limit >= pixels * expected_components,
+                "the limit for {format:?} admits its own sample count"
+            );
+        }
+
+        // The counterexample the fix removes: two samples per pixel is below
+        // what a three-component frame needs, so such a frame was refused.
+        let old_limit = pixels * 2 + 64 * 1024;
+        assert!(
+            old_limit < pixels * 3,
+            "the previous limit was below what a colour frame needs"
+        );
+        assert_ne!(
+            decoded_sample_count_per_pixel(jpeg_decoder::PixelFormat::RGB24),
+            2,
+            "colour must not collapse to the monochrome-16-bit assumption"
+        );
     }
 
     #[test]

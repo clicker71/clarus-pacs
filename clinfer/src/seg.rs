@@ -28,12 +28,13 @@
 //!
 //! # Why the masks are copied rather than packed here
 //!
-//! Bits Allocated 1 means the pixel data is bit-packed. PS3.5 8.1 (CP 1132)
-//! fixes the order: within a byte the FIRST pixel is the LEAST significant
-//! bit, and each row is padded to a byte boundary (PS3.3 C.8.20.2). That is
-//! `numpy.packbits(mask, axis=1, bitorder="little")` - NOT the default
+//! Bits Allocated 1 means the pixel data is bit-packed. PS3.5 8.1 fixes the
+//! order inside a byte: the FIRST pixel is the LEAST significant bit, which
+//! is `numpy.packbits(..., bitorder="little")` - NOT the default
 //! `bitorder="big"`, which puts pixel k in bit 7-k and produces a mask whose
-//! bits are reversed within every byte. So the processor writes the packed
+//! bits are reversed within every byte. The same paragraph packages the bits
+//! CONTINUOUSLY across the Value Field and pads only at its end, so a row
+//! boundary is not a byte boundary. So the processor writes the packed
 //! bytes, this writer copies them VERBATIM into the Pixel Data element, and
 //! the packing order is the processor's single point of responsibility.
 //!
@@ -45,11 +46,12 @@
 //!
 //! # Sizing
 //!
-//! One bit plane is `rows * ceil(cols / 8)` bytes: rows are padded to byte
-//! boundaries, so a width that is not a multiple of 8 costs a whole extra
-//! byte on every row rather than a fraction of one across the frame. That
-//! padding is the same row-major packing the processors produce; only the
-//! bit order inside each byte is theirs to get wrong.
+//! One bit plane is `ceil(rows * cols / 8)` bytes. The bits run straight
+//! across the row ends and the padding is appended once, to the end of the
+//! Value Field (PS3.5 8.1): "the individual Frames are not padded" in a
+//! multi-frame image. A per-row pad is a different image as soon as the
+//! column count is not a multiple of 8 - a 100x100 frame is 1250 bytes, while
+//! the row-aligned reading is 1300 and shifts the next frame by 50.
 //!
 //! A written frame is exactly one plane ([`plane_bytes`]); an ABI mask
 //! FILE is `segments.len() * plane_bytes` ([`frame_bytes`]), one plane per
@@ -156,7 +158,7 @@ pub struct SegFrame {
     /// (0062,000B) Referenced Segment Number: which declared segment this
     /// frame's single bit plane belongs to.
     pub segment_number: u16,
-    /// The packed bit plane, rows padded to byte boundaries. Exactly
+    /// The packed bit plane, continuous across the row ends. Exactly
     /// [`plane_bytes`] of the source geometry.
     pub mask: Vec<u8>,
     /// The source image this frame was derived from. Two frames of two
@@ -258,12 +260,15 @@ pub struct SegIdentity {
 
 /// The number of bytes ONE BIT PLANE of a frame occupies.
 ///
-/// Rows are padded to byte boundaries (PS3.3 C.8.20.2), so a width of 500
-/// costs 63 bytes per row rather than 62.5 rounded down across the frame.
+/// PS3.5 8.1 packs the bits continuously and appends the padding bits to the
+/// end of the whole Value Field, so the plane is `ceil(rows * cols / 8)` and
+/// not `rows * ceil(cols / 8)`: the two differ by a byte per row whenever the
+/// column count is not a multiple of 8, and only the first is the image a
+/// conformant reader decodes.
 #[must_use]
 pub fn plane_bytes(geometry: &Geometry) -> usize {
-    let row_bytes = (geometry.cols as usize).div_ceil(8);
-    row_bytes * geometry.rows as usize
+    let pixels = geometry.rows as usize * geometry.cols as usize;
+    pixels.div_ceil(8)
 }
 
 /// The number of bytes one ABI MASK FILE occupies: one bit plane per
@@ -1359,13 +1364,20 @@ mod tests {
     }
 
     #[test]
-    fn one_plane_costs_rows_times_the_padded_row_width() {
-        // 8 columns is exactly one byte per row.
+    fn one_plane_costs_the_continuous_bit_count() {
+        // 2 rows x 8 pixels is 16 bits, exactly two bytes.
         assert_eq!(plane_bytes(&geometry()), 2);
-        // 9 columns pads each row to two bytes.
+        // 9 columns do not start a new byte: 2 rows x 9 pixels is 18 bits,
+        // three bytes, where the row-aligned reading would take four.
         let mut wide = geometry();
         wide.cols = 9;
-        assert_eq!(plane_bytes(&wide), 4);
+        assert_eq!(plane_bytes(&wide), 3);
+        // 100x100 is the standard's own counterexample (PS3.5 8.1): 1250
+        // bytes, not the 1300 a per-row pad would give.
+        let mut odd = geometry();
+        odd.rows = 100;
+        odd.cols = 100;
+        assert_eq!(plane_bytes(&odd), 1250);
         // 512 and 1024 divide cleanly, which is the realistic case.
         let mut big = geometry();
         big.rows = 512;

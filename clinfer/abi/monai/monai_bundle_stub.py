@@ -15,6 +15,15 @@ that could run the real bundle.
 
 import numpy
 
+# The slice means the stub paints differently, and the row it paints them
+# into, as column offsets from the inner region's first column. Keyed by exact
+# value, so the choice is a dictionary lookup and no arithmetic decides which
+# mask a slice gets: the fixture's slices are plates at 7, 13 and 19, and every
+# other input gets one pixel. Three DISTINCT masks are what lets the roundtrip
+# gate see a mask attached to the wrong frame, and painting one row keeps the
+# three patterns distinct after bit packing.
+MARKER_COLUMNS = {7.0: (0,), 13.0: (0, 1), 19.0: (0, 1, 2)}
+
 
 class Segmenter(object):
     """One model, loaded once and reused."""
@@ -36,29 +45,28 @@ class Segmenter(object):
         same reason a threshold does: a region rather than noise, so a
         viewer shows something recognisable.
 
-        The mask marks the middle quarter of the image, and the number of
-        marked pixels in that region comes from the slice's own mean value
-        (`(mean / 3) mod 3`), so different input gives a different mask. A
-        constant region would make every slice identical and let a
-        mask/frame mix-up pass unnoticed - exactly the bug class the demo's
-        own gate has to see. The region is filled in raster order, so the
-        count also decides which pixels carry the mark.
+        The mask paints the FIRST row of the middle quarter of the image, and
+        WHICH pixels it paints comes from the slice's own mean value, so
+        different input gives a different mask. A constant region would make
+        every slice identical and let a mask/frame mix-up pass unnoticed -
+        exactly the bug class the demo's own gate has to see.
+
+        The pattern is a dictionary lookup on the exact mean: the fixture's
+        slices are plates at three known values, each with its own column
+        offsets, so one slice paints one pixel, the next two and the third
+        three. Nothing is derived from the mean - not a remainder, not a
+        comparison - because the mask a slice gets must be a property of the
+        fixture alone, and one row keeps the three patterns distinct once the
+        frame is bit-packed.
         """
         del affine
         z, rows, columns = volume.shape
         inner_rows = slice(rows // 4, (3 * rows) // 4)
         inner_columns = slice(columns // 4, (3 * columns) // 4)
-        height = len(range(rows)[inner_rows])
-        width = len(range(columns)[inner_columns])
-        region = numpy.zeros((z, height, width), dtype=numpy.uint8)
-        for k in range(z):
-            flat = region[k].reshape(-1)
-            mean = int(volume[k].astype(numpy.float64).mean())
-            # The bundled fixture's slice means (~2007, ~1007, ~7) land on
-            # three different residues under this divisor, and the result never
-            # exceeds the 2x2 region that fixture actually carries.
-            coverage = min(flat.size, (mean // 3) % 3)
-            flat[:coverage] = 1
         mask = numpy.zeros((z, rows, columns), dtype=numpy.uint8)
-        mask[:, inner_rows, inner_columns] = region
+        for k in range(z):
+            mean = float(volume[k].astype(numpy.float64).mean())
+            offsets = MARKER_COLUMNS.get(mean, (0,))
+            for offset in offsets:
+                mask[k, inner_rows.start, inner_columns.start + offset] = 1
         return mask

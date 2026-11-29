@@ -7,12 +7,14 @@ deliberately not a model: no weights, no GPU, no learned parameters. Its
 job is to prove the runtime is model-agnostic - a filter and a network
 reach the same `seg` schema key with no transport difference.
 
-The mask is packed with numpy.packbits, which pads each row to a byte
-boundary. PS3.5 8.1 (CP 1132) fixes the bit order inside a byte: the FIRST
-pixel is the LEAST significant bit, which is `bitorder="little"` - the
-default packs MSB-first and would reverse every byte of every row. clinfer
-copies the bytes into Pixel Data without touching them, so this packing is
-the only place the order is decided.
+The mask is packed with numpy.packbits over the flattened frame: PS3.5 8.1
+carries the bits continuously across the whole Value Field and pads only at
+its end, so a row boundary is NOT a byte boundary (100 columns is 1250 bytes
+for a 100-row frame, not 1300). PS3.5 8.1 fixes the bit order inside a byte:
+the FIRST pixel is the LEAST significant bit, which is `bitorder="little"` -
+the default packs MSB-first and would reverse every byte. clinfer copies the
+bytes into Pixel Data without touching them, so this packing is the only
+place the order is decided.
 
 Run by hand from the work directory, which is also how clinfer runs it:
 
@@ -71,9 +73,10 @@ def process_batch(workdir):
             frame["height"], frame["width"]
         )
 
-        # One mask, one bit per pixel, packed along each row.
+        # One mask, one bit per pixel, packed continuously: PS3.5 8.1 places
+        # the padding at the end of the Value Field, not at the end of a row.
         mask = (image > threshold).astype(np.uint8)
-        packed = np.packbits(mask, axis=1, bitorder="little")
+        packed = np.packbits(mask.ravel(), bitorder="little")
 
         # The mask is a new file, never the frame itself: a derived object
         # may not overwrite the input the run was given.

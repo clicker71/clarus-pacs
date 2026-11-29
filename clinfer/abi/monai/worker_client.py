@@ -79,6 +79,12 @@ def load_address():
     but cannot be read, parsed or completed is fatal to the caller: falling
     back would contact a different daemon than the operator configured, and the
     study would be reported as done against an endpoint nobody chose.
+
+    Every shape error is a `ConfigError`, which is exit 7. A document that is
+    not a JSON object, or a `port` that is not an integer (`null`, a string,
+    a float), used to raise `AttributeError`/`TypeError` out of this function
+    and reach the operator as a traceback - a configuration problem reported
+    as a crash, with no exit status to explain it.
     """
     if os.name != "nt":
         return ("unix", pathlib.Path(__file__).with_name(SOCKET_NAME))
@@ -87,17 +93,29 @@ def load_address():
         return ("tcp", (DEFAULT_HOST, DEFAULT_PORT))
     try:
         settings = json.loads(config.read_text(encoding="utf-8"))
-        host = str(settings.get("host", DEFAULT_HOST))
-        port = int(settings.get("port", DEFAULT_PORT))
-        if port == 0:
-            # Port 0 asks the daemon which port it took. The daemon writes the
-            # number into `monai_worker.port` beside this file, so the two
-            # processes agree without either one guessing.
-            published = pathlib.Path(__file__).with_name("monai_worker.port")
-            port = int(published.read_text(encoding="utf-8").strip())
-        return ("tcp", (host, port))
     except (OSError, ValueError) as error:
         raise ConfigError(f"{config}: {error}") from None
+    if not isinstance(settings, dict):
+        raise ConfigError(f"{config}: the document is a {type(settings).__name__}, not an object")
+    host = settings.get("host", DEFAULT_HOST)
+    if not isinstance(host, str):
+        raise ConfigError(f"{config}: host is {host!r}, not a string")
+    port = settings.get("port", DEFAULT_PORT)
+    # `bool` is an `int` in Python, and `true` is not a port number.
+    if not isinstance(port, int) or isinstance(port, bool):
+        raise ConfigError(f"{config}: port is {port!r}, not an integer")
+    if not 0 <= port <= 65535:
+        raise ConfigError(f"{config}: port {port} is not in 0..65535")
+    if port == 0:
+        # Port 0 asks the daemon which port it took. The daemon writes the
+        # number into `monai_worker.port` beside this file, so the two
+        # processes agree without either one guessing.
+        published = pathlib.Path(__file__).with_name("monai_worker.port")
+        try:
+            port = int(published.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError) as error:
+            raise ConfigError(f"{published}: {error}") from None
+    return ("tcp", (host, port))
 
 
 class ConfigError(Exception):

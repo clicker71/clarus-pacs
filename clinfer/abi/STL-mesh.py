@@ -64,10 +64,29 @@ STEP = 2
 LEVEL = 0.5
 
 # Two slices count as normal to the same axis when their Image Orientation
-# (0020,0037) direction cosines agree to this many millimetres of residual
-# along the volume normal. The bundled fixtures are exactly 0.0 apart; real
-# studies carry float32 rounding from the scanner's matrix.
+# (0020,0037) direction cosines agree to within this tolerance, per component.
+# The bundled fixtures are exactly 0.0 apart; real studies carry float32
+# rounding from the scanner's matrix, and re-serialisation moves the last
+# digit of a DS value without meaning anything - an exact list comparison
+# refused a stack that was one volume.
 ORIENTATION_TOLERANCE_MM = 1e-4
+
+# Largest distance, in millimetres, a slice centre may sit from the line fitted
+# through the stack. 1e-4 mm is two orders below the finest clinical voxel
+# (0.05 mm), so a genuine lateral shift is caught while DS rounding is not.
+LINE_TOLERANCE_MM = 1e-4
+
+# Largest relative difference tolerated between the in-plane spacing of a
+# sampled frame and the first frame's. The manifest reports what each instance
+# declared, and one volume has one in-plane spacing (abi/README.md 3.1.1):
+# inheriting the first frame's value for the rest would scale part of the mesh
+# by a number the source never stated.
+SPACING_TOLERANCE = 1e-6
+
+# Largest relative deviation of a slice step from the mean step. Uniform
+# sampling is the grid marching cubes interpolates on; a mean step over
+# 0, 1, 2, 9, 10 mm would place every slice but the ends off its anatomy.
+STEP_TOLERANCE = 1e-3
 
 # Decimation budget: the clustering grid has this many cells along the
 # longest bounding-box axis. The raw marching-cubes surface of a torso is
@@ -132,10 +151,30 @@ def geometry(manifest, step):
                 f"frame {frame.get('index', '?')} carries no position or "
                 "orientation; the stack cannot be ordered."
             )
-        if [float(v) for v in frame["orientation"]] != orientation:
+        if "pixel_spacing" not in frame:
+            raise SystemExit(
+                f"frame {frame.get('index', '?')} carries no pixel_spacing; one volume "
+                "has one in-plane spacing and this frame does not declare it."
+            )
+        frame_orientation = [float(v) for v in frame["orientation"]]
+        if not all(
+            abs(a - b) <= ORIENTATION_TOLERANCE_MM
+            for a, b in zip(frame_orientation, orientation)
+        ):
             raise SystemExit(
                 f"frame {frame.get('index', '?')} is not acquired in the same "
                 "plane as the first frame, so the stack is not a volume."
+            )
+        frame_spacing = [float(v) for v in frame["pixel_spacing"]]
+        if any(
+            abs(a - b) > SPACING_TOLERANCE * max(abs(b), 1e-9)
+            for a, b in zip(frame_spacing, (row_mm, column_mm))
+        ):
+            raise SystemExit(
+                f"frame {frame.get('index', '?')} declares pixel_spacing "
+                f"{frame_spacing}, the first frame declares {[row_mm, column_mm]}; "
+                "one volume has one in-plane spacing, and inheriting the first "
+                "frame's would scale this slice by a number the source never stated."
             )
         offset = float(np.dot(np.array(frame["position"], dtype=np.float64), normal))
         ordered.append((offset, frame))
@@ -155,6 +194,33 @@ def geometry(manifest, step):
     if len(ordered) >= 2:
         steps = [b[0] - a[0] for a, b in zip(ordered, ordered[1:])]
         slice_mm = sum(steps) / len(steps)
+        # Uniform sampling is what marching cubes interpolates on. A stack
+        # whose steps differ is not that grid, and a mean step would place
+        # every slice but the ends off its own anatomy - the same refusal the
+        # MONAI worker makes, for the same reason.
+        if any(abs(step - slice_mm) > STEP_TOLERANCE * slice_mm for step in steps):
+            raise SystemExit(
+                f"the slice spacing is not uniform "
+                f"({min(steps):.4f}..{max(steps):.4f} mm); a mesh built on a "
+                "mean step would move every slice off its own anatomy."
+            )
+        # Sorting by the projection onto the normal loses any SIDEWAYS shift:
+        # a stack displaced in x or y keeps every projection, and the mesh
+        # would be built as if the slices shared one axis. Each position must
+        # therefore lie on the fitted line - the first position plus k steps
+        # along the normal, within the same tolerance.
+        origin = np.array(ordered[0][1]["position"], dtype=np.float64)
+        for rank, (_, frame) in enumerate(ordered):
+            position = np.array(frame["position"], dtype=np.float64)
+            expected = origin + rank * slice_mm * normal
+            residual = float(np.abs(position - expected).max())
+            if residual > LINE_TOLERANCE_MM:
+                raise SystemExit(
+                    f"frame {frame.get('index', '?')} sits {residual:.3f} mm off "
+                    "the volume normal; slices displaced sideways are not one "
+                    "stack, and meshing them on the line would move voxels the "
+                    "source did not move."
+                )
     else:
         slice_mm = float(first.get("slice_spacing") or row_mm)
 

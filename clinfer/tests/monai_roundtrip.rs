@@ -203,21 +203,17 @@ impl Daemon {
             "{\"host\": \"127.0.0.1\", \"port\": 0}\n",
         )
         .expect("worker config");
-        // The client and the daemon must both find their config beside their
-        // own file, so the client runs from a copy and the config is copied
-        // to both places below.
-        let client_dir = config.path().join("client");
-        std::fs::create_dir_all(&client_dir).expect("client directory");
+        // The client resolves its config, its published port and - on Unix -
+        // its filesystem socket from BESIDE ITSELF, while the daemon binds
+        // each of them beside its own file. Both are copied into one
+        // directory, so the layout the test exercises is the layout the
+        // daemon actually publishes: a client in a `client/` subdirectory
+        // looked for `client/monai_worker.sock`, which nothing ever binds.
         std::fs::copy(
             demo().join("worker_client.py"),
-            client_dir.join("worker_client.py"),
+            config.path().join("worker_client.py"),
         )
         .expect("client copy");
-        std::fs::copy(
-            config.path().join("worker.conf"),
-            client_dir.join("worker.conf"),
-        )
-        .expect("client config copy");
         std::fs::copy(
             demo().join("monai_worker.py"),
             config.path().join("monai_worker.py"),
@@ -247,22 +243,17 @@ impl Daemon {
     /// Wait for the daemon's own ready marker.
     ///
     /// The two platforms publish different things: Windows writes the bound
-    /// port (the client must know which port the OS handed out), Unix creates
-    /// the filesystem socket the client connects. Waiting for the Windows file
-    /// on Unix hung until the timeout against a daemon that was listening.
+    /// port, Unix creates the filesystem socket. Both land beside the daemon
+    /// file, which is also where the client looks - the client runs from that
+    /// directory, so there is nothing left to copy. Waiting for the Windows
+    /// file on Unix hung until the timeout against a daemon that was
+    /// listening.
     fn wait_until_listening(&mut self) {
         let started = Instant::now();
         let port_file = self.config.path().join("monai_worker.port");
         let socket_file = self.config.path().join("monai_worker.sock");
         loop {
             if cfg!(windows) && port_file.is_file() {
-                let port = std::fs::read_to_string(&port_file).expect("published port");
-                // The client reads the port from beside its own file, so the
-                // number is copied into the client's directory: a client and
-                // a daemon that disagreed about the port would look like a
-                // daemon that never answers.
-                std::fs::write(self.config.path().join("client/monai_worker.port"), port)
-                    .expect("client port copy");
                 return;
             }
             if !cfg!(windows) && socket_file.exists() {
@@ -277,7 +268,7 @@ impl Daemon {
 
     fn client(&self, python: &Path, workdir: &Path) -> std::process::Output {
         Command::new(python)
-            .arg(self.config.path().join("client/worker_client.py"))
+            .arg(self.config.path().join("worker_client.py"))
             .arg(workdir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -315,13 +306,47 @@ fn client_exits_zero_and_the_result_parses() {
     let parsed = schema::parse(&bytes, DEFAULT_MAX_RESULT_BYTES).expect("the live result parses");
     assert!(parsed.has_segmentation());
     assert_eq!(parsed.seg.expect("seg").files.len(), FRAMES);
-    for index in 0..FRAMES {
-        let mask = workdir.path().join(format!("mask-{index:04}.raw"));
-        let meta = std::fs::metadata(&mask).expect("one mask file per frame");
-        // One bit per pixel, each 4-pixel row padded to a byte: one byte per
-        // row, four rows per frame (abi/README.md 4.6).
-        assert_eq!(meta.len(), 4, "4x4 mask is 4 bytes");
+    let masks: Vec<Vec<u8>> = (0..FRAMES)
+        .map(|index| {
+            let mask = workdir.path().join(format!("mask-{index:04}.raw"));
+            std::fs::read(&mask).expect("one mask file per frame")
+        })
+        .collect();
+    assert_continuous_4x4_masks(&masks);
+}
+
+/// The 4x4 fixture's masks must be the CONTINUOUS packing of a 4x4 frame -
+/// two bytes, not the four a per-row pad produces - and they must be the
+/// RIGHT two bytes.
+///
+/// The stub fills the inner quarter of a 4x4 slice, rows 1..3 and columns
+/// 1..3, in raster order: a 1, 2 or 3-pixel run starting at pixel 5. LSB-first
+/// over the flattened frame puts pixel k in bit `k % 8` of byte `k / 8`
+/// (PS3.5 8.1), so the three runs are 0x20, 0x60 and 0xE0 in the first byte.
+/// Each fixture slice is a plate at a value the stub recognises, so the three
+/// masks are three different byte pairs - which is what makes an index
+/// mix-up visible rather than plausible.
+fn assert_continuous_4x4_masks(masks: &[Vec<u8>]) {
+    const EXPECTED: [[u8; 2]; 3] = [[0x20, 0x00], [0x60, 0x00], [0xe0, 0x00]];
+    for (index, mask) in masks.iter().enumerate() {
+        assert_eq!(
+            mask.len(),
+            2,
+            "a 4x4 1-bit frame is ceil(4*4/8) = 2 bytes: a row-aligned pack writes 4"
+        );
+        let got = [mask[0], mask[1]];
+        assert!(
+            EXPECTED.contains(&got),
+            "mask {index} is {mask:02x?}; a 4x4 1-bit mask must be one of {EXPECTED:02x?}"
+        );
     }
+    let mut sorted: Vec<[u8; 2]> = masks.iter().map(|mask| [mask[0], mask[1]]).collect();
+    sorted.sort_unstable();
+    assert_eq!(
+        sorted, EXPECTED,
+        "the three slices must carry three DISTINCT masks; identical masks would let a \
+         frame mix-up pass this gate"
+    );
 }
 
 /// Gate G3: a study whose frames carry no Image Plane attributes is REFUSED,
@@ -431,6 +456,10 @@ fn python_snippet(python: &Path, body: &str) -> (bool, String) {
     let output = Command::new(python)
         .args(["-c", body])
         .current_dir(demo())
+        // Pinned for the same reason `Daemon::start` pins it: these gates
+        // import the daemon module, and an ambient variable on the test host
+        // must not switch them onto a torch adapter they cannot run.
+        .env("SEGMENTER_MODULE", "monai_bundle_stub")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -681,11 +710,203 @@ fn a_broken_worker_config_is_a_non_zero_exit() {
     );
 }
 
+/// A `worker.conf` whose JSON is well-formed but whose SHAPE is wrong - not
+/// an object, or a port that is not an integer - is a configuration error
+/// (exit 7), not a traceback.
+///
+/// `null` and `"8757"` are the two shapes a hand-edited file carries: both
+/// look like a port to a reader and neither is one. Reading them leniently
+/// (a string coerced, a null defaulted) would reach an endpoint the operator
+/// did not name, which is the failure exit 7 exists to prevent.
+#[test]
+fn a_worker_config_with_the_wrong_shape_is_a_configuration_error() {
+    let Some(python) = interpreter() else { return };
+    if !cfg!(windows) {
+        // `worker.conf` only steers the Windows TCP transport; on Unix the
+        // filesystem socket is the address and there is nothing to misread.
+        println!("skipped: worker.conf does not select the Unix transport");
+        return;
+    }
+    for settings in [
+        "null\n",
+        "[]\n",
+        "{\"port\": null}\n",
+        "{\"port\": \"8757\"}\n",
+    ] {
+        let scratch = Scratch::new("shape-config");
+        std::fs::copy(
+            demo().join("worker_client.py"),
+            scratch.path().join("worker_client.py"),
+        )
+        .expect("client copy");
+        std::fs::write(scratch.path().join("worker.conf"), settings).expect("worker config");
+        let output = Command::new(&python)
+            .arg(scratch.path().join("worker_client.py"))
+            .arg(scratch.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("client runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "a worker.conf of {settings:?} must be a configuration error, got exit {:?}: {stderr}",
+            output.status.code()
+        );
+        assert!(
+            stderr.contains("worker.conf") && !stderr.contains("Traceback"),
+            "the refusal names the file and is not a traceback, got: {stderr}"
+        );
+    }
+}
+
+/// T1: a mask is packed CONTINUOUSLY, with the padding only at the end of
+/// the Value Field (PS3.5 8.1: the frames of a multi-frame image "are not
+/// padded"). The 4x4 fixture is the case that shows it - its columns are not
+/// a multiple of 8, so a row-aligned pack writes four bytes where the
+/// standard's own reading is two - and the pattern below pins the BYTES, so a
+/// producer that got the size right by packing the wrong rows still fails.
+#[test]
+fn masks_are_packed_continuously_not_row_by_row() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+frame = numpy.zeros((4, 4), dtype=numpy.uint8)
+frame[0, 0] = 1
+frame[0, 1] = 1
+frame[1, 3] = 1
+packed = monai_worker.pack_mask(frame, numpy)
+assert packed == b'\x83\x00', (
+    'a 4x4 frame with pixels 0,1 of row 0 and pixel 3 of row 1 is bits 0,1,7 of '
+    f'one byte = b"\\x83\\x00" (PS3.5 8.1), got {{packed!r}}'
+)
+wide = numpy.zeros((100, 100), dtype=numpy.uint8)
+size = len(monai_worker.pack_mask(wide, numpy))
+assert size == 1250, f'a 100x100 1-bit frame is 1250 bytes (PS3.5 8.1), got {{size}}'
+print('ok', len(packed), size)
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "masks must be packed continuously (PS3.5 8.1), got: {text}"
+    );
+}
+
+/// T3: a peer that connects and says nothing is closed at the deadline
+/// instead of holding the serve loop. The listener's backlog is 1, so one
+/// silent connection used to be one client that never got served.
+#[test]
+fn a_silent_connection_is_closed_at_the_deadline() {
+    let Some(python) = interpreter() else { return };
+    let daemon = Daemon::start(&python);
+    let workdir = Scratch::new("silent-peer");
+    stage("study_ok", workdir.path());
+
+    let body = format!(
+        r#"
+import os, pathlib, socket, sys, time
+sys.path.insert(0, '.')
+import monai_worker
+if os.name != 'nt':
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(120.0)
+    sock.connect(str(pathlib.Path('monai_worker.sock')))
+else:
+    port = int(pathlib.Path('monai_worker.port').read_text(encoding='utf-8').strip())
+    sock = socket.create_connection(('127.0.0.1', port), timeout=120.0)
+# Connect and say nothing: the daemon must hang up on its own.
+sock.settimeout(monai_worker.LINE_DEADLINE_SECS + 60.0)
+started = time.monotonic()
+try:
+    reply = b''
+    while not reply.endswith(b'\n'):
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        reply += chunk
+finally:
+    sock.close()
+elapsed = time.monotonic() - started
+assert reply.startswith(b'ERROR'), f'the silent connection got {{reply!r}}, not a refusal'
+assert elapsed >= monai_worker.LINE_DEADLINE_SECS, f'closed after {{elapsed:.1f}}s, before the deadline'
+
+# And the loop is still serving: the next client completes a task.
+workdir = {workdir:?}
+if os.name != 'nt':
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(120.0)
+    sock.connect(str(pathlib.Path('monai_worker.sock')))
+else:
+    port = int(pathlib.Path('monai_worker.port').read_text(encoding='utf-8').strip())
+    sock = socket.create_connection(('127.0.0.1', port), timeout=120.0)
+sock.sendall(b'WORKDIR ' + os.fsencode(workdir) + b'\n')
+reply = b''
+while not reply.endswith(b'\n'):
+    chunk = sock.recv(4096)
+    if not chunk:
+        break
+    reply += chunk
+sock.close()
+assert reply.decode('utf-8', 'replace').strip() == 'OK', f'expected OK after the silent peer, got {{reply!r}}'
+print('closed after', round(elapsed, 1))
+"#,
+        workdir = workdir.path().to_string_lossy()
+    );
+    let (ok, text) = python_snippet_in(&python, daemon.config.path(), &body);
+    assert!(
+        ok,
+        "a silent connection must be closed at the deadline, got: {text}"
+    );
+}
+
+/// T3: the mask is checked against ALL THREE axes of the source volume, not
+/// only the slice count. A bundle resamples to a spacing of its own, so its
+/// output can have the right number of slices and the wrong grid; writing it
+/// would lay a resampled image over the source.
+#[test]
+fn a_mask_on_the_bundles_own_grid_is_refused() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+root, _document = staged()
+reject = monai_worker.reject_mask_shape
+
+# The correct shape passes.
+reject(numpy.zeros((3, 4, 4), dtype=numpy.uint8), (3, 4, 4), 3)
+
+def refusal(mask, shape, frames):
+    try:
+        reject(mask, shape, frames)
+    except monai_worker.TaskError as error:
+        return str(error)
+    raise AssertionError('a mask of ' + str(mask.shape) + ' was accepted')
+
+message = refusal(numpy.zeros((3, 8, 8), dtype=numpy.uint8), (3, 4, 4), 3)
+assert '3x8x8' in message and '3x4x4' in message, message
+message = refusal(numpy.zeros((2, 4, 4), dtype=numpy.uint8), (3, 4, 4), 3)
+assert '2x4x4' in message, message
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "a mask on the bundle's own grid must be refused, got: {text}"
+    );
+}
+
 /// Run a Python snippet with `dir` as the working directory.
 fn python_snippet_in(python: &Path, dir: &Path, body: &str) -> (bool, String) {
     let output = Command::new(python)
         .args(["-c", body])
         .current_dir(dir)
+        // Same pin as `python_snippet`: the snippet imports the daemon module.
+        .env("SEGMENTER_MODULE", "monai_bundle_stub")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

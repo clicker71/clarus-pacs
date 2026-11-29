@@ -161,7 +161,10 @@ def pack_masks(segments, frame):
     packed = []
     for number in range(1, len(CLASSES) + 1):
         plane = (segments == number).astype(np.uint8)
-        packed.append(np.packbits(plane, axis=1, bitorder="little").tobytes())
+        # Flattened: PS3.5 8.1 carries the bits straight across the row ends
+        # and pads once at the end of the Value Field, so a per-row pad would
+        # shorten nothing and shift every later row by Columns % 8 bits.
+        packed.append(np.packbits(plane.ravel(), bitorder="little").tobytes())
     return packed
 
 

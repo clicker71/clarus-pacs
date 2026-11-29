@@ -491,13 +491,21 @@ Stores one BINARY Segmentation object per study (PS3.3 A.51).
   The list may name them in any order - the frame number, not the array
   position, is what associates a mask with an image.
 
-**Mask layout.** A mask file is bit-packed, one bit per pixel, with each
-row padded to a byte boundary - exactly what `numpy.packbits(mask, axis=1)`
-produces for a 2-D array. A **frame** carries one plane per declared
-segment, one after the other, so its size is `segments * rows * ceil(cols/8)`
-bytes; the object's Pixel Data is the frames concatenated in frame order.
-With one segment this is the `ceil(W*H/8)` shape the threshold filter
-produces.
+**Mask layout.** A mask file is bit-packed, one bit per pixel, carried
+straight across the row ends with the padding added once - at the end of
+the Value Field, never at the end of a row: PS3.5 8.1 says the frames of a
+multi-frame image "are not padded" and that padding bits go "to the end of
+the Value Field". That is `numpy.packbits(mask.ravel(), bitorder="little")`,
+and a **plane** is `ceil(rows * cols / 8)` bytes. A **frame** carries one
+plane per declared segment, one after the other, so its size is
+`segments * ceil(rows * cols / 8)` bytes; the object's Pixel Data is the
+frames concatenated in frame order.
+
+The two readings only differ when the column count is not a multiple of
+8, and then they differ by a byte per row: a 100x100 1-bit frame is 1250
+bytes, while the row-aligned reading is 1300 and shifts the following
+frame by 50. A row-aligned producer writes an image whose rows after the
+first do not decode where a conformant reader puts them.
 
 A file whose size is not exactly that is a **named cancel**: a mask that
 is not the shape of the frame it describes cannot be laid over it. The

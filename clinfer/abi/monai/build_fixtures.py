@@ -71,14 +71,20 @@ def manifest(uid, with_geometry):
 
 
 def frames():
-    """One little-endian uint16 frame per slice, distinct but not noise."""
+    """One little-endian uint16 frame per slice, distinct but not noise.
+
+    Each slice is a flat plate at a value the stub recognises, and the three
+    plates get three DISTINCT masks (`monai_bundle_stub.MARKER_COLUMNS`). A
+    fixture whose slices looked alike would produce three identical masks,
+    and a mask/frame mix-up would then be invisible to the roundtrip gate.
+    The plate values are literal rather than derived: the fixture is the one
+    place a producer's classification is pinned, so it states the numbers it
+    writes instead of computing them.
+    """
+    plates = (7, 13, 19)
     out = {}
     for slice_index in range(SLICES):
-        samples = [
-            (slice_index * 1000 + row * COLUMNS + column)
-            for row in range(ROWS)
-            for column in range(COLUMNS)
-        ]
+        samples = [plates[slice_index]] * (ROWS * COLUMNS)
         out[slice_index] = b"".join(sample.to_bytes(2, "little") for sample in samples)
     return out
 

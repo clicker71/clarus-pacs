@@ -42,10 +42,11 @@ slices must also lie ON the line fitted through the stack - a sideways-shifted
 slice keeps its projection onto the normal, so projecting alone would place it
 on a line it is not on and the affine would drop the offset.
 
-Masks are bit-packed LSB-first (PS3.5 8.1, CP 1132): the first pixel of a row
-is the least significant bit, which is `numpy.packbits(..., bitorder="little")`.
-The bytes go into Pixel Data verbatim; clinfer never re-packs them.
-The bytes go into Pixel Data verbatim; clinfer never re-packs them.
+Masks are bit-packed LSB-first over the WHOLE frame (PS3.5 8.1): the first
+pixel is the least significant bit, which is `numpy.packbits(...,
+bitorder="little")` on the flattened mask, and the only padding is at the end
+of the Value Field. clinfer copies the bytes into Pixel Data verbatim and
+never re-packs them.
 
 Start the daemon (once, by the operator, outside any timed run):
 
@@ -89,6 +90,13 @@ HEARTBEAT_SECS = 5.0
 # Largest request line accepted. `WORKDIR <path>` is far shorter; the bound
 # only stops a peer that never sends a newline from growing the buffer.
 MAX_REQUEST_BYTES = 4096
+
+# Seconds a connection has to complete its line before it is closed. The
+# serve loop is one connection at a time with a backlog of 1, so a peer that
+# connects and says nothing would otherwise hold the daemon for as long as
+# its socket lives. Well above a client's connect-and-send, which is one
+# write after `connect`, and well below the timeout clinfer would wait.
+LINE_DEADLINE_SECS = 30.0
 
 # Bound on the connection's unread buffer. It holds whole protocol lines, so a
 # peer that never terminates a line is refused once this much has queued rather
@@ -355,13 +363,13 @@ def build_volume(workdir, manifest, numpy):
         # Only the sample DECODING happens here: the bundle resamples the
         # volume to a spacing of its own, but the values are its input. A
         # signed source read as unsigned is an inverted-contrast volume,
-        # which is what the manifest's `signed` key exists to prevent.
-        if bits == 8:
-            dtype = numpy.uint8
-        elif frame.get("signed"):
-            dtype = numpy.int16
+        # which is what the manifest's `signed` key exists to prevent - and it
+        # applies at 8 bits too (PS3.3 C.7.6.3.1.2: Pixel Representation 1 is
+        # two's complement, at 8 bits as much as at 16).
+        if frame.get("signed"):
+            dtype = numpy.int8 if bits == 8 else numpy.int16
         else:
-            dtype = numpy.uint16
+            dtype = numpy.uint8 if bits == 8 else numpy.uint16
         planes.append(numpy.frombuffer(raw, dtype=dtype).reshape(rows, columns))
     first_index, first_file, first_position, first_orientation, first_spacing = ordered[0]
     del first_file, first_index
@@ -370,16 +378,25 @@ def build_volume(workdir, manifest, numpy):
 
 
 def pack_mask(mask, numpy):
-    """Bit-pack a 2-D mask the way PS3.5 8.1 / PS3.3 C.8.20.2 expect.
+    """Bit-pack a 2-D mask the way PS3.5 8.1 expects.
 
-    One bit per pixel, each row padded to a byte boundary, and - CP 1132 - the
-    FIRST pixel of a row is the LEAST significant bit of its byte. That last
-    part is `bitorder="little"`. numpy's default is big-endian bit packing,
-    which reverses every byte of every row: a mask is then legible as a
-    picture only after a bit reversal, and DICOM viewers (which decode
-    LSB-first) draw it mirrored inside each byte.
+    One bit per pixel over the WHOLE frame: rows run into each other inside a
+    byte, and the only padding is at the end of the Value Field. PS3.5 8.1
+    says the individual frames of a multi-frame image "are not padded" and
+    that padding bits (if any) go "to the end of the Value Field", so a
+    row-aligned reading is a different, non-conformant image as soon as the
+    column count is not a multiple of 8: a 100-column frame is 1250 bytes,
+    while 100 columns padded per row is 1300 and shifts every later frame by
+    50 bytes. That is why the array is flattened before packing.
+
+    The bit order is LSB-first: the FIRST pixel is the least significant bit
+    of its byte, which is `bitorder="little"`. numpy's default packs
+    MSB-first and reverses every byte of the frame; a viewer that decodes
+    LSB-first (PS3.3 C.7.6.3.1.3, Composite Pixel Code) then draws it
+    mirrored inside each byte.
     """
-    return numpy.packbits((mask > 0).astype(numpy.uint8), axis=1, bitorder="little").tobytes()
+    flat = (mask > 0).astype(numpy.uint8).ravel()
+    return numpy.packbits(flat, bitorder="little").tobytes()
 
 
 def write_result(workdir, result):
@@ -461,6 +478,28 @@ def segmenter():
 _SEGMENTER = None
 
 
+def reject_mask_shape(mask, source_shape, frame_count):
+    """Refuse a mask that is not the shape of the volume it came from.
+
+    All three axes are checked, not just the slice count. A bundle resamples
+    the volume to a spacing of its own, so its output is on ITS grid; a mask
+    that is still on that grid names a frame it no longer covers, and writing
+    it would lay a resampled image over the source. The comparison is on the
+    DECLARED source volume, which `build_volume` already checked against the
+    manifest, so the mismatch this catches is the bundle's, not the work
+    directory's.
+    """
+    shape = tuple(mask.shape)
+    expected = (frame_count,) + tuple(source_shape[1:])
+    if shape != expected:
+        raise TaskError(
+            f"the bundle returned a mask of {shape[0]}x{shape[1]}x{shape[2]}, but the "
+            f"volume is {expected[0]}x{expected[1]}x{expected[2]}; a mask that is not "
+            "the source's own shape covers a different grid, and resampling it back "
+            "would move every voxel off its own slice"
+        )
+
+
 def run_task(workdir, checkpoint):
     """Segment one study. `checkpoint()` raises when the client is gone."""
     import numpy  # noqa: PLC0415 - site artifact; the daemon's dependency, not the client's
@@ -473,11 +512,7 @@ def run_task(workdir, checkpoint):
     checkpoint()
 
     frames = manifest["frames"]
-    if mask.shape[0] != len(frames):
-        raise TaskError(
-            f"the bundle returned {mask.shape[0]} slices for {len(frames)} frames; "
-            "a mask per frame is the contract"
-        )
+    reject_mask_shape(mask, volume.shape, len(frames))
     # The mask array is indexed by z RANK, the manifest by SOURCE frame: the
     # mask for z-rank k belongs to `ordered[k]`'s manifest frame, and writing
     # `mask-{k}.raw` with `frame: k` attached every mask to the wrong image
@@ -509,12 +544,38 @@ class Client(object):
         self.sock.sendall(line.encode("utf-8") + b"\n")
 
     def read_line(self):
-        """Return the next protocol line, reading only when the buffer is dry."""
+        """Return the next protocol line, reading only when the buffer is dry.
+
+        Every `recv` that is needed to complete a line runs under
+        `LINE_DEADLINE_SECS`. Without it a peer that connects and then says
+        nothing holds the serve loop in a blocking `recv` for as long as its
+        socket lives - the listener has a backlog of 1, so one silent
+        connection is one client that never gets served. The limit is a
+        REQUEST-line limit, not a silence limit: once the request is in, the
+        task's own checkpoints and `HEARTBEAT_SECS` take over, and a client
+        that has already committed to a task is not abandoned mid-inference
+        for being slow to type its first line.
+        """
+        deadline = time.monotonic() + LINE_DEADLINE_SECS
         while b"\n" not in self.pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TaskError(
+                    f"the client sent no complete line within {LINE_DEADLINE_SECS:.0f}s; "
+                    "closing a connection that would otherwise stall the serve loop"
+                )
             try:
+                self.sock.settimeout(remaining)
                 chunk = self.sock.recv(1024)
+            except socket.timeout:
+                raise TaskError(
+                    f"the client sent no complete line within {LINE_DEADLINE_SECS:.0f}s; "
+                    "closing a connection that would otherwise stall the serve loop"
+                ) from None
             except OSError as error:
                 raise TaskError(f"the client is not reachable: {error}") from None
+            finally:
+                self.sock.settimeout(None)
             if not chunk:
                 raise TaskError("the client closed the connection")
             self.pending += chunk

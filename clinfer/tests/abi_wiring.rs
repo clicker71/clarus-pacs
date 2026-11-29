@@ -1454,9 +1454,10 @@ fn a_segmentation_is_stored_with_its_masks_packed_verbatim() {
     let scratch = Scratch::new("seg-happy");
     let first = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
     let second = source_instance("1.2.3.4.5.2", &[5, 6, 7, 8]);
-    // A 2x2 mask is one byte per row, so two bytes a frame.
-    let mask_one: Vec<u8> = vec![0b1010_0000, 0b0101_0000];
-    let mask_two: Vec<u8> = vec![0b1100_0000, 0b0011_0000];
+    // A 2x2 mask is four bits, one byte: PS3.5 8.1 packs the bits straight
+    // across the row ends and pads only at the end of the Value Field.
+    let mask_one: Vec<u8> = vec![0b1010_1010];
+    let mask_two: Vec<u8> = vec![0b1100_0011];
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1621,8 +1622,8 @@ fn a_segmentation_copies_the_sources_spacing_and_plane_positions() {
         b"1.5\\2.5\\3",
         &[5, 6, 7, 8],
     );
-    let mask_one: Vec<u8> = vec![0b1010_0000, 0b0101_0000];
-    let mask_two: Vec<u8> = vec![0b1100_0000, 0b0011_0000];
+    let mask_one: Vec<u8> = vec![0b1010_1010];
+    let mask_two: Vec<u8> = vec![0b1100_0011];
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1675,10 +1676,11 @@ fn a_two_segment_mask_carries_both_bit_planes() {
     let python = require_python!();
     let scratch = Scratch::new("seg-two");
     let only = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
-    // A 2x2 frame is one byte per row, so a plane is 2 bytes and a file
-    // with two segments is 4.
-    let plane_one: Vec<u8> = vec![0b1010_0000, 0b0101_0000];
-    let plane_two: Vec<u8> = vec![0b0000_0011, 0b0000_1100];
+    // A 2x2 frame is four bits, so a plane is ONE byte and a file with two
+    // segments is two (PS3.5 8.1: the padding goes at the end of the Value
+    // Field, not at the end of every row).
+    let plane_one: Vec<u8> = vec![0b1010_1010];
+    let plane_two: Vec<u8> = vec![0b0000_1111];
     let mut mask = plane_one.clone();
     mask.extend_from_slice(&plane_two);
     let script = scratch.script(
@@ -1759,8 +1761,8 @@ fn the_declared_frames_decide_which_mask_goes_where() {
     let scratch = Scratch::new("seg-order");
     let first = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
     let second = source_instance("1.2.3.4.5.2", &[5, 6, 7, 8]);
-    let mask_one: Vec<u8> = vec![0xAA, 0xAA];
-    let mask_two: Vec<u8> = vec![0x55, 0x55];
+    let mask_one: Vec<u8> = vec![0xaa];
+    let mask_two: Vec<u8> = vec![0x55];
     // Declared second-then-first, so frame 1 must carry mask-one.
     let script = scratch.script(
         "seg.py",
@@ -1807,7 +1809,7 @@ fn a_mask_of_the_wrong_size_cancels_the_cycle() {
     let python = require_python!();
     let scratch = Scratch::new("seg-size");
     let only = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
-    // Two bytes is right for a 2x2 frame; three is not.
+    // One byte is right for a 2x2 frame; three is not.
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1831,7 +1833,7 @@ fn a_mask_of_the_wrong_size_cancels_the_cycle() {
         worker::Processed::Canceled(reason) => {
             assert!(reason.contains("3 bytes"), "{reason}");
             assert!(
-                reason.contains("2 bytes"),
+                reason.contains("1 bytes"),
                 "names the expected size: {reason}"
             );
             assert!(reason.contains("1-bit mask"), "{reason}");

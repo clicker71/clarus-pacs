@@ -337,11 +337,12 @@ import json, pathlib, sys
 
 workdir = pathlib.Path(sys.argv[1])
 manifest = json.loads((workdir / "manifest.json").read_text())
-# A 2x2 mask is one byte per row (2 columns pad to 1), so two bytes a frame.
+# A 2x2 mask is four bits, one byte: PS3.5 8.1 packs across the row ends and
+# pads only at the end of the Value Field, so no row starts a new byte.
 files = []
 for index, frame in enumerate(manifest["frames"]):
     name = "mask-%d.raw" % index
-    (workdir / name).write_bytes(bytes([0b1010_0000, 0b0101_0000]))
+    (workdir / name).write_bytes(bytes([0b1010_1010]))
     files.append({"file": name, "frame": index + 1})
 (workdir / "result.json").write_text(json.dumps({
     "protocol": {"name": "clinfer-abi", "version": 1},

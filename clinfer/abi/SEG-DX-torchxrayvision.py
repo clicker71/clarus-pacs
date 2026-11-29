@@ -250,7 +250,12 @@ def pack_masks(binary_masks):
     """One packed bit plane per segment, in row-major mask order."""
     packed = []
     for plane in binary_masks:
-        packed.append(np.packbits(plane.astype(np.uint8), axis=1, bitorder="little").tobytes())
+        # Flattened: PS3.5 8.1 packs continuously across row ends with the
+        # padding at the end of the Value Field, so a per-row pad would put
+        # the row boundary in the wrong place whenever width % 8 != 0.
+        packed.append(
+            np.packbits(plane.astype(np.uint8).ravel(), bitorder="little").tobytes()
+        )
     return b"".join(packed)
 
 
@@ -315,7 +320,7 @@ def process_batch(workdir):
         on_grid = masks_on_source_grid(probabilities, height, width, threshold)
         payload = pack_masks(on_grid)
 
-        expected = len(targets) * height * ((width + 7) // 8)
+        expected = len(targets) * ((height * width + 7) // 8)
         if len(payload) != expected:
             raise SystemExit(
                 f"frame {frame['index']}: packed {len(payload)} bytes, but "

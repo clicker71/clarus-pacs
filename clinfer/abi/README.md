@@ -86,6 +86,27 @@ The work directory is left on disk for exactly this reason, and the
 audit line printed at run time tells you which directory it was. By-hand
 runnability is a feature, not a side effect.
 
+### 2.1 A resident processor (thin client + daemon)
+
+A processor is normally one process per study. It MAY instead be a thin
+client that forwards the work directory to a **resident daemon** already
+holding the model in memory: the daemon pays import and weight load once
+instead of per study. clinfer still starts and supervises only the client
+- the exit-status rule (section 7) and the timeout and process-tree kill
+(section 8) apply to the client exactly as to any script - and still
+reads the same `result.json` the daemon writes into the work directory.
+
+The daemon is a second, operator-managed process clinfer does not start
+or watch. The client and the daemon must therefore agree on liveness
+(the client keepalives, the daemon gives up on silence) and on who writes
+`result.json` (the daemon, atomically - section 6). This is a generic ABI
+shape, not specific to any model: `monai/README.md` is the reference
+example and documents the socket contract and the rules that follow from
+it.
+
+The contract in this document is unchanged: `<interpreter> <script>
+<workdir>`, exit 0 plus a schema-valid `result.json`.
+
 ---
 
 ## 3. The work directory
@@ -749,6 +770,7 @@ without the script changing.
 | `SEG-DX-chest.py` | a real model reaching the same `seg` key (DEMO-ONLY, see below) |
 | `SR-opacity.py` | pure arithmetic, reported as `sr.text` measurements |
 | `RTSTRUCT-CT-totalseg.py` | a real CT model emitting `seg` AND `rtstruct` from ONE run |
+| `monai/worker_client.py` | a thin client forwarding the workdir to a resident daemon (section 2.1) |
 | `params.py` | the shared reader every example uses for `manifest["parameters"]` |
 | `manifest.example.json` | a manifest as clinfer writes it |
 | `requirements.txt` | one virtualenv for the demos |

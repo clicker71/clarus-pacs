@@ -161,7 +161,7 @@ Both codes in `result.json` are DICOM/SNOMED facts, not names invented here.
 | Key | Value | Anchor |
 |---|---|---|
 | `category` | `T-D0005` / SRT / "Anatomical Structure" | CID 7150 "Segmentation Property Category", UID 1.2.840.10008.6.1.496; `standard/ps3.3/segmentation-segment-property-category.json`, verified 2026-10-26. An organ's category is `T-D0005`, not `T-D0050`: `T-D0050` is "Tissue" |
-| `type` | `T-C3000` / SRT / "Spleen" | CID 4030 "CT, MR and PET Anatomy Imaged", UID 1.2.840.10008.6.1.307, one of the context groups CID 7192 "Anatomical Structure Segmentation Property Type" (UID 1.2.840.10008.6.1.1191) includes. The Spleen row reads `SNOMED-RT ID T-C3000`, UMLS `C0037993`, `SNOMED CT 78961009` |
+| `type` | `T-C3000` / SRT / "Spleen" | CID 4030 "CT, MR and PET Anatomy Imaged", UID 1.2.840.10008.6.1.307, one of the context groups CID 7192 "Anatomical Structure Segmentation Property Type" (UID 1.2.840.10008.6.1.1191) includes. The Spleen row reads `SNOMED-RT ID T-C3000`, UMLS `C0037993`, `SNOMED CT 78961009`; recorded in `standard/ps3.3/segmentation-segment-property-type.json` |
 
 Both rows were read from dicom.nema.org on 2026-11-29 (PS3.16 2026e:
 `sect_CID_7150.html`, `sect_CID_7151.html`, `sect_CID_4030.html`) and are

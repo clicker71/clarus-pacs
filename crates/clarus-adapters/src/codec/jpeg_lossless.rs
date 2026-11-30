@@ -34,7 +34,7 @@ impl DicomCodec for JpegLosslessCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        jpeg_lossless_decode(dicom_bytes)
+        jpeg_lossless_decode(dicom_bytes, ts_uid::JPEG_LOSSLESS)
     }
 
     fn decode_only(&self) -> bool {
@@ -62,7 +62,7 @@ impl DicomCodec for JpegLosslessSv1Codec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        jpeg_lossless_decode(dicom_bytes)
+        jpeg_lossless_decode(dicom_bytes, ts_uid::JPEG_LOSSLESS_SV1)
     }
 
     fn decode_only(&self) -> bool {
@@ -78,7 +78,7 @@ impl DicomCodec for JpegLosslessSv1Codec {
 
 // -- Decode (delegates to jpeg-decoder) --------------------------------
 
-fn jpeg_lossless_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
+fn jpeg_lossless_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, CodecError> {
     // PS3.3 C.7.6.3.1.1: NumberOfFrames > 1 means one encapsulated value holds
     // several codestreams. `extract_jpeg_data` concatenates the item stream,
     // and `jpeg-decoder` stops at the first EOI marker - so the remaining
@@ -122,6 +122,40 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError>
     // monochrome-16-bit and rejected every valid 3-component frame: a 512x512
     // 8-bit RGB frame is 786432 samples against a `rows*cols*2` limit of
     // 589824.
+    // Server budget, checked BEFORE the entropy decode and from the DECLARED
+    // geometry. The crate's own limit (set below) is expressed in SAMPLES and
+    // carries slack, so a matching 24000 x 24000 grayscale frame passed it while
+    // its 16-bit output alone is 1.15 GiB - the limit bounded the sample count,
+    // not the memory. This bound is the output in BYTES at the widest legal
+    // sample (2 bytes), so it refuses an image this server will not hold rather
+    // than one whose sample count looks large.
+    //
+    // `ImageInfo` reports no precision, so the width is taken from the pixel
+    // FORMAT: L16 is two bytes per sample and every `RGB24`/`CMYK32` output is
+    // one, but a 3-component frame with precision > 8 widens to two bytes during
+    // `compute_image_lossless` while still being reported as RGB24. Charging the
+    // declared sample count two bytes therefore covers both cases without
+    // needing the precision this API does not expose.
+    let declared_samples = usize::from(meta_rows)
+        .checked_mul(usize::from(meta_columns))
+        .and_then(|n| n.checked_mul(decoded_sample_count_per_pixel(header.pixel_format)))
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG Lossless: size overflow".into()))?;
+    let widest_output = declared_samples
+        .checked_mul(2)
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG Lossless: size overflow".into()))?;
+    if widest_output > super::jpeg_baseline::JPEG_DECODE_BUDGET_BYTES {
+        // ResourceLimit, not NonConformantCodestream: the frame is legal and the
+        // answer is about this server's capacity.
+        return Err(CodecError::ResourceLimit(format!(
+            "JPEG Lossless: {}x{}x{} needs up to {widest_output} bytes of decoded output, above \
+             the {}-byte decode budget",
+            meta_columns,
+            meta_rows,
+            decoded_sample_count_per_pixel(header.pixel_format),
+            super::jpeg_baseline::JPEG_DECODE_BUDGET_BYTES
+        )));
+    }
+
     let components = decoded_sample_count_per_pixel(header.pixel_format);
     let samples_limit = usize::from(meta_rows)
         .saturating_mul(usize::from(meta_columns))
@@ -159,35 +193,52 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError>
         jpeg_decoder::PixelFormat::L8 | jpeg_decoder::PixelFormat::L16 => 1,
         _ => 3,
     };
-    // PS3.3 C.7.6.3.1.1 with the JPEG Lossless process: the decoder's reported
-    // output format fixes the sample width. Only L16 is 16-bit, and it is
-    // monochrome, so a three-component frame is necessarily 8-bit - the
-    // container width is derived from the FORMAT rather than assumed, and the
-    // pair is refused if a future crate version reports something this decoder
-    // cannot represent.
-    let bits = match info.pixel_format {
-        jpeg_decoder::PixelFormat::L16 => 16u8,
-        jpeg_decoder::PixelFormat::L8 => 8,
-        // RGB24 and anything else the crate may add: 8 bits per component. A
-        // 16-bit colour output would be reported here as its own format, and
-        // the guard below refuses it instead of truncating to RGB24.
-        other => {
-            let per_component = other.pixel_bytes() / decoded_sample_count_per_pixel(other);
-            if per_component != 1 {
-                return Err(CodecError::DecodeFailed(format!(
-                    "JPEG Lossless: colour output {other:?} carries {per_component} byte(s) per \
-                     component, which this decoder cannot de-interleave"
-                )));
-            }
-            8
-        }
-    };
+    // PS3.3 C.7.6.3.1.1 with the JPEG Lossless process. The byte width is derived
+    // from the DECODED LENGTH, never from `pixel_format`.
+    //
+    // `jpeg-decoder` 0.3.2 reports `RGB24` for ANY three-component frame
+    // regardless of precision (decoder.rs:180), while
+    // `compute_image_lossless` interleaves the components and then widens each
+    // sample to TWO bytes whenever `frame.precision != 8`
+    // (lossless.rs:252-262 `convert_to_u8`). So a 12-bit RGB frame is legal
+    // (PS3.5 Table 8.2.1-2 allows BitsAllocated 16) and comes back at 6 bytes
+    // per pixel, which `pixel_bytes()/components` (= 1) mis-reported as 8-bit -
+    // the buffer was then de-interleaved at the wrong stride.
+    //
+    // The only defensible rule is the one the data satisfies: the buffer is
+    // exactly rows*columns*components*bps bytes for bps in {1,2}. If neither
+    // fits, this decoder has no layout for the output and must say so.
+    let pixels_per_frame = usize::from(rows)
+        .checked_mul(usize::from(columns))
+        .ok_or_else(|| CodecError::DecodeFailed("JPEG Lossless: geometry overflow".into()))?;
+    let sample_count = pixels_per_frame
+        .checked_mul(samples)
+        .ok_or_else(|| CodecError::DecodeFailed("JPEG Lossless: sample count overflow".into()))?;
+    let bps = bytes_per_sample_from_len(sample_count, pixels.len()).ok_or_else(|| {
+        CodecError::DecodeFailed(format!(
+            "JPEG Lossless: decoded {} bytes for {pixels_per_frame}x{samples} samples is not \
+             a whole number of 1- or 2-byte samples",
+            pixels.len()
+        ))
+    })?;
+    let bits = if bps == 1 { 8u8 } else { 16 };
 
     let planar = if samples == 3 {
-        let pc = rows as usize * columns as usize;
-        // 8-bit only: the `bits` computation above refuses any colour format
-        // carrying more than one byte per component.
-        interleaved_to_planar(&pixels, pc)
+        // The de-interleave uses the MEASURED width, so a 6-bytes-per-pixel
+        // 12-bit colour frame is split on 16-bit sample boundaries instead of
+        // being read as an 8-bit triple. `interleaved_to_planar_into` is the
+        // shared helper the JPEG 2000 and JPEG XL decoders already use, so the
+        // stride rule lives in one place.
+        let mut planes: Vec<Vec<u8>> = (0..samples).map(|_| Vec::new()).collect();
+        super::jpeg_baseline::interleaved_to_planar_into(
+            &pixels,
+            usize::from(columns),
+            usize::from(rows),
+            samples,
+            bps,
+            &mut planes,
+        )?;
+        planes.into_iter().flatten().collect::<Vec<u8>>()
     } else {
         pixels
     };
@@ -196,10 +247,41 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError>
         data: planar,
         rows,
         columns,
-        samples_per_pixel: samples,
+        // `samples` is 1 or 3, which fits u8 by construction (see the match
+        // above that derives it from the pixel format).
+        samples_per_pixel: u8::try_from(samples).map_err(|_| {
+            CodecError::DecodeFailed("JPEG Lossless: sample count exceeds u8".into())
+        })?,
         bits_allocated: bits,
-        photometric_interpretation: pi,
+        // PS3.5 Table 8.2.1-2 with the JPEG Lossless process: the decoder
+        // applies NO component transform (`compute_image_lossless` returns the
+        // components exactly as stored), so a YBR_FULL object yields raw Y,Cb,Cr
+        // and must stay labelled YBR_FULL. Relabelling RGB here would put Cb in
+        // green and Cr in blue; the pipeline's colour-space step is what
+        // converts an 8-bit YBR_FULL.
+        photometric_interpretation: super::photometric::resolve_pi_untransformed(
+            super::photometric::CodecFamily::JpegLossless,
+            uid,
+            &pi,
+            samples as u8,
+        )?
+        .to_string(),
     })
+}
+
+/// The per-sample byte width that makes `len` exactly `samples * bps`.
+///
+/// Returns `None` when neither one nor two bytes fits, which means the decoded
+/// buffer is not a whole number of samples and this decoder has no layout for
+/// it. Split out so the width rule is testable on its own instead of being
+/// re-derived inside a test that then cannot fail.
+pub(crate) fn bytes_per_sample_from_len(samples: usize, len: usize) -> Option<usize> {
+    if samples == 0 {
+        return None;
+    }
+    [1usize, 2]
+        .into_iter()
+        .find(|&bps| samples.checked_mul(bps) == Some(len))
 }
 
 /// How many SAMPLES one output pixel carries for a jpeg-decoder pixel format.
@@ -697,18 +779,6 @@ fn u32_from_slice(bytes: &[u8]) -> u32 {
     } else {
         u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
-}
-
-fn interleaved_to_planar(data: &[u8], pc: usize) -> Vec<u8> {
-    let mut planar = vec![0u8; pc * 3];
-    let (r, rest) = planar.split_at_mut(pc);
-    let (g, b) = rest.split_at_mut(pc);
-    for i in 0..pc.min(data.len() / 3) {
-        r[i] = data[i * 3];
-        g[i] = data[i * 3 + 1];
-        b[i] = data[i * 3 + 2];
-    }
-    planar
 }
 
 // -- Tests -----------------------------------------------------------

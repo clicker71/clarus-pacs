@@ -486,7 +486,22 @@ impl Drop for TestServer {
         if let Some(handle) = self.handle.take() {
             // The temp directory is removed by `_temp`'s own Drop, which runs
             // AFTER this one, so the server is not deleted underneath itself.
-            let _ = handle.join();
+            //
+            // A PANIC in the serving thread must fail the test. Discarding the
+            // JoinHandle's result (`let _ = handle.join()`) reported it as a
+            // pass: the assertions about the response body ran before the thread
+            // was joined, so a server that panicked while serving could still
+            // leave every assertion green.
+            //
+            // A panic inside Drop would abort the process instead of failing one
+            // test - and it would do so during unwinding when the test is already
+            // failing for another reason. `thread::panicking()` distinguishes the
+            // two: report the join failure only when nothing else is unwinding.
+            if let Err(payload) = handle.join() {
+                if !std::thread::panicking() {
+                    panic!("the serving thread panicked: {payload:?}");
+                }
+            }
         }
     }
 }

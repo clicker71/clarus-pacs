@@ -50,6 +50,24 @@ const JXL_READ_ALLOC_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 /// study, well past any clinical single frame.
 const JXL_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 
+/// Budget for ONE compressed fragment, in bytes (64 MiB).
+///
+/// `JXL_READ_ALLOC_LIMIT_BYTES` bounds the buffers jxl-oxide opens through its
+/// allocation tracker, but the auxiliary metadata boxes do NOT go through that
+/// tracker: a box may carry brotli-compressed XML/Exif, and jxl-oxide decodes it
+/// with a plain `DecompressorWriter<Vec<u8>>` (`aux_box.rs:72`) that has no
+/// output cap. A few kilobytes of brotli can therefore expand into hundreds of
+/// megabytes while the geometric budgets above are still untouched, because the
+/// expansion happens inside `read()` and is not output the decoder allocates on
+/// its own behalf.
+///
+/// Bounding the COMPRESSED input is the only place the bound can be placed
+/// without patching the dependency: no fragment this server accepts at 64 MiB
+/// can expand past the 1 GiB output budget by a factor the process cannot
+/// survive, and a real JPEG XL frame of clinical size is far under it (a
+/// 4096 x 4096 16-bit RGB frame compresses to a few MB).
+const JXL_MAX_FRAGMENT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Decode an encapsulated DICOM object whose fragments are JPEG XL codestreams.
 ///
 /// PS3.5 A.4.12: "For JPEG XL encoding, each Frame shall be encoded separately
@@ -59,7 +77,7 @@ const JXL_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 /// the opposite: it MAY split one frame across fragments, which is why that
 /// codec joins fragments - joining them here would fuse independent
 /// codestreams.)
-fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
+fn decode_jxl_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, CodecError> {
     let meta = super::jpegls::parse_jpegls_meta(dicom_bytes)?;
     let fragments = super::jpegls::extract_encapsulated_fragments(dicom_bytes)?;
     let frames = meta.frames.max(1) as usize;
@@ -107,6 +125,18 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
     let mut planes: Vec<Vec<u8>> = (0..spp).map(|_| Vec::new()).collect();
 
     for (frame, fragment) in fragments.iter().enumerate() {
+        // The auxiliary-box expansion is not allocation-tracked (see
+        // `JXL_MAX_FRAGMENT_BYTES`), so the compressed size is bounded before it
+        // is handed to the parser that would expand it.
+        if fragment.len() > JXL_MAX_FRAGMENT_BYTES {
+            // ResourceLimit, not a conformance refusal: the file may well be
+            // conformant and merely enormous.
+            return Err(CodecError::ResourceLimit(format!(
+                "JXL frame {frame}: fragment is {} bytes, above the {JXL_MAX_FRAGMENT_BYTES}-byte \
+                 per-fragment limit",
+                fragment.len()
+            )));
+        }
         // The header parse allocates for whatever size the codestream declares,
         // so the budget is applied to the BUILDER: `read` checks its allocation
         // tracker on every buffer it opens and fails once the cap is spent. The
@@ -165,7 +195,12 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
             .checked_mul(frames)
             .ok_or_else(|| CodecError::DecodeFailed("JXL output size overflow".into()))?;
         if total_bytes > JXL_OUTPUT_LIMIT_BYTES {
-            return Err(CodecError::NonConformantCodestream(format!(
+            // ResourceLimit, not NonConformantCodestream: a 513 x 1024 x 1024
+            // study is a perfectly conformant DICOM object, and calling it
+            // non-conformant tells the operator to re-encode a file that is not
+            // broken. The caller answers a resource limit with 413 and a
+            // conformance refusal with 406, so the class decides the status.
+            return Err(CodecError::ResourceLimit(format!(
                 "JXL: {columns}x{rows}x{spp} x {frames} frame(s) needs {total_bytes} bytes, \
                  above the {JXL_OUTPUT_LIMIT_BYTES}-byte decode budget"
             )));
@@ -310,12 +345,25 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
             }
             let mut frame = Vec::with_capacity(samples * 2);
             for value in &interleaved {
-                // f32 samples are normalised so that the SIGNED range fills
-                // [-1, 1]; multiplying by the signed 16-bit maximum restores the
-                // original sample. Clamping first keeps a codestream that
-                // exceeds the declared range from wrapping silently.
-                let scaled = value * 32767.0;
-                let clamped = scaled.clamp(-32768.0, 32767.0);
+                // jxl-oxide normalises an integer sample of precision `bits` as
+                // `sample / (2^bits - 1)` (`BitDepth::parse_integer_sample`,
+                // jxl-image lib.rs:457-461); the divisor is the UNSIGNED
+                // full-scale, so the same expression serves a signed source.
+                // Scaling by 32767 therefore round-trips only a 16-bit sample:
+                // every shallower depth came back shrunk by
+                // (2^bits-1)/32767, silently.
+                let full_scale = ((1u32 << bits.min(16)) - 1) as f32;
+                let scaled = value * full_scale;
+                // NaN cannot be ordered, so it is refused rather than clamped
+                // (f32::clamp would panic on it).
+                if !scaled.is_finite() {
+                    return Err(CodecError::DecodeFailed(format!(
+                        "JXL: non-finite signed sample {value}"
+                    )));
+                }
+                // A sample outside the declared precision has no reading; the
+                // clamp keeps it from wrapping into a plausible-looking value.
+                let clamped = scaled.round().clamp(-32768.0, 32767.0);
                 let signed_value = clamped as i16;
                 frame.extend_from_slice(&signed_value.to_le_bytes());
             }
@@ -365,69 +413,27 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
 
     let bps = bps.ok_or_else(|| CodecError::DecodeFailed("JXL: no frame decoded".into()))?;
     let data: Vec<u8> = planes.into_iter().flatten().collect();
-    // PS3.3 C.7.6.3.1.1: the colour interpretation is fixed by the CHANNEL
-    // COUNT, and the samples above are what jxl-oxide RENDERED. Rendering
-    // performs the codestream's colour conversion (XYB for VarDCT, the JPEG
-    // RECONSTRUCTION transform for .111, and the restricted ICC/colour encoding
-    // otherwise), so the three planes are display RGB whatever the compressed
-    // source's interpretation was - PS3.5 Table 8.2.15-1 lists XYB, YBR_RCT and
-    // (for .111) YBR_FULL_422 as legal JEI interpretations, and requiring the
-    // SOURCE to say RGB rejected conformant colour images this decoder renders
-    // correctly.
+    // PS3.3 C.7.6.3.1.1: the interpretation is decided by the shared PS3.5 8.2.15
+    // table, not by a branch here. The samples above are what jxl-oxide
+    // RENDERED, and rendering performs the codestream's colour conversion (XYB
+    // for VarDCT, the JPEG RECONSTRUCTION transform for .111, the declared
+    // colour encoding otherwise), so a colour codestream whose source says XYB,
+    // YBR_RCT or (for .111) YBR_FULL_422 legitimately yields display RGB.
     //
-    // What must NOT be accepted is a channel count that contradicts the
-    // attribute: a one-channel codestream declared RGB is contradictory, and a
-    // three-channel one declared MONOCHROME* likewise. Those are refusals; the
-    // colour space of a correctly-sized colour image is not.
-    let source_pi = super::jpeg2000_native::photometric_interpretation_of(dicom_bytes);
-    let photometric_interpretation: String = if spp == 3 {
-        match source_pi.as_deref() {
-            // Every colour interpretation the standard permits for a
-            // three-channel JEI is rendered to RGB by the time the samples
-            // reach here.
-            Some("RGB")
-            | Some("YBR_RCT")
-            | Some("YBR_ICT")
-            | Some("YBR_FULL")
-            | Some("YBR_FULL_422")
-            | Some("YBR_PARTIAL_422")
-            | Some("YBR_PARTIAL_420")
-            | None => "RGB".into(),
-            Some("MONOCHROME1") | Some("MONOCHROME2") => {
-                return Err(CodecError::NonConformantCodestream(format!(
-                    "JXL: codestream has 3 channels but PhotometricInterpretation is {}: \
-                     a monochrome interpretation cannot describe colour samples (PS3.3 C.7.6.3.1.1)",
-                    source_pi.as_deref().unwrap_or("")
-                )));
-            }
-            // A single-channel interpretation on a three-channel stream is the
-            // same contradiction as above; PALETTE COLOR is refusable here
-            // because an indexed colour image has ONE channel.
-            Some(other) => {
-                return Err(CodecError::NonConformantCodestream(format!(
-                    "JXL: codestream has 3 channels but PhotometricInterpretation is {other}, \
-                     which describes a single-channel image"
-                )));
-            }
-        }
-    } else {
-        match source_pi.as_deref() {
-            // PS3.3 C.7.6.3.1.2: PALETTE COLOR stores INDICES; the colour comes
-            // from the lookup table, which the transcode pipeline applies. The
-            // indices must be labelled for what they are so that consumer runs.
-            Some("PALETTE COLOR") => "PALETTE COLOR".into(),
-            // A one-channel codestream declared colour is contradictory.
-            Some("RGB") | Some("YBR_FULL") | Some("YBR_RCT") | Some("YBR_ICT") => {
-                return Err(CodecError::NonConformantCodestream(format!(
-                    "JXL: codestream has 1 channel but PhotometricInterpretation is {}: \
-                     a colour interpretation cannot describe a single-channel image",
-                    source_pi.as_deref().unwrap_or("")
-                )));
-            }
-            Some("MONOCHROME1") => "MONOCHROME1".into(),
-            _ => "MONOCHROME2".into(),
-        }
-    };
+    // The table carries what no branch on the interpretation alone can express:
+    // .111 is the narrow row (MONOCHROME2 only, no YBR_RCT) while .110 and .112
+    // list MONOCHROME1 as well, and NO JPEG XL UID permits PALETTE COLOR or
+    // plain YBR_FULL. A one-channel codestream declared colour still fails, but
+    // as the contradiction it is rather than as a JEI rule.
+    let source_pi = super::jpeg2000_native::photometric_interpretation_of(dicom_bytes)
+        .unwrap_or_else(|| "MONOCHROME2".to_string());
+    let photometric_interpretation: String = super::photometric::resolve_pi(
+        super::photometric::CodecFamily::Jxl,
+        uid,
+        &source_pi,
+        meta.samples_per_pixel,
+    )?
+    .to_string();
     Ok(DecodedPixels {
         data,
         rows: meta.rows,
@@ -455,7 +461,7 @@ impl DicomCodec for JxlLosslessCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        decode_jxl_codestream(dicom_bytes)
+        decode_jxl_codestream(dicom_bytes, ts_uid::JXL_LOSSLESS)
     }
 
     fn encode(&self, _pixels: &DecodedPixels, _meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -487,7 +493,7 @@ impl DicomCodec for JxlJpegRecompressionCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        decode_jxl_codestream(dicom_bytes)
+        decode_jxl_codestream(dicom_bytes, ts_uid::JXL_JPEG_RECOMPRESSION)
     }
 
     fn encode(&self, _pixels: &DecodedPixels, _meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -514,7 +520,7 @@ impl DicomCodec for JxlCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        decode_jxl_codestream(dicom_bytes)
+        decode_jxl_codestream(dicom_bytes, ts_uid::JXL)
     }
 
     fn encode(&self, _pixels: &DecodedPixels, _meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {

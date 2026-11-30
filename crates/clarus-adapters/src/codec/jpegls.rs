@@ -47,7 +47,7 @@ impl DicomCodec for JpeglsLosslessCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        jpegls_decode(dicom_bytes)
+        jpegls_decode(dicom_bytes, TS_JPEGLS_LOSSLESS)
     }
 
     fn encode(&self, pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -93,7 +93,7 @@ impl DicomCodec for JpeglsLegacyGoCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        jpegls_decode(dicom_bytes)
+        jpegls_decode(dicom_bytes, TS_JPEGLS_LOSSLESS)
     }
 
     fn encode(&self, pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -146,7 +146,7 @@ impl DicomCodec for JpeglsNearLosslessCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        jpegls_decode(dicom_bytes)
+        jpegls_decode(dicom_bytes, TS_JPEGLS_NEAR_LOSSLESS)
     }
 
     fn encode(&self, pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -206,7 +206,7 @@ fn jpegls_decode_component(
 /// Handles both single-component (grayscale) and multi-component (color)
 /// images. Each component is a separate JPEG-LS fragment in the encapsulated
 /// PixelData sequence.
-fn jpegls_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
+fn jpegls_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, CodecError> {
     let meta = parse_jpegls_meta(dicom_bytes)?;
     let fragments = extract_encapsulated_fragments(dicom_bytes)?;
 
@@ -337,7 +337,19 @@ fn jpegls_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
         columns: meta.columns,
         samples_per_pixel: meta.samples_per_pixel,
         bits_allocated: meta.bits_allocated,
-        photometric_interpretation: meta.photometric_interpretation,
+        // PS3.5 Table 8.2.3-1 via the shared resolver. JPEG-LS carries no
+        // component transform (pure_jpegls decodes each single-component
+        // codestream exactly as stored), so a YBR_FULL object yields raw Y,Cb,Cr
+        // and must keep that label; the pipeline converts it. PALETTE COLOR is
+        // legal for .80 only, which is another per-UID cell no branch on the
+        // interpretation could express.
+        photometric_interpretation: super::photometric::resolve_pi_untransformed(
+            super::photometric::CodecFamily::Jpegls,
+            uid,
+            &meta.photometric_interpretation,
+            meta.samples_per_pixel,
+        )?
+        .to_string(),
     })
 }
 
@@ -690,15 +702,20 @@ pub(crate) fn parse_meta_with_policy(
     data: &[u8],
     policy: BitWidthPolicy,
 ) -> Result<DicomMeta, CodecError> {
-    let rows = find_tag_u16(data, TAG_ROWS)
+    // PS3.3 C.7.6.3.2 fixes the VR of these four at US with a single 16-bit
+    // value, so the CHECKED reader is used: `find_tag_u16` takes the first two
+    // bytes of whatever the element holds, which read an SS (signed short) Rows
+    // as an unsigned count and a zero-length element as 0 - both silently. The
+    // intentional defaults for an ABSENT attribute are preserved.
+    let rows = find_tag_us_checked(data, TAG_ROWS)?
         .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
-    let columns = find_tag_u16(data, TAG_COLUMNS)
+    let columns = find_tag_us_checked(data, TAG_COLUMNS)?
         .ok_or_else(|| CodecError::InvalidMetadata("Missing Columns (0028,0011)".into()))?;
     // PS3.3 C.7.6.3.1.1: SamplesPerPixel is 1 (grayscale) or 3 (colour).
     // Reading it as `u16 as u8` truncated before it was ever checked, so a
     // declared 259 narrowed to 3 and decoded as a colour image instead of
     // being refused.
-    let samples_per_pixel: u8 = match find_tag_u16(data, TAG_SAMPLES_PER_PIXEL) {
+    let samples_per_pixel: u8 = match find_tag_us_checked(data, TAG_SAMPLES_PER_PIXEL)? {
         None => 1,
         Some(1) => 1,
         Some(3) => 3,
@@ -708,7 +725,7 @@ pub(crate) fn parse_meta_with_policy(
             )));
         }
     };
-    let bits_allocated: u8 = match find_tag_u16(data, TAG_BITS_ALLOCATED) {
+    let bits_allocated: u8 = match find_tag_us_checked(data, TAG_BITS_ALLOCATED)? {
         None => 8,
         // PS3.5 8.1.1: Bits Allocated is 1 or a multiple of 8. Which of those a
         // codec accepts is per syntax - see `BitWidthPolicy`.
@@ -736,7 +753,8 @@ pub(crate) fn parse_meta_with_policy(
     // is not a 2-byte US, which is exactly the PS3.5 6.2 rule for these
     // attributes; the explicit `Some(0)` arms below keep the present-but-zero
     // meaning distinct from absent.
-    let bits_stored: u8 = match find_tag_us_checked(data, TAG_BITS_STORED)? {
+    let bits_stored_declared = find_tag_us_checked(data, TAG_BITS_STORED)?;
+    let bits_stored: u8 = match bits_stored_declared {
         None => bits_allocated,
         Some(0) => {
             return Err(CodecError::InvalidMetadata(
@@ -773,17 +791,27 @@ pub(crate) fn parse_meta_with_policy(
         None => 1,
         Some(text) => {
             let trimmed = text.trim().trim_end_matches('\0').trim();
-            let parsed: u32 = trimmed.parse().map_err(|_| {
+            // PS3.5 6.2 Table 6.2-1: IS is a SIGNED 32-bit integer. Parsing it as
+            // u32 accepted "2147483648", which no IS can hold - the value passed
+            // the zero check and sized the frame loop from a number the standard
+            // says cannot appear. Parsing as i32 first puts the range in the
+            // parse itself rather than in a later comparison.
+            let parsed: i32 = trimmed.parse().map_err(|_| {
                 CodecError::InvalidMetadata(format!(
-                    "NumberOfFrames (0028,0008) is not a number: {trimmed:?}"
+                    "NumberOfFrames (0028,0008) is not an IS value: {trimmed:?}"
                 ))
             })?;
-            if parsed == 0 {
-                return Err(CodecError::InvalidMetadata(
-                    "NumberOfFrames (0028,0008) is present but 0".into(),
-                ));
+            if parsed <= 0 {
+                return Err(CodecError::InvalidMetadata(format!(
+                    "NumberOfFrames (0028,0008) is {parsed}; an IS frame count must be positive"
+                )));
             }
-            parsed
+            // The cast is safe: `parsed` is a positive i32, so it fits u32.
+            u32::try_from(parsed).map_err(|_| {
+                CodecError::InvalidMetadata(format!(
+                    "NumberOfFrames (0028,0008) {parsed} does not fit a frame count"
+                ))
+            })?
         }
     };
 
@@ -793,6 +821,10 @@ pub(crate) fn parse_meta_with_policy(
         samples_per_pixel,
         bits_allocated,
         bits_stored,
+        // PS3.5 8.1.1: a caller that compares a codestream's precision against
+        // BitsStored has to know whether the source stated it, because the
+        // default above is BitsAllocated and would otherwise read as a claim.
+        bits_stored_from_source: bits_stored_declared.is_some(),
         photometric_interpretation,
         planar_configuration: None,
         // PS3.3 C.7.6.3.1.3: PixelRepresentation is Type 1, but 0 (unsigned) is
@@ -954,16 +986,6 @@ fn skip_explicit(data: &[u8], pos: &mut usize) -> bool {
     }
 }
 
-fn find_tag_u16(data: &[u8], target: (u16, u16)) -> Option<u16> {
-    find_tag_bytes(data, target).and_then(|bytes| {
-        if bytes.len() >= 2 {
-            Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-        } else {
-            None
-        }
-    })
-}
-
 /// Read a US element by tag, refusing one whose VR or length is not US.
 ///
 /// [`find_tag_u16`] returns the first two bytes of whatever the element holds,
@@ -1049,7 +1071,13 @@ fn find_tag_bytes_with_vr(
         // bytes after the tag are a length.
         if g == 0xFFFE {
             if pos + 8 > end {
-                return Ok(None);
+                // PS3.5 7.5: an Item header is a tag plus a 32-bit length. A run
+                // of bytes too short to hold one is a TRUNCATED value, not the
+                // end of the search - reporting it as absent let the caller
+                // default the attribute it was looking for.
+                return Err(CodecError::InvalidMetadata(format!(
+                    "Item header at offset {pos} runs past the end of the dataset"
+                )));
             }
             let len =
                 u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
@@ -1078,7 +1106,9 @@ fn find_tag_bytes_with_vr(
             // Implicit VR Little Endian (PS3.5 7.1.2): tag, then a 4-byte
             // length. There is no VR field to read.
             if pos + 8 > end {
-                return Ok(None);
+                return Err(CodecError::InvalidMetadata(format!(
+                    "implicit header at offset {pos} runs past the end of the dataset"
+                )));
             }
             let len =
                 u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
@@ -1253,6 +1283,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: bits,
             bits_stored: bits,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1633,6 +1664,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1683,6 +1715,86 @@ mod tests {
     /// forbids it from exceeding BitsAllocated. Reading the container width
     /// made the transcode write BitsStored=16 / HighBit=15 for a 12-bit
     /// source, so a viewer rendered four uninitialised bits as signal.
+    /// PS3.5 6.2 Table 6.2-1: NumberOfFrames is IS, a SIGNED 32-bit integer.
+    /// "2147483648" is one past i32::MAX, so no conformant IS can hold it -
+    /// parsing as u32 let it through and the frame loop was sized from a value
+    /// the standard says cannot appear.
+    #[test]
+    fn a_number_of_frames_beyond_the_is_range_is_refused() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 4);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 4);
+        // (0028,0008) IS with "2147483648".
+        let text = b"2147483648";
+        out.extend_from_slice(&TAG_NUMBER_OF_FRAMES.0.to_le_bytes());
+        out.extend_from_slice(&TAG_NUMBER_OF_FRAMES.1.to_le_bytes());
+        out.extend_from_slice(b"IS");
+        out.extend_from_slice(&u16::try_from(text.len()).expect("fits").to_le_bytes());
+        out.extend_from_slice(text);
+
+        let err = parse_jpegls_meta(&out).expect_err("out of IS range");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("2147483648"),
+            "the refusal names the value: {err}"
+        );
+    }
+
+    /// PS3.3 C.7.6.3.1.1 fixes Rows at US. A Rows encoded as SS (signed short)
+    /// is a malformed attribute, not a number to reinterpret: the permissive
+    /// reader took its first two bytes and reported an unsigned count.
+    #[test]
+    fn a_rows_element_with_the_wrong_vr_is_refused() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        // (0028,0010) declared SS, value 4.
+        out.extend_from_slice(&TAG_ROWS.0.to_le_bytes());
+        out.extend_from_slice(&TAG_ROWS.1.to_le_bytes());
+        out.extend_from_slice(b"SS");
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&4i16.to_le_bytes());
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 4);
+        append_dicom_tag_u16(&mut out, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut out, TAG_BITS_ALLOCATED, 8);
+
+        let err = parse_jpegls_meta(&out).expect_err("Rows must be US");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("expected US"),
+            "the refusal names the VR: {err}"
+        );
+    }
+
+    /// PS3.3 C.7.6.3.1.1 fixes BitsAllocated at US too, so the same rule applies
+    /// to it - a truncated or mis-VR'd element must not be read as a number.
+    #[test]
+    fn a_truncated_item_header_is_an_error_not_an_absent_attribute() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 4);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 4);
+        // An Item tag with only two of the four length bytes that follow it.
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&[0x00, 0x00]);
+
+        let err =
+            parse_jpegls_meta(&out).expect_err("a truncated Item header must not read as absent");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("runs past the end"),
+            "the refusal explains the truncation: {err}"
+        );
+    }
+
+    /// PS3.3 C.7.6.3.1.1: BitsStored is the count of bits that carry signal, not
+    /// the container width. Reading BitsAllocated here made the transcode write
+    /// BitsStored=16 / HighBit=15 for a 12-bit source, so a viewer rendered four
+    /// uninitialised bits as signal.
     #[test]
     fn the_codec_reports_bits_stored_not_bits_allocated() {
         let mut out = Vec::new();
@@ -1977,6 +2089,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -2443,7 +2556,10 @@ mod tests {
                 .map(|s| s.trim()),
             Some("RGB")
         );
-        assert_eq!(find_tag_u16(&jls, TAG_SAMPLES_PER_PIXEL), Some(3));
+        assert_eq!(
+            find_tag_us_checked(&jls, TAG_SAMPLES_PER_PIXEL).expect("a US value"),
+            Some(3)
+        );
         let src_px = crate::codec::explicit_vr_le::ExplicitVrLeCodec
             .decode(&src)
             .expect("src decode");
@@ -2490,7 +2606,10 @@ mod tests {
             Some("RGB"),
             "JPEG-LS output must be RGB, not YBR_FULL_422"
         );
-        assert_eq!(find_tag_u16(&jls, TAG_SAMPLES_PER_PIXEL), Some(3));
+        assert_eq!(
+            find_tag_us_checked(&jls, TAG_SAMPLES_PER_PIXEL).expect("a US value"),
+            Some(3)
+        );
         let out_px = JpeglsLosslessCodec.decode(&jls).expect("jls decode");
         assert_eq!(
             out_px.data, src_px.data,
@@ -2533,6 +2652,7 @@ mod tests {
             samples_per_pixel: 3,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "RGB".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -2622,8 +2742,14 @@ mod tests {
             data.extend_from_slice(&value.to_le_bytes());
         }
 
-        assert_eq!(find_tag_u16(&data, TAG_ROWS), Some(64));
-        assert_eq!(find_tag_u16(&data, TAG_COLUMNS), Some(48));
+        assert_eq!(
+            find_tag_us_checked(&data, TAG_ROWS).expect("a US value"),
+            Some(64)
+        );
+        assert_eq!(
+            find_tag_us_checked(&data, TAG_COLUMNS).expect("a US value"),
+            Some(48)
+        );
     }
 
     /// PS3.3 C.7.6.3.1.1: SamplesPerPixel is 1 or 3. Narrowing the declared

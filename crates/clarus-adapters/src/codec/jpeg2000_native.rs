@@ -233,7 +233,7 @@ pub(crate) fn photometric_interpretation_of(data: &[u8]) -> Option<String> {
 }
 
 fn encode_lossless(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
-    let interleaved = encoder_samples(pixels)?;
+    let interleaved = encoder_samples(pixels, meta)?;
     let samples = J2kLosslessSamples::new(
         &interleaved,
         pixels.columns as u32,
@@ -255,7 +255,7 @@ fn encode_lossless(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, 
 }
 
 fn encode_lossy(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
-    let interleaved = encoder_samples(pixels)?;
+    let interleaved = encoder_samples(pixels, meta)?;
     let samples = J2kLossySamples::new(
         &interleaved,
         pixels.columns as u32,
@@ -283,7 +283,7 @@ fn encode_lossy(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, Cod
 /// right channel count and the wrong channel order, so a J2K -> J2K colour
 /// transcode came back striped or grey and the codestream was still valid.
 /// Monochrome is one plane and needs no conversion.
-fn encoder_samples(pixels: &DecodedPixels) -> Result<Vec<u8>, CodecError> {
+fn encoder_samples(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
     let components = pixels.samples_per_pixel as usize;
     let pixels_per_frame = pixels.rows as usize * pixels.columns as usize;
     let bytes_per_sample = (pixels.bits_allocated as usize).div_ceil(8);
@@ -291,6 +291,19 @@ fn encoder_samples(pixels: &DecodedPixels) -> Result<Vec<u8>, CodecError> {
         .checked_mul(components)
         .and_then(|n| n.checked_mul(bytes_per_sample))
         .ok_or_else(|| CodecError::EncodeFailed("J2K: frame size overflow".into()))?;
+    // The DECLARED frame count is checked as well as the buffer length. A caller
+    // that passes a single frame's bytes with NumberOfFrames=2 produced an
+    // instance whose attribute says two frames and whose Pixel Data holds one,
+    // which reads as a truncated file - and the length check below cannot see it
+    // because the buffer is exactly one frame. A per-frame transcode passes
+    // meta.frames = 1.
+    if meta.frames > 1 {
+        return Err(CodecError::EncodeFailed(format!(
+            "J2K: the encoder writes a single frame, but NumberOfFrames is {}: transcode \
+             frame by frame",
+            meta.frames
+        )));
+    }
     // This encoder emits ONE codestream, and `encode_pixeldata` wraps exactly
     // that one codestream, so a multi-frame buffer cannot be expressed here.
     // Silently encoding the first frame and reporting success would produce an
@@ -404,12 +417,29 @@ fn split_j2k_at_codestream_endings(
     let mut skip_pad = false;
 
     for fragment in fragments {
+        // PS3.5 A.4.4: "the last Fragment of a Frame shall contain the end of
+        // the codestream". A Fragment is therefore not shared between frames:
+        // once a codestream closes, the REST of that Item may only be the pad
+        // byte. Without this rule two complete codestreams inside ONE Item
+        // produced two outputs and satisfied the frame count, although a reader
+        // that trusts the Item table would hand that Item to one frame and never
+        // see the second codestream. A frame legitimately spanning SEVERAL Items
+        // is unaffected: the guard resets at each Item.
+        let mut closed_in_this_fragment = false;
         for &byte in &fragment {
             if skip_pad {
                 skip_pad = false;
                 if byte == 0x00 {
                     continue;
                 }
+            }
+            if closed_in_this_fragment {
+                return Err(CodecError::NonConformantCodestream(
+                    "J2K: a codestream ends before its Fragment does; PS3.5 A.4.4 requires the \
+                     last Fragment of a Frame to end with the codestream, so one Item cannot \
+                     carry two frames"
+                        .into(),
+                ));
             }
             state = match state {
                 State::Payload(remaining) => {
@@ -465,6 +495,7 @@ fn split_j2k_at_codestream_endings(
                         current.push(byte);
                         out.push(std::mem::take(&mut current));
                         skip_pad = true;
+                        closed_in_this_fragment = true;
                         State::Code
                     } else if byte == 0xFF {
                         // FF FF inside packet data: keep one and stay ready.
@@ -540,8 +571,13 @@ fn split_j2k_at_codestream_endings(
 /// Decode an encapsulated DICOM object whose fragments are a JPEG 2000 or
 /// HTJ2K codestream. Both share the codestream syntax (ISO/IEC 15444-1 vs
 /// -15 differ only in the block coder named by the CAP marker), so one path
-/// serves the .90/.91 and .201/.202 transfer syntaxes.
-fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
+/// serves the .90/.91 and .201/.202/.203 transfer syntaxes.
+///
+/// `uid` is the transfer syntax the instance was stored under, which the codec
+/// that called this method knows. It is needed because PS3.5 splits the legal
+/// interpretations per UID: YBR_ICT is .91/.203 only and PALETTE COLOR is the
+/// lossless UIDs only, so the decision cannot be made from the codestream.
+fn decode_j2k_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, CodecError> {
     // JPEG 2000 accepts a 1-bit codestream (PS3.5 Table 8.2.4-1), which the
     // shared reader's JPEG-LS width rule rejected as unsupported metadata.
     let meta = super::jpegls::parse_meta_with_policy(
@@ -598,6 +634,17 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
     let mut out: Vec<u8> = Vec::new();
 
     for (frame, codestream) in codestreams.iter().enumerate() {
+        // j2k 0.10 allocation order, checked because the budget above runs on
+        // the DECLARED geometry and this constructor is the first thing that
+        // touches the codestream itself: `J2kDecoder::new` parses the main and
+        // tile-part headers only (j2k-0.10.0/src/j2c/tile/tile_part.rs:79 builds
+        // the tile from the COD marker) and allocates no sample buffer; the
+        // tile grids and code-block buffers are opened by `decode_into`
+        // (j2k-0.10.0/src/j2c/decode/direct_plan.rs), which runs AFTER the
+        // dimension, component, precision and stride checks below. The
+        // per-frame `vec![0u8; frame_len]` immediately before that call is
+        // sized from the VERIFIED codestream geometry, so no allocation here is
+        // driven by an unvalidated header.
         let mut decoder = J2kDecoder::new(codestream)
             .map_err(|e| CodecError::DecodeFailed(format!("j2k parse: {e}")))?;
         let info = decoder.info().clone();
@@ -644,6 +691,38 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
             Some(_) => {}
         }
         let frame_bps = (precision.max(8) as usize).div_ceil(8);
+        // PS3.5 Table 8.2.4-1 permits BitsAllocated=1, but this decoder asks the
+        // engine for Gray8/Rgb8 and therefore PRODUCES eight bits per sample.
+        // Reporting the source's 1 while returning 8-bit bytes would describe a
+        // bit-packed image that the buffer is not, and every consumer would then
+        // read eight pixels per byte. The honest answer is to refuse the case
+        // until a packed writer exists - the alternative is metadata that
+        // contradicts the data.
+        if precision == 1 {
+            return Err(CodecError::NonConformantCodestream(
+                "J2K: 1-bit codestream; this decoder produces 8-bit samples and refuses to \
+                 advertise BitsAllocated=1 for them (PS3.5 Table 8.2.4-1 permits the source)"
+                    .into(),
+            ));
+        }
+        // PS3.5 8.1.1: BitsStored (0028,0101) is one value for the whole image,
+        // so a frame whose codestream precision disagrees with the DECLARED
+        // attribute is a file that contradicts itself. Comparing frames to each
+        // other (below) only catches a stack that changes precision midway: a
+        // frame agreeing with the first frame but disagreeing with 0028,0101
+        // passed, and was then written out with a HighBit derived from the
+        // attribute rather than from the data.
+        //
+        // Only a DECLARED value counts. `parse_meta_with_policy` defaults an
+        // absent BitsStored to BitsAllocated, and comparing against that default
+        // would reject every 12-bit source whose file simply omits the attribute.
+        if meta.bits_stored_from_source && meta.bits_stored != precision {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "J2K frame {frame} precision {precision} bits disagrees with the declared \
+                 BitsStored {} (PS3.5 8.1.1)",
+                meta.bits_stored
+            )));
+        }
         bps.get_or_insert(frame_bps);
 
         let fmt = match (components, frame_bps) {
@@ -701,6 +780,17 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
     let data: Vec<u8> = if spp == 1 {
         out
     } else {
+        // The colour ASSEMBLY is a second full output: the per-channel planes
+        // hold one copy and this buffer holds another while the planes are
+        // still live, so the peak is about twice the final size. The admission
+        // budget above charges two bytes per sample, which is the FINAL output
+        // at the widest container - it therefore admits up to 1 GiB of output
+        // and permits roughly 1.5 GiB of peak memory for a colour instance. That
+        // is the documented trade: the budget caps final output, not peak, and
+        // the assembly copy is bounded by the same frame count and geometry.
+        // `flatten` reuses the plane allocations' capacity where it can, so this
+        // is one allocation rather than a quadratic growth, but it is still a
+        // second residence of the data.
         frame_planes.into_iter().flatten().collect()
     };
     Ok(DecodedPixels {
@@ -719,49 +809,23 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
         // source keeps its polarity through the decode. Reporting it as
         // MONOCHROME2 did not invert the samples, so the returned value
         // contradicted both the file and the bytes.
-        photometric_interpretation: if spp == 3 {
-            // PS3.5 8.2.4-1: the multiple-component transform is applied INSIDE
-            // the codestream. When COD carries a reversible (RCT) or
-            // irreversible (ICT) transform the decoder applies the inverse and
-            // the samples come out in the ORIGINAL colour space, so a
-            // YBR_RCT/YBR_ICT codestream decodes to RGB samples (measured: an
-            // encoded 10/100/200 image returns 10/100/200). Refusing those was
-            // wrong - it rejected conformant colour images that this decoder
-            // handles correctly.
-            //
-            // YBR_FULL is the different case: no codestream transform is
-            // declared, the engine returns the Y, Cb and Cr planes UNCHANGED
-            // (measured: Y=100, Cb=Cr=128 comes back as [100,128,128]) and no
-            // YCbCr->RGB conversion exists here to fix that up. Labelling those
-            // samples RGB would put Cb in green and Cr in blue, so that one is
-            // still refused.
-            match photometric_interpretation_of(dicom_bytes).as_deref() {
-                None | Some("RGB") => "RGB".into(),
-                // The codestream's own inverse transform already produced RGB.
-                Some("YBR_RCT") | Some("YBR_ICT") => "RGB".into(),
-                Some(other) => {
-                    return Err(CodecError::NonConformantCodestream(format!(
-                        "J2K: PhotometricInterpretation {other} is not RGB and declares no \
-                         codestream colour transform, so the samples cannot be relabelled RGB"
-                    )));
-                }
-            }
-        } else {
-            // PS3.3 C.7.6.3.1.2: PALETTE COLOR stores INDICES, and the colour
-            // comes from the Red/Green/Blue Palette Color Lookup Table
-            // (0028,1101-1103 / 0028,1201-1203). The decoder cannot apply the
-            // table - it reads pixel data, not the LUT - so the indices are
-            // returned LABELLED as PALETTE COLOR and the existing
-            // `apply_palette_color_lut` consumer in the transcode pipeline
-            // converts them. Labelling them MONOCHROME2 drew the index number
-            // as luminance; refusing them blocked every palettised image.
-            match photometric_interpretation_of(dicom_bytes).as_deref() {
-                Some("PALETTE COLOR") => "PALETTE COLOR".into(),
-                other => other
-                    .filter(|pi| *pi == "MONOCHROME1")
-                    .unwrap_or("MONOCHROME2")
-                    .into(),
-            }
+        photometric_interpretation: {
+            // PS3.5 8.2.4-1 / 8.2.14-1: the accepted interpretation and the
+            // label the samples deserve are decided by the shared table, not by
+            // a branch here. The table knows that YBR_RCT/YBR_ICT are undone by
+            // the codestream's own inverse MCT (so the samples ARE RGB) while
+            // YBR_FULL declares no transform and stays Y,Cb,Cr; it also knows
+            // YBR_ICT is .91/.203 only and PALETTE COLOR is the lossless UIDs
+            // only, which no branch keyed on the interpretation alone can say.
+            let raw = photometric_interpretation_of(dicom_bytes);
+            let declared = raw.as_deref().unwrap_or("MONOCHROME2");
+            super::photometric::resolve_pi(
+                super::photometric::CodecFamily::Jpeg2000,
+                uid,
+                declared,
+                meta.samples_per_pixel,
+            )?
+            .to_string()
         },
     })
 }
@@ -779,7 +843,7 @@ impl DicomCodec for Jpeg2000NativeLosslessCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        decode_j2k_codestream(dicom_bytes)
+        decode_j2k_codestream(dicom_bytes, ts_uid::JPEG2000_LOSSLESS)
     }
 
     fn encode(&self, pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -814,7 +878,9 @@ impl DicomCodec for Jpeg2000NativeLossyCodec {
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
         // Decode path is the same for lossy and lossless - j2k auto-detects
-        Jpeg2000NativeLosslessCodec.decode(dicom_bytes)
+        // the wavelet and the MCT from COD. The UID is passed as the LOSSY one
+        // because PS3.5 8.2.4-1 permits YBR_ICT there and not under .90.
+        decode_j2k_codestream(dicom_bytes, ts_uid::JPEG2000_LOSSY)
     }
 
     fn encode(&self, pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -853,7 +919,7 @@ impl DicomCodec for Htj2kLosslessCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        decode_j2k_codestream(dicom_bytes)
+        decode_j2k_codestream(dicom_bytes, ts_uid::HTJ2K_LOSSLESS)
     }
 
     fn encode(&self, _pixels: &DecodedPixels, _meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -883,7 +949,7 @@ impl DicomCodec for Htj2kLosslessRpclCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        decode_j2k_codestream(dicom_bytes)
+        decode_j2k_codestream(dicom_bytes, ts_uid::HTJ2K_LOSSLESS_RPCL)
     }
 
     fn encode(&self, _pixels: &DecodedPixels, _meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -913,7 +979,7 @@ impl DicomCodec for Htj2kLossyCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        decode_j2k_codestream(dicom_bytes)
+        decode_j2k_codestream(dicom_bytes, ts_uid::HTJ2K_LOSSY)
     }
 
     fn encode(&self, _pixels: &DecodedPixels, _meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -980,12 +1046,40 @@ mod tests {
         encoded.codestream
     }
 
-    /// PS3.3 C.7.6.3.1.1: a YBR_FULL codestream is NOT converted by the j2k
-    /// engine - the fixture's Y=100, Cb=Cr=128 comes back as the planes
-    /// [100,128,128]. Relabelling those planes RGB presented Cb and Cr as green
-    /// and blue, so the decoder refuses instead of emitting a wrong picture.
+    /// Encode WITHOUT a multiple-component transform.
+    ///
+    /// `J2kLosslessEncodeOptions::default()` sets `ReversibleTransform::Rct53`
+    /// (j2k-0.10.0/src/encode/contracts.rs:194), so the encoder itself applies
+    /// an RCT and the decode hands back RGB. A YBR_FULL DICOM object declares no
+    /// transform, so exercising that path needs the encoder told the same thing -
+    /// otherwise the fixture tests the RCT path while claiming to test the
+    /// no-transform one.
+    fn encode_j2k_no_mct(data: &[u8], w: u32, h: u32, comps: u16, bits: u8) -> Vec<u8> {
+        let samples = J2kLosslessSamples::new(data, w, h, comps, bits, false).expect("j2k samples");
+        let mut options = J2kLosslessEncodeOptions::default();
+        options.reversible_transform = j2k::ReversibleTransform::None53;
+        let encoded = j2k::encode_j2k_lossless(samples, &options).expect("j2k encode");
+        encoded.codestream
+    }
+
+    /// PS3.5 Table 8.2.4-1 permits YBR_FULL for JPEG 2000 BOTH as Lossless
+    /// (.90) and as Lossy (.91), and Table 8.2.14-1 extends that to all three
+    /// HTJ2K UIDs - the earlier reading that YBR_FULL was lossless-only was
+    /// wrong.
+    ///
+    /// The j2k engine declares no multiple-component transform for such a
+    /// codestream, so it returns Y, Cb and Cr UNCHANGED: the fixture's
+    /// Y=100, Cb=Cr=128 comes back as the planes [100,128,128]. Two things
+    /// therefore follow, and this test pins both:
+    ///
+    /// - the samples must be exposed as YBR_FULL, not silently relabelled RGB
+    ///   (relabelling puts Cb in green and Cr in blue - a colour shift with no
+    ///   error anywhere);
+    /// - the planes must pass through untouched, because converting them is the
+    ///   transcode pipeline's job (`color_space::convert_color_space`), which
+    ///   also owns the 8-bit-only restriction.
     #[test]
-    fn a_ybr_full_codestream_is_refused_not_mislabelled_rgb() {
+    fn a_ybr_full_codestream_is_preserved_as_ybr_full_for_both_j2k_uids() {
         let (w, h) = (4u32, 4u32);
         let plane = (w * h) as usize;
         let mut ybr = Vec::with_capacity(plane * 3);
@@ -994,16 +1088,89 @@ mod tests {
             ybr.push(128u8); // Cb
             ybr.push(128u8); // Cr
         }
-        let codestream = encode_j2k(&ybr, w, h, 3, 8, false);
+        let codestream = encode_j2k_no_mct(&ybr, w, h, 3, 8);
         let dicom = wrap_j2k("YBR_FULL", 3, &codestream);
-        let err = Jpeg2000NativeLosslessCodec.decode(&dicom).unwrap_err();
+
+        for codec in [
+            &Jpeg2000NativeLosslessCodec as &dyn DicomCodec,
+            &Jpeg2000NativeLossyCodec as &dyn DicomCodec,
+            &Htj2kLosslessCodec as &dyn DicomCodec,
+            &Htj2kLosslessRpclCodec as &dyn DicomCodec,
+            &Htj2kLossyCodec as &dyn DicomCodec,
+        ] {
+            let px = codec
+                .decode(&dicom)
+                .unwrap_or_else(|e| panic!("{} must accept YBR_FULL: {e}", codec.name()));
+            assert_eq!(
+                px.photometric_interpretation,
+                "YBR_FULL",
+                "{} must report YBR_FULL, not relabel the planes RGB",
+                codec.name()
+            );
+            assert_eq!(
+                px.data,
+                // DecodedPixels is PLANAR (all Y, then all Cb, then all Cr) while
+                // the fixture above is interleaved, so the expected value is the
+                // same three constants regrouped rather than zipped per pixel.
+                [vec![100u8; plane], vec![128u8; plane], vec![128u8; plane]].concat(),
+                "{} must pass the Y, Cb, Cr planes through untouched",
+                codec.name()
+            );
+        }
+    }
+
+    /// PS3.5 Table 8.2.4-1 lists YBR_ICT for the LOSSY UIDs only (.91 / .203).
+    /// Accepting it under .90 would present inverse-ICT samples that the
+    /// encoder was never allowed to produce, so the per-UID distinction has to
+    /// be enforced rather than keyed on the interpretation alone.
+    #[test]
+    fn ybr_ict_is_accepted_for_the_lossy_uid_and_refused_for_the_lossless_one() {
+        let (w, h) = (4u32, 4u32);
+        let plane = (w * h) as usize;
+        let mut rgb = Vec::with_capacity(plane * 3);
+        for _ in 0..plane {
+            rgb.push(10u8);
+            rgb.push(100u8);
+            rgb.push(200u8);
+        }
+        let codestream = encode_j2k(&rgb, w, h, 3, 8, false);
+        let dicom = wrap_j2k("YBR_ICT", 3, &codestream);
+        assert!(
+            Jpeg2000NativeLossyCodec.decode(&dicom).is_ok(),
+            ".91 permits YBR_ICT"
+        );
+        let err = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect_err(".90 must refuse YBR_ICT");
         assert!(
             matches!(err, CodecError::NonConformantCodestream(_)),
             "got {err:?}"
         );
         assert!(
-            err.to_string().contains("YBR_FULL"),
+            err.to_string().contains("YBR_ICT"),
             "the refusal names the interpretation: {err}"
+        );
+    }
+
+    /// PS3.5 Table 8.2.4-1: PALETTE COLOR is listed for the LOSSLESS UIDs only,
+    /// so the same codestream is legal under .90 and illegal under .91.
+    #[test]
+    fn palette_color_is_accepted_for_the_lossless_uid_and_refused_for_the_lossy_one() {
+        let (w, h) = (4u32, 4u32);
+        let plane = (w * h) as usize;
+        let indices: Vec<u8> = (0..plane).map(|i| (i % 7) as u8).collect();
+        let codestream = encode_j2k(&indices, w, h, 1, 8, false);
+        let dicom = wrap_j2k("PALETTE COLOR", 1, &codestream);
+        assert!(
+            Jpeg2000NativeLosslessCodec.decode(&dicom).is_ok(),
+            ".90 permits PALETTE COLOR"
+        );
+        let err = Jpeg2000NativeLossyCodec
+            .decode(&dicom)
+            .expect_err(".91 must refuse PALETTE COLOR");
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "got {err:?}"
         );
     }
 
@@ -1087,6 +1254,7 @@ mod tests {
             samples_per_pixel: 3,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "RGB".into(),
             planar_configuration: Some(0),
             pixel_representation: 0,
@@ -1213,6 +1381,99 @@ mod tests {
         assert!(matches!(err, CodecError::NonConformantCodestream(_)));
         assert!(msg.contains("1 components"));
         assert!(msg.contains("SamplesPerPixel=3"));
+    }
+
+    /// PS3.5 8.1.1: BitsStored (0028,0101) is one value for the whole image, so
+    /// a codestream whose precision disagrees with the DECLARED attribute is a
+    /// file that contradicts itself. Comparing each frame only to the FIRST
+    /// frame let exactly this case through: every frame agreed with the others
+    /// and none agreed with 0028,0101, so the output was written with a HighBit
+    /// derived from the attribute rather than from the data.
+    ///
+    /// The same fixture labelled with a MATCHING BitsStored still decodes, so
+    /// the gate is the disagreement and not "any BitsStored".
+    #[test]
+    fn a_frame_precision_disagreeing_with_declared_bits_stored_is_refused() {
+        let (w, h) = (2u32, 2u32);
+        let vals: Vec<u16> = vec![0, 4095, 2048, 17];
+        let data: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let codestream = encode_j2k(&data, w, h, 1, 12, false);
+
+        // Declared BitsStored=10 against a 12-bit codestream.
+        let mut disagreeing = wrap_j2k("MONOCHROME2", 1, &codestream);
+        crate::codec::append_explicit_le_element(
+            &mut disagreeing,
+            (0x0028, 0x0100),
+            &16u16.to_le_bytes(),
+        );
+        crate::codec::append_explicit_le_element(
+            &mut disagreeing,
+            (0x0028, 0x0101),
+            &10u16.to_le_bytes(),
+        );
+        let err = Jpeg2000NativeLosslessCodec
+            .decode(&disagreeing)
+            .expect_err("a 12-bit codestream under BitsStored=10 must be refused");
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("BitsStored"),
+            "the refusal names the attribute: {err}"
+        );
+
+        // The same codestream with a CONSISTENT BitsStored decodes.
+        let mut agreeing = wrap_j2k("MONOCHROME2", 1, &codestream);
+        crate::codec::append_explicit_le_element(
+            &mut agreeing,
+            (0x0028, 0x0100),
+            &16u16.to_le_bytes(),
+        );
+        crate::codec::append_explicit_le_element(
+            &mut agreeing,
+            (0x0028, 0x0101),
+            &12u16.to_le_bytes(),
+        );
+        Jpeg2000NativeLosslessCodec
+            .decode(&agreeing)
+            .expect("a 12-bit codestream under BitsStored=12 decodes");
+    }
+
+    /// PS3.5 Table 8.2.4-1 permits a 1-bit codestream, but this decoder asks the
+    /// engine for Gray8/Rgb8 and therefore PRODUCES eight bits per sample.
+    /// Reporting the source's 1 while returning 8-bit bytes would describe a
+    /// bit-packed image that the buffer is not. The case is refused with a
+    /// message that says which - it must never answer BitsAllocated=8 for a
+    /// source that declares 1.
+    #[test]
+    fn a_one_bit_codestream_is_refused_not_advertised_as_eight_bit() {
+        let (w, h) = (2u32, 2u32);
+        // j2k 0.10 sizes a 1-bit sample as a whole byte (`J2kLosslessSamples`
+        // rejects a buffer shorter than w*h), so each sample occupies one byte
+        // carrying the single bit in its low position. The DICOM container for a
+        // 1-bit image is bit-packed, which is exactly why this decoder cannot
+        // report such a source truthfully.
+        let data = vec![1u8, 0, 1, 1];
+        let codestream = encode_j2k(&data, w, h, 1, 1, false);
+        let mut dicom = wrap_j2k("MONOCHROME2", 1, &codestream);
+        crate::codec::append_explicit_le_element(&mut dicom, (0x0028, 0x0100), &1u16.to_le_bytes());
+        match Jpeg2000NativeLosslessCodec.decode(&dicom) {
+            Ok(px) => assert_eq!(
+                px.bits_allocated, 1,
+                "a 1-bit source that DECODES must be reported as 1-bit, never 8"
+            ),
+            Err(err) => {
+                assert!(
+                    matches!(err, CodecError::NonConformantCodestream(_)),
+                    "a 1-bit source must be refused as conformance, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains("1-bit"),
+                    "the refusal explains the width: {err}"
+                );
+            }
+        }
     }
 
     /// PS3.5 7.1: BitsAllocated is the container width. A 12-bit codestream
@@ -1352,6 +1613,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1409,6 +1671,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 16,
             bits_stored: 16,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 1,
@@ -1442,6 +1705,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 16,
             bits_stored: 16,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1707,6 +1971,95 @@ mod tests {
             .decode(&split)
             .expect("every fragment belongs to the one frame");
         assert_eq!(pixels.data, unsplit_pixels.data);
+    }
+
+    /// PS3.5 A.4.4: a Fragment is not shared between frames. With an empty BOT
+    /// and NumberOfFrames=2, one Item carrying two complete codestreams used to
+    /// yield two outputs and pass the frame count - although a reader that
+    /// trusts the Item table hands that Item to ONE frame and never sees the
+    /// second codestream.
+    ///
+    /// A frame legitimately spanning several Items must still decode, so the
+    /// gate pins both halves.
+    #[test]
+    fn one_item_carrying_two_codestreams_is_refused_but_a_split_frame_is_not() {
+        let (w, h) = (4u32, 4u32);
+        let data: Vec<u8> = (0..(w * h) as usize).map(|i| (i * 11) as u8).collect();
+        let codestream = encode_j2k(&data, w, h, 1, 8, false);
+
+        // Two complete codestreams inside ONE Item, declared as two frames.
+        let mut fused = codestream.clone();
+        fused.extend_from_slice(&codestream);
+        let dicom = wrap_j2k_split("MONOCHROME2", &fused, 1);
+        // `wrap_j2k_split` declares one frame; force the declared count to two by
+        // splitting the fused bytes into a single Item with two EOCs, which is
+        // the shape under test.
+        let dicom = {
+            let mut buf = dicom;
+            // Replace the IS NumberOfFrames value "1 " with "2 ".
+            if let Some(pos) = buf.windows(2).position(|w| w == b"1 ") {
+                buf[pos] = b'2';
+            }
+            buf
+        };
+        let err = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect_err("one Item must not carry two frames");
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("A.4.4"),
+            "the refusal cites the encapsulation rule: {err}"
+        );
+
+        // The same codestream split across several Items is conformant.
+        let split = wrap_j2k_split("MONOCHROME2", &codestream, 3);
+        Jpeg2000NativeLosslessCodec
+            .decode(&split)
+            .expect("a frame spanning Items still decodes");
+    }
+
+    /// A declared frame count above one cannot be expressed by an encoder that
+    /// writes one codestream: the output would say NumberOfFrames=2 and hold a
+    /// single frame, which reads as a truncated file.
+    #[test]
+    fn encoding_two_declared_frames_from_one_buffer_is_refused() {
+        let pixels = DecodedPixels {
+            data: vec![7u8; 16],
+            rows: 4,
+            columns: 4,
+            samples_per_pixel: 1,
+            bits_allocated: 8,
+            photometric_interpretation: "MONOCHROME2".into(),
+        };
+        let good = DicomMeta {
+            rows: 4,
+            columns: 4,
+            samples_per_pixel: 1,
+            bits_allocated: 8,
+            bits_stored: 8,
+            bits_stored_from_source: true,
+            photometric_interpretation: "MONOCHROME2".into(),
+            planar_configuration: None,
+            pixel_representation: 0,
+            frames: 1,
+        };
+        Jpeg2000NativeLosslessCodec
+            .encode(&pixels, &good)
+            .expect("a single declared frame encodes");
+
+        let mut two = good;
+        two.frames = 2;
+        let err = Jpeg2000NativeLosslessCodec
+            .encode(&pixels, &two)
+            .expect_err("two declared frames from one buffer must be refused");
+        assert!(matches!(err, CodecError::EncodeFailed(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("NumberOfFrames"),
+            "the refusal names the attribute: {err}"
+        );
     }
 
     /// PS3.3 C.7.6.3.1.1: MONOCHROME1 keeps its polarity through a lossless

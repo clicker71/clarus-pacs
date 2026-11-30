@@ -460,7 +460,8 @@ fn parse_rle_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
         .map(|v| v as u8)
         .unwrap_or(1);
     let bits_allocated: u8 = find_tag_u16(data, TAG_BITS_ALLOCATED).unwrap_or(8) as u8;
-    let bits_stored: u8 = find_tag_u16(data, TAG_BITS_STORED)
+    let declared_bits_stored: Option<u16> = find_tag_u16(data, TAG_BITS_STORED);
+    let bits_stored: u8 = declared_bits_stored
         .map(|v| v as u8)
         .unwrap_or(bits_allocated);
     let photometric_interpretation = find_tag_str(data, TAG_PHOTOMETRIC_INTERPRETATION)
@@ -498,6 +499,7 @@ fn parse_rle_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
         samples_per_pixel,
         bits_allocated,
         bits_stored,
+        bits_stored_from_source: declared_bits_stored.is_some(),
         photometric_interpretation,
         planar_configuration,
         pixel_representation: find_tag_u16(data, TAG_PIXEL_REPRESENTATION).unwrap_or(0),
@@ -1004,6 +1006,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1042,6 +1045,7 @@ mod tests {
             samples_per_pixel: 3,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "RGB".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1207,6 +1211,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1238,6 +1243,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 16,
             bits_stored: 16,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1282,6 +1288,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1320,6 +1327,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 16,
             bits_stored: 16,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,

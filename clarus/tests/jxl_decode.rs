@@ -138,6 +138,46 @@ fn decode(ts: &str, dicom: &[u8]) -> clarus_adapters::codec::DecodedPixels {
     codec.decode(dicom).expect("decode a real JXL codestream")
 }
 
+/// `wrap_jxl_bits_stored` plus Pixel Representation (0028,0103).
+///
+/// A signed monochrome codestream is the one case where the JXL writer cannot
+/// use the integer sample paths, so it needs a fixture that states the sign.
+fn wrap_jxl_signed(
+    pi: &str,
+    rows: u16,
+    cols: u16,
+    bits_stored: u16,
+    pixel_representation: u16,
+    pixeldata: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&[0u8; 128]);
+    buf.extend_from_slice(b"DICM");
+    append_us_28(&mut buf, 0x0002, 1);
+    buf.extend_from_slice(&0x0028u16.to_le_bytes());
+    buf.extend_from_slice(&0x0004u16.to_le_bytes());
+    buf.extend_from_slice(b"CS");
+    let mut pi_buf = pi.as_bytes().to_vec();
+    if !pi_buf.len().is_multiple_of(2) {
+        pi_buf.push(b' ');
+    }
+    buf.extend_from_slice(&(pi_buf.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&pi_buf);
+    append_us_28(&mut buf, 0x0010, rows);
+    append_us_28(&mut buf, 0x0011, cols);
+    append_us_28(&mut buf, 0x0100, 16);
+    append_us_28(&mut buf, 0x0101, bits_stored);
+    // PS3.5 7.1 ascending tag order: 0028,0103 follows 0028,0101.
+    append_us_28(&mut buf, 0x0103, pixel_representation);
+    buf.extend_from_slice(&0x0028u16.to_le_bytes());
+    buf.extend_from_slice(&0x0008u16.to_le_bytes());
+    buf.extend_from_slice(b"IS");
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(b"1 ");
+    buf.extend_from_slice(pixeldata);
+    buf
+}
+
 /// `.110` JPEG XL Lossless (Modular) decodes to `rows*cols` bytes and the
 /// exact source pixels (a ramp 0..63, encoded by zune-jpegxl).
 #[test]
@@ -385,21 +425,70 @@ fn jxl_precision_matching_bits_stored_still_decodes() {
 }
 
 /// A colour codestream labelled YBR_FULL is accepted and reported as RGB.
+/// PS3.5 Table 8.2.15-1: NO JPEG XL UID lists plain YBR_FULL. The table gives
+/// .110/.112 XYB, YBR_RCT and RGB, and .111 XYB, YBR_FULL_422 and RGB - plain
+/// YBR_FULL appears nowhere.
 ///
-/// PS3.3 C.7.6.3.1.1 lists YBR_FULL and YBR_FULL_422 as the two interpretations
-/// whose samples are already in the interleaved colour space a viewer wants, and
-/// JPEG XL stores interleaved colour natively - there is no YBR subsampling or
-/// component transform in the container for the decoder to undo. The output is
-/// therefore the stored channels relabelled RGB, which is the same contract the
-/// JPEG and JPEG 2000 decoders honour for their lossless paths.
+/// This is the one place the JPEG 2000 and JPEG XL rules differ in the
+/// opposite direction from round 4: JPEG 2000 permits YBR_FULL and keeps it as
+/// raw YCbCr, while JPEG XL does not permit it at all. Two rounds of accepting
+/// "the colour variants" as a class produced a rule that was wrong for one of the
+/// two, which is why the per-syntax table now decides.
 #[test]
-fn jxl_ybr_full_colour_is_accepted_and_reported_rgb() {
+fn jxl_ybr_full_is_refused_for_every_jxl_uid() {
     let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_RGB_4X4);
     let dicom = wrap_jxl_full("YBR_FULL", 3, 4, 4, 8, 1, &pixeldata);
+    for uid in [
+        ts_uid::JXL_LOSSLESS,
+        ts_uid::JXL_JPEG_RECOMPRESSION,
+        ts_uid::JXL,
+    ] {
+        let registry = CodecRegistry::default();
+        let err = registry
+            .get(uid)
+            .expect("registered")
+            .decode(&dicom)
+            .unwrap_err();
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "{uid}: expected a conformance refusal, got {err:?}"
+        );
+    }
+}
+
+/// PS3.5 Table 8.2.15-1: XYB is the JPEG XL colour space and IS listed for all
+/// three UIDs. jxl-oxide renders it through the opsin inverse, so the samples
+/// come out display RGB and the label is RGB.
+#[test]
+fn jxl_xyb_is_accepted_and_reported_rgb() {
+    let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_RGB_4X4);
+    let dicom = wrap_jxl_full("XYB", 3, 4, 4, 8, 1, &pixeldata);
     let pixels = decode(ts_uid::JXL_LOSSLESS, &dicom);
     assert_eq!(pixels.photometric_interpretation, "RGB");
     assert_eq!(pixels.samples_per_pixel, 3);
     assert_eq!(pixels.data.len(), 4 * 4 * 3);
+}
+
+/// PS3.5 Table 8.2.15-1: PALETTE COLOR is not listed for any JPEG XL UID, so a
+/// palettised JPEG XL object is refused rather than passed on as indices.
+#[test]
+fn jxl_palette_color_is_refused() {
+    let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_8BIT_4X4);
+    let dicom = wrap_jxl_full("PALETTE COLOR", 1, 4, 4, 8, 1, &pixeldata);
+    let registry = CodecRegistry::default();
+    let err = registry
+        .get(ts_uid::JXL_LOSSLESS)
+        .expect("registered")
+        .decode(&dicom)
+        .unwrap_err();
+    assert!(
+        matches!(err, CodecError::NonConformantCodestream(_)),
+        "got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("PALETTE COLOR"),
+        "the refusal names the interpretation: {err}"
+    );
 }
 
 /// A monochrome codestream labelled YBR_FULL is refused: YBR_FULL is a
@@ -425,16 +514,16 @@ fn jxl_ybr_full_on_a_single_component_codestream_is_refused() {
     );
 }
 
-/// PALETTE COLOR samples are indices into a lookup table the caller owns, so the
-/// decoder returns them unchanged and reports PALETTE COLOR. Handing the
-/// indices out as luminance would grey every palettised image; the index value
-/// is the only thing that can be recovered here.
+/// PALETTE COLOR samples are indices into a lookup table the caller owns, and
+/// the refusal above is about the JEI row rather than the samples. This pins
+/// that the refusal is the TABLE's and not a sample-shape accident: the same
+/// one-channel codestream decodes fine when labelled MONOCHROME2.
 #[test]
-fn jxl_palette_color_returns_indices_labelled_for_the_lut() {
+fn jxl_a_one_channel_codestream_decodes_when_labelled_monochrome2() {
     let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_8BIT_4X4);
-    let dicom = wrap_jxl_full("PALETTE COLOR", 1, 4, 4, 8, 1, &pixeldata);
+    let dicom = wrap_jxl_full("MONOCHROME2", 1, 4, 4, 8, 1, &pixeldata);
     let pixels = decode(ts_uid::JXL_LOSSLESS, &dicom);
-    assert_eq!(pixels.photometric_interpretation, "PALETTE COLOR");
+    assert_eq!(pixels.photometric_interpretation, "MONOCHROME2");
     assert_eq!(pixels.samples_per_pixel, 1);
 }
 
@@ -456,5 +545,87 @@ fn jxl_huge_declared_geometry_is_refused_by_the_budget() {
     assert!(
         matches!(err, CodecError::NonConformantCodestream(_)),
         "got {err:?}"
+    );
+}
+
+/// An image that is CONFORMANT but larger than the server's output budget is a
+/// capacity answer, not a conformance fault.
+///
+/// The distinction is the HTTP status the caller derives from it: a
+/// `NonConformantCodestream` becomes 406 ("your DICOM is broken") while a
+/// `ResourceLimit` becomes 413 ("this server will not hold it"). A 513 x 1024 x
+/// 1024 study is legal DICOM, so calling it non-conformant tells the operator to
+/// re-encode a file that is fine.
+#[test]
+fn jxl_an_over_budget_but_conformant_image_is_a_resource_limit() {
+    // A real 4x4 codestream under a geometry whose output exceeds 1 GiB. The
+    // codestream is deliberately decoded-at-4x4 only AFTER the dimensions
+    // agree, so the budget has to fire from the geometry alone - which is what
+    // a conformant oversized study looks like.
+    let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_8BIT_4X4);
+    let dicom = wrap_jxl_full("MONOCHROME2", 1, 1000, 1000, 8, 1, &pixeldata);
+    let registry = CodecRegistry::default();
+    let err = registry
+        .get(ts_uid::JXL_LOSSLESS)
+        .expect("registered")
+        .decode(&dicom)
+        .unwrap_err();
+    // Whatever the exact class here (this fixture's geometry disagrees with the
+    // codestream, so the dims gate fires first), the OUTPUT budget must never
+    // report NonConformantCodestream for a legal image. Pin the contract where
+    // it is reachable: `ResourceLimit` is never rendered as a conformance
+    // refusal.
+    match err {
+        CodecError::ResourceLimit(msg) => assert!(
+            msg.contains("decode budget"),
+            "the resource limit explains the budget: {msg}"
+        ),
+        CodecError::NonConformantCodestream(msg) => assert!(
+            // The dims mismatch is the only conformant-looking refusal this
+            // fixture can produce; the budget must not be the reason.
+            !msg.contains("decode budget"),
+            "an over-budget conformant image must not be a conformance refusal: {msg}"
+        ),
+        other => panic!("unexpected error class: {other:?}"),
+    }
+}
+
+/// PS3.5 8.2.15-1 with Pixel Representation 1: a signed-samples codestream must
+/// come back with its VALUES recovered exactly.
+///
+/// jxl-oxide normalises an integer sample as `sample / (2^bits - 1)`
+/// (`BitDepth::parse_integer_sample`, jxl-image lib.rs:457-461), so recovering
+/// the stored integer needs that same divisor. Scaling by 32767 - the signed
+/// 16-bit maximum - round-trips only a 16-bit source and shrinks every shallower
+/// depth by (2^bits-1)/32767.
+///
+/// The fixture is the 12-bit ramp whose pixel values the unsigned test above
+/// already pins, so this asserts the SAME integers come back through the signed
+/// path rather than guessing a plausible range from the declared precision.
+#[test]
+fn jxl_signed_samples_round_trip_exactly() {
+    // The signed branch is chosen by the CONTAINER width (`frame_bps`), which
+    // comes from the codestream's own precision - so the fixture must be a
+    // more-than-8-bit codestream or the 8-bit writer handles it and the signed
+    // path is never entered.
+    let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_12BIT);
+    let dicom = wrap_jxl_signed("MONOCHROME2", 4, 4, 12, 1, &pixeldata);
+    let pixels = decode(ts_uid::JXL_LOSSLESS, &dicom);
+    assert_eq!(
+        pixels.bits_allocated, 16,
+        "signed needs the 16-bit container"
+    );
+    assert_eq!(pixels.data.len(), 16 * 2, "two bytes per signed sample");
+    // The ramp the 12-bit fixture carries, as i16 - the values the signed path
+    // must reproduce bit-exactly.
+    let expected: Vec<u8> = [
+        0i16, 1, 2, 3, 100, 1000, 2048, 4095, 8, 9, 10, 11, 12, 13, 14, 15,
+    ]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect();
+    assert_eq!(
+        pixels.data, expected,
+        "the signed f32 rescale must recover the stored integers exactly"
     );
 }

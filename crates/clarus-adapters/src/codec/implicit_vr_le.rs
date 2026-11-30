@@ -94,6 +94,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".to_string(),
             planar_configuration: None,
             pixel_representation: 0,

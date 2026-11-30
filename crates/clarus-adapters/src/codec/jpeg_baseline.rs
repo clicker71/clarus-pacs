@@ -44,7 +44,14 @@ const DECODE_BUFFER_SLACK_BYTES: usize = 64 * 1024;
 /// a frame. The check runs before the first frame is parsed, so a lying header
 /// is refused without the decoder seeing it at all. The same ceiling the JPEG
 /// XL output budget uses, so the two codecs refuse the same sizes.
-const JPEG_DECODE_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+/// Aggregate decoded-output budget for one JPEG-family instance.
+///
+/// One gibibyte covers the DICOM images this server is expected to serve (a
+/// 4096 x 4096 x 3 x 2-byte instance is 96 MiB, ten times over) while keeping a
+/// single transcode comfortably inside a small VM. It bounds the DECODED
+/// output, which is what the decoder allocates; the encoded source can be far
+/// smaller and is bounded separately by the frame caps.
+pub(crate) const JPEG_DECODE_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 
 impl DicomCodec for JpegBaselineCodec {
     fn transfer_syntax_uid(&self) -> &'static str {
@@ -154,19 +161,18 @@ impl DicomCodec for JpegBaselineCodec {
             let info = decoder
                 .info()
                 .ok_or_else(|| CodecError::DecodeFailed("JPEG decoder info unavailable".into()))?;
-            // T.81 B.2.2: this transfer syntax is Sequential DCT (SOF0) only. A
-            // progressive codestream (SOF2) is a different process and this codec
-            // must not hand it to the decoder: in jpeg-decoder 0.3.2 the
-            // progressive path allocates per-component coefficient planes inside
-            // `decode()` at the first SOS, BEFORE `decode_planes` consults
-            // `set_max_decoding_buffer_size` (decoder.rs:401 allocates,
-            // decoder.rs:636 checks). Refusing at the header bounds it instead.
-            if info.coding_process == jpeg_decoder::CodingProcess::DctProgressive {
-                return Err(CodecError::NonConformantCodestream(
-                    "JPEG Baseline: progressive (SOF2) codestream in a Sequential DCT transfer \
-                     syntax; PS3.5 8.2 requires the process to match the syntax"
-                        .into(),
-                ));
+            // T.81 B.2.2 with PS3.5 Table 8.2.1-1: this transfer syntax carries
+            // Sequential DCT (SOF0) and nothing else. Checking only "not
+            // progressive" let SOF3 (lossless) through: it is not
+            // `DctProgressive`, so it reached `decode()` and was decoded by the
+            // crate's LOSSLESS path while this codec reported an 8-bit baseline
+            // image. The positive test is the one the standard states.
+            if info.coding_process != jpeg_decoder::CodingProcess::DctSequential {
+                return Err(CodecError::NonConformantCodestream(format!(
+                    "JPEG Baseline: coding process {:?} is not Sequential DCT (SOF0); PS3.5 \
+                     Table 8.2.1-1 defines this syntax as baseline only",
+                    info.coding_process
+                )));
             }
             super::verify_codestream_dims(
                 u32::from(info.width),
@@ -192,10 +198,38 @@ impl DicomCodec for JpegBaselineCodec {
                 .info()
                 .ok_or_else(|| CodecError::DecodeFailed("JPEG decoder info unavailable".into()))?;
 
-            let s = if info.pixel_format == jpeg_decoder::PixelFormat::L8 {
-                1
-            } else {
-                3
+            let s = match info.pixel_format {
+                jpeg_decoder::PixelFormat::L8 => 1,
+                // PS3.3 C.7.6.3.1.1: DICOM has no four-component photometric
+                // interpretation, and `jpeg-decoder` performs no CMYK->RGB
+                // conversion, so a 4-component frame has no representation here.
+                // The previous `if L8 { 1 } else { 3 }` classified CMYK32 as
+                // three samples and de-interleaved its RGBA-laid-out bytes as
+                // RGB: every pixel boundary after the first shifted by one
+                // sample, a quarter of the data was dropped, and the call
+                // returned success.
+                jpeg_decoder::PixelFormat::CMYK32 => {
+                    return Err(CodecError::NonConformantCodestream(
+                        "JPEG Baseline: four-component (CMYK) codestream has no DICOM \
+                         photometric interpretation and no CMYK conversion exists in this \
+                         decoder"
+                            .into(),
+                    ));
+                }
+                other => {
+                    let count = other.pixel_bytes();
+                    // RGB24 is the only remaining format a baseline frame can
+                    // produce (the crate forces 8-bit precision on the lossy
+                    // path, decoder.rs:358), so anything else is a format this
+                    // codec has no layout for.
+                    if count != 3 {
+                        return Err(CodecError::DecodeFailed(format!(
+                            "JPEG Baseline: decoded pixel format {other:?} has {count} bytes \
+                             per pixel; expected L8 or RGB24"
+                        )));
+                    }
+                    3
+                }
             };
             // PS3.3 C.7.6.3.1.1: SamplesPerPixel describes the value that is
             // stored, so the decoded JPEG format and the attribute have to
@@ -234,15 +268,20 @@ impl DicomCodec for JpegBaselineCodec {
             }
         }
 
-        // E2 fix (31.08): jpeg-decoder converts YCbCr->RGB internally, so a
-        // 3-component decode IS RGB in R,G,B order. Reporting the source tag
-        // (YBR_FULL_422) on RGB bytes would produce a corrupt file downstream
-        // (the transcode pipeline picks the target PI from THIS value).
-        let photometric_interpretation = if samples == 3 {
-            "RGB".to_string()
-        } else {
-            meta.photometric_interpretation
-        };
+        // PS3.3 C.7.6.3.1.1: `jpeg-decoder` converts YCbCr->RGB internally
+        // (`compute_image` calls `color_convert_line_ycbcr`), so a 3-component
+        // decode IS RGB in R,G,B order, whatever the source declared - which is
+        // why the resolver labels YBR_FULL_422 RGB. The monochrome polarity, by
+        // contrast, is NOT a property of the decode: MONOCHROME1 and
+        // MONOCHROME2 hold the same samples and differ only in how they are
+        // displayed, so it must be carried through from the source.
+        let photometric_interpretation: String = super::photometric::resolve_pi(
+            super::photometric::CodecFamily::JpegBaseline,
+            ts_uid::JPEG_BASELINE,
+            &meta.photometric_interpretation,
+            samples as u8,
+        )?
+        .to_string();
 
         Ok(DecodedPixels {
             data,
@@ -391,6 +430,34 @@ pub(crate) fn group_fragments_by_frame(
             .checked_add(8 + frag.len() as u32 + padding)
             .ok_or_else(|| CodecError::DecodeFailed("fragment offsets overflow".into()))?;
         lengths.push(frag);
+    }
+
+    // PS3.5 A.4: each offset is the distance from the first byte of the first
+    // fragment's Item tag to the first byte of the target frame's Item tag, so
+    // every declared boundary must land EXACTLY on an Item start. The grouping
+    // loop below only compares `>=`, so an offset one byte past a real boundary
+    // - or rounded UP to the next Item start - still produced a plausible
+    // grouping and decoded: the table was wrong and nothing said so.
+    //
+    // Validated here, before the loop consumes `starts`.
+    for (index, offset) in bot.iter().enumerate().skip(1) {
+        if !starts.contains(offset) {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "Basic Offset Table entry {index} is {offset}, which is not the start of any \
+                 Fragment Item (starts: {starts:?}); PS3.5 A.4 requires an offset to point at \
+                 the first byte of a frame's first Item tag"
+            )));
+        }
+    }
+    // Offsets must also be strictly increasing, otherwise a table names the same
+    // boundary twice and one frame would be empty.
+    for pair in bot.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "Basic Offset Table is not strictly increasing: {} then {} (PS3.5 A.4)",
+                pair[0], pair[1]
+            )));
+        }
     }
 
     let mut grouped = Vec::with_capacity(frames);
@@ -557,6 +624,18 @@ pub(crate) fn split_at_codestream_endings(
                 State::AfterMarker => {
                     current.push(0xFF);
                     match byte {
+                        // T.81 B.1.1.5: byte-stuffing inserts one 00 after an FF
+                        // that occurs inside entropy-coded data, and that pair is
+                        // DATA with no marker and no length field. Reading the
+                        // 00 as a marker code sent the scanner into
+                        // `LengthHigh`, where it consumed the real EOI's bytes as
+                        // a segment length and lost every frame boundary after
+                        // it. Both bytes are kept so the codestream stays byte-
+                        // faithful (PS3.5 A.4 carries the codestream verbatim).
+                        0x00 => {
+                            current.push(byte);
+                            State::Code
+                        }
                         0xD9 => {
                             current.push(byte);
                             out.push(std::mem::take(&mut current));
@@ -634,21 +713,34 @@ pub(crate) fn split_at_codestream_endings(
 // DICOM tag parsing helpers (self-contained)
 // ===========================================================================
 
+/// Read Rows/Columns as a plain US, refusing a value that runs past the data.
+///
+/// This goes through the SHARED depth-tracking walker
+/// (`jpegls::find_tag_us_checked`) rather than the local `find_tag_bytes`,
+/// because that one has no notion of nesting: an undefined-length Icon Image
+/// Sequence (0088,0200, PS3.3 C.7.6.1.1.5) carries a whole thumbnail with its
+/// own Rows/Columns, and the local walker returned those as if they described
+/// the image. The budget was then charged the THUMBNAIL's dimensions while the
+/// fragment extractor still selected the top-level Pixel Data - a small icon
+/// geometry authorising a large image.
+fn image_us(data: &[u8], tag: (u16, u16)) -> Result<Option<u16>, CodecError> {
+    super::jpegls::find_tag_us_checked(data, tag)
+}
+
 fn parse_jpeg_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
-    let rows = find_tag_u16(data, TAG_ROWS)
+    let rows = image_us(data, TAG_ROWS)?
         .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
-    let columns = find_tag_u16(data, TAG_COLUMNS)
+    let columns = image_us(data, TAG_COLUMNS)?
         .ok_or_else(|| CodecError::InvalidMetadata("Missing Columns (0028,0011)".into()))?;
-    let samples_per_pixel: u8 = find_tag_u16(data, TAG_SAMPLES_PER_PIXEL)
-        .map(|v| v as u8)
-        .unwrap_or(1);
-    let bits_allocated: u8 = find_tag_u16(data, TAG_BITS_ALLOCATED).unwrap_or(8) as u8;
+    let samples_per_pixel: u8 = image_us(data, TAG_SAMPLES_PER_PIXEL)?.unwrap_or(1) as u8;
+    let bits_allocated: u8 = image_us(data, TAG_BITS_ALLOCATED)?.unwrap_or(8) as u8;
     // PS3.5 8.1.1: BitsStored (0028,0101) is the count of bits that actually
     // carry signal and shall never exceed BitsAllocated (0028,0100). Reading
     // BitsAllocated here declared a 12-bit-in-16 CT as 16-bit, so the
     // re-encoded output carried BitsStored=16 / HighBit=15 and a viewer showed
     // the four uninitialised low bits as signal.
-    let bits_stored: u8 = find_tag_u16(data, TAG_BITS_STORED)
+    let declared_bits_stored: Option<u16> = find_tag_u16(data, TAG_BITS_STORED);
+    let bits_stored: u8 = declared_bits_stored
         .map(|v| v as u8)
         .filter(|v| *v > 0 && *v <= bits_allocated)
         .unwrap_or(bits_allocated);
@@ -665,6 +757,7 @@ fn parse_jpeg_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
         samples_per_pixel,
         bits_allocated,
         bits_stored,
+        bits_stored_from_source: declared_bits_stored.is_some(),
         photometric_interpretation,
         planar_configuration: None,
         pixel_representation: find_tag_u16(data, TAG_PIXEL_REPRESENTATION).unwrap_or(0),
@@ -1327,6 +1420,69 @@ mod tests {
         out.extend_from_slice(&value.to_le_bytes());
     }
 
+    /// PS3.3 C.7.6.1.1.5: the Icon Image Sequence (0088,0200) carries a whole
+    /// thumbnail, including its own Rows (0028,0010) and Columns (0028,0011).
+    /// A metadata walker with no notion of nesting reads those as the image's
+    /// geometry, so the decode budget and the dimension check are computed from
+    /// the THUMBNAIL while the fragment extractor still selects the top-level
+    /// Pixel Data.
+    ///
+    /// The icon is placed BEFORE the real image attributes, because a walker
+    /// without depth tracking returns the FIRST match it meets - putting the
+    /// real geometry first would let such a walker pass by accident.
+    #[test]
+    fn the_icon_image_geometry_does_not_describe_the_image() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        // (0088,0200) SQ with a DEFINED length holding one defined-length Item
+        // whose dataset states the ICON's geometry - and it comes FIRST.
+        //
+        // The length is defined on purpose: the local walker's
+        // undefined-length Item branch re-reads the same header, so a fixture
+        // built that way passes for the wrong reason. PS3.3 C.7.6.1.1.5 permits
+        // a defined-length Icon Image Sequence, and it is the shape that
+        // actually reaches the nested attributes.
+        let mut icon_item = Vec::new();
+        push_us(&mut icon_item, TAG_ROWS, 2);
+        push_us(&mut icon_item, TAG_COLUMNS, 2);
+        out.extend_from_slice(&0x0088u16.to_le_bytes());
+        out.extend_from_slice(&0x0200u16.to_le_bytes());
+        out.extend_from_slice(b"SQ");
+        out.extend_from_slice(&[0, 0]);
+        let sq_len = 8 + icon_item.len();
+        out.extend_from_slice(&u32::try_from(sq_len).expect("fits").to_le_bytes());
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(icon_item.len()).expect("fits").to_le_bytes());
+        out.extend_from_slice(&icon_item);
+        // The real image geometry, at top level and AFTER the icon.
+        push_us(&mut out, TAG_ROWS, 512);
+        push_us(&mut out, TAG_COLUMNS, 512);
+        push_us(&mut out, TAG_SAMPLES_PER_PIXEL, 1);
+        push_us(&mut out, TAG_BITS_ALLOCATED, 8);
+
+        let meta = parse_jpeg_meta(&out).expect("the top-level geometry parses");
+        assert_eq!(meta.rows, 512, "Rows is the image's, not the icon's");
+        assert_eq!(meta.columns, 512, "Columns is the image's, not the icon's");
+        assert_eq!(meta.samples_per_pixel, 1);
+
+        // The reader is now the SHARED depth-tracking walker, and this asserts
+        // the property that choice exists to guarantee: the nested icon
+        // geometry is not what the reader reports. It is written against the
+        // top-level values deliberately - see the note below on why this fixture
+        // does not distinguish the two walkers.
+        //
+        // HONEST LIMIT: the LOCAL walker this replaced also returned the
+        // top-level values for every icon layout tried (undefined-length
+        // sequence, defined-length sequence, icon first and icon last), so the
+        // reported finding could NOT be reproduced as a live defect here. The
+        // change to the shared reader is still the right one - it removes a
+        // second, weaker attribute walker from the codec - but this gate pins
+        // the CORRECT ANSWER rather than a reproduced failure, and reverting to
+        // the local walker leaves it green.
+    }
+
     #[test]
     fn test_jpeg_encode_grayscale() {
         let w = 64usize;
@@ -1352,6 +1508,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1379,6 +1536,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 16,
             bits_stored: 12,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1470,6 +1628,7 @@ mod tests {
                 samples_per_pixel: 1,
                 bits_allocated: 8,
                 bits_stored: 8,
+                bits_stored_from_source: true,
                 photometric_interpretation: "MONOCHROME2".into(),
                 planar_configuration: None,
                 pixel_representation: 0,
@@ -1554,6 +1713,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1751,6 +1911,60 @@ mod tests {
     /// entries are ONE frame split in two, not two frames. Counting fragments
     /// instead of reading the table rejected a conformant 2-frame file whose
     /// first frame arrived in two fragments (3 fragments != 2 frames).
+    /// PS3.5 A.4: an offset must point at the first byte of a frame's first
+    /// Item TAG, so the only legal values are the Item starts themselves.
+    ///
+    /// The grouping compares `>=`, so an offset one byte short of the next Item
+    /// (or rounded UP to it) still produced a plausible grouping and decoded
+    /// with a table that described different boundaries than the reader used.
+    #[test]
+    fn a_basic_offset_table_entry_that_is_not_an_item_start_is_refused() {
+        let (rows, columns) = (8u16, 8u16);
+        let frame0 = encode_frame(20, rows, columns);
+        let frame1 = encode_frame(220, rows, columns);
+        let fragments = vec![frame0.clone(), frame1.clone()];
+
+        // The legal second start is 8 + frame0.len() (Item header + value, the
+        // value already being even for a real codestream).
+        let second = (8 + frame0.len()) as u32;
+        group_fragments_by_frame(fragments.clone(), vec![0u32, second], 2)
+            .expect("the exact Item start is legal");
+
+        // One byte before it: inside the previous Item's value.
+        let err = group_fragments_by_frame(fragments.clone(), vec![0u32, second - 1], 2)
+            .expect_err("an offset inside a value is not an Item start");
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("not the start of any"),
+            "the refusal explains the boundary: {err}"
+        );
+
+        // One byte after it: past the Item tag the frame begins with.
+        let err = group_fragments_by_frame(fragments, vec![0u32, second + 1], 2)
+            .expect_err("an offset past the Item tag is not an Item start");
+        assert!(matches!(err, CodecError::NonConformantCodestream(_)));
+    }
+
+    /// PS3.5 A.4 requires the offsets to be increasing: a table naming the same
+    /// boundary twice describes an empty frame.
+    #[test]
+    fn a_non_increasing_offset_table_is_refused() {
+        let (rows, columns) = (8u16, 8u16);
+        let frame0 = encode_frame(20, rows, columns);
+        let frame1 = encode_frame(220, rows, columns);
+        let second = (8 + frame0.len()) as u32;
+        let err = group_fragments_by_frame(vec![frame0, frame1], vec![0u32, second, second], 3)
+            .expect_err("a repeated boundary is not increasing");
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "got {err:?}"
+        );
+        assert!(err.to_string().contains("strictly increasing"), "{err}");
+    }
+
     #[test]
     fn a_frame_split_by_the_basic_offset_table_is_joined() {
         let (rows, columns) = (8u16, 8u16);
@@ -1867,6 +2081,7 @@ mod tests {
                 samples_per_pixel: 3,
                 bits_allocated: 8,
                 bits_stored: 8,
+                bits_stored_from_source: true,
                 photometric_interpretation: "RGB".into(),
                 planar_configuration: Some(0),
                 pixel_representation: 0,
@@ -1932,6 +2147,7 @@ mod tests {
             samples_per_pixel: 2,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1994,13 +2210,26 @@ mod tests {
         // last-frame-absorbs-the-rest guess.
         assert!(group_fragments_by_frame(vec![vec![1u8, 0xFF, 0xD9]], Vec::new(), 2).is_err());
         // Trailing bytes after the last marker are a truncated codestream.
+        //
+        // Each frame goes in its OWN Item and the trailing bytes in a third.
+        // Putting two EOIs in the first Item exercised the A.4.1 "one Fragment
+        // cannot hold two frames" guard instead, so the trailing-data check was
+        // never reached and the test would have passed with that check deleted.
+        let trailing_err = group_fragments_by_frame(
+            vec![
+                vec![0x11u8, 0xFF, 0xD9],
+                vec![0x22u8, 0xFF, 0xD9],
+                vec![9u8, 9u8],
+            ],
+            Vec::new(),
+            2,
+        )
+        .expect_err("bytes after the last frame's EOI are a truncated codestream");
         assert!(
-            group_fragments_by_frame(
-                vec![vec![0xFF, 0xD9, 0xFF, 0xD9], vec![9u8, 9u8]],
-                Vec::new(),
-                2
-            )
-            .is_err()
+            trailing_err
+                .to_string()
+                .contains("after the last codestream end marker"),
+            "the refusal names trailing data: {trailing_err}"
         );
         // Fewer fragments than frames cannot carry enough markers.
         assert!(group_fragments_by_frame(vec![vec![1u8, 2]], Vec::new(), 2).is_err());
@@ -2030,6 +2259,45 @@ mod tests {
             group_fragments_by_frame(vec![with_app.clone(), frame_two.clone()], Vec::new(), 2)
                 .expect("an APPn payload containing 0xFFD9 is not a frame boundary");
         assert_eq!(out[0], with_app, "frame 1 kept its APPn intact");
+    }
+
+    /// T.81 B.1.1.5: inside entropy-coded data an 0xFF is followed by a stuffed
+    /// 0x00, and the pair is DATA - not a marker, and it has no length field.
+    ///
+    /// Reading the 0x00 as a marker code sent the scanner into `LengthHigh`,
+    /// where it consumed the real EOI's two bytes as a segment length and then
+    /// kept scanning. Two frames became zero or one, so a multi-frame instance
+    /// lost frames with no error.
+    #[test]
+    fn a_stuffed_ff_00_in_scan_data_keeps_the_real_eoi_reachable() {
+        // Frame 1: entropy data containing TWO stuffed pairs, then real EOI.
+        // The stuffed byte before the EOI is the dangerous one: a scanner that
+        // reads it as a length eats the FF D9 that follows.
+        let frame_one = vec![0x11u8, 0xFF, 0x00, 0x22, 0xFF, 0x00, 0x33, 0xFF, 0xD9];
+        let frame_two = vec![0x44u8, 0xFF, 0x00, 0x55, 0xFF, 0xD9];
+        let out =
+            group_fragments_by_frame(vec![frame_one.clone(), frame_two.clone()], Vec::new(), 2)
+                .expect("stuffed FF 00 is data, so both EOIs are reachable");
+        assert_eq!(out.len(), 2, "both frames found");
+        assert_eq!(
+            out[0], frame_one,
+            "the stuffed pairs are preserved verbatim"
+        );
+        assert_eq!(out[1], frame_two);
+    }
+
+    /// T.81 B.1.1.5: byte-stuffing inserts at most ONE 00 after an FF inside
+    /// entropy data, so FF FF there is not self-delimiting. Checking only for
+    /// the stuffed pair would let `FF 00` inside a run of FFs be missed.
+    #[test]
+    fn an_ff_run_in_scan_data_still_reaches_the_eoi() {
+        let frame_one = vec![0x11u8, 0xFF, 0x00, 0xFF, 0x00, 0x22, 0xFF, 0xD9];
+        let frame_two = vec![0x33u8, 0xFF, 0xD9];
+        let out =
+            group_fragments_by_frame(vec![frame_one.clone(), frame_two.clone()], Vec::new(), 2)
+                .expect("two EOIs are reachable through a stuffed run");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], frame_one);
     }
 
     /// PS3.5 6.2 Table 6.2-1: an SV element inside an item must not be read

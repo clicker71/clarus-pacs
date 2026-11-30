@@ -361,6 +361,10 @@ pub fn transcode_dicom(
         samples_per_pixel: pixels.samples_per_pixel,
         bits_allocated: pixels.bits_allocated,
         bits_stored,
+        // This DicomMeta describes the OUTPUT this pipeline is about to encode,
+        // so the value above is not a default inherited from a source that
+        // omitted the attribute - it is the BitsStored the encoder will write.
+        bits_stored_from_source: true,
         photometric_interpretation: pixels.photometric_interpretation.clone(),
         planar_configuration: None,
         // PixelRepresentation from the SOURCE dataset (JPEG2000 encode

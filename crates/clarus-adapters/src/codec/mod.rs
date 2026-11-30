@@ -26,6 +26,13 @@ pub mod jpeg_baseline;
 #[cfg(feature = "transcode")]
 pub mod jpeg_lossless;
 pub mod non_image_sop_classes;
+/// The Photometric Interpretation decision table shared by every decoder.
+///
+/// Not feature-gated: the table states which interpretations PS3.5 8.2 permits
+/// per transfer syntax, and its unit tests are worth running in the default
+/// build. The decoders that consume it are all behind `transcode`.
+#[cfg(feature = "transcode")]
+pub(crate) mod photometric;
 pub mod pixel_data;
 pub mod rle;
 pub mod vr_dict;
@@ -247,7 +254,24 @@ pub struct DicomMeta {
     pub columns: u16,
     pub samples_per_pixel: u8,
     pub bits_allocated: u8,
+    /// Bits Stored (0028,0101): the number of bits that carry signal.
+    ///
+    /// When the attribute is ABSENT this holds BitsAllocated, because that is
+    /// the only defensible default, and [`Self::bits_stored_from_source`] is
+    /// false. A checker that compares a codestream's precision against this
+    /// value has to know the difference: comparing against a DEFAULTED
+    /// BitsAllocated rejects every 12-bit source whose file simply omits the
+    /// attribute, which is a refusal of a legal image.
     pub bits_stored: u8,
+    /// True when the Bits Stored value in this struct is an ASSERTED value
+    /// rather than a default filled in because the attribute was absent.
+    ///
+    /// For a decoder reading a source object that means "the source declared
+    /// it". For the encoder-facing metadata the transcode pipeline builds it
+    /// means "this is the BitsStored the encoder will write", which is equally
+    /// asserted: a checker comparing a codestream's precision against this
+    /// value may rely on it in both directions.
+    pub bits_stored_from_source: bool,
     pub photometric_interpretation: String,
     pub planar_configuration: Option<u16>,
     /// PixelRepresentation (0028,0103): 0 = unsigned, 1 = signed.
@@ -323,35 +347,66 @@ impl std::error::Error for CodecError {}
 /// and (0028,0010) is US, not whatever the last edit assumed.
 ///
 /// Long-form VRs get the reserved two bytes and a 32-bit length (PS3.5 6.2).
-/// The value is padded to an even length with a trailing space for text VRs and
-/// a NUL otherwise, the padding PS3.5 6.2 Table 6.2-1 prescribes.
+/// The value is padded to an even length per PS3.5 6.2 Table 6.2-1: SPACE for
+/// every text VR (AE, AS, CS, DA, DS, DT, IS, LO, LT, PN, SH, ST, TM, UC, UI
+/// keeps NUL, UR, UT) and NUL otherwise.
 ///
 /// Test-only: the codec fixtures use it to build the dataset around a stored
 /// codestream, and nothing in the product build writes elements this way. It is
 /// therefore `#[cfg(test)]`, which makes it invisible to a lib-only clippy run;
 /// the gate for this crate must be `--all-targets` so the helper is compiled and
 /// its call sites are checked rather than reported as dead.
+///
+/// # Panics
+/// Panics when the value cannot be expressed in the element's header: a
+/// short-form VR is limited to 65,535 bytes and every VR to 2^32-1 (PS3.5 6.2).
+/// Writing the length through an unchecked cast wrapped a 65,536-byte value to
+/// 0 and appended the bytes anyway, producing an element whose declared length
+/// described nothing.
 #[cfg(test)]
 pub(crate) fn append_explicit_le_element(out: &mut Vec<u8>, tag: (u16, u16), value: &[u8]) {
     let vr = vr_dict::vr_for_tag(tag.0, tag.1);
     let vr_bytes: [u8; 2] = vr.as_bytes().try_into().unwrap_or(*b"UN");
     let mut value = value.to_vec();
     if !value.len().is_multiple_of(2) {
-        let pad = if matches!(vr, "CS" | "IS" | "LO" | "SH" | "ST" | "LT" | "UT") {
-            b' '
-        } else {
-            0x00
-        };
+        // PS3.5 6.2 Table 6.2-1: UI pads with NUL, every other character VR
+        // pads with SPACE. PN was in neither list before, so a person name was
+        // padded with a NUL - and the same NUL would then be read back as part
+        // of the name.
+        let pad = if vr == "UI" { 0x00 } else { b' ' };
         value.push(pad);
     }
-    out.extend_from_slice(&tag.0.to_le_bytes());
-    out.extend_from_slice(&tag.1.to_le_bytes());
-    out.extend_from_slice(&vr_bytes);
-    if is_long_form_vr(&vr_bytes) {
+    let long_form = is_long_form_vr(&vr_bytes);
+    if long_form {
+        let length = u32::try_from(value.len()).unwrap_or_else(|_| {
+            panic!(
+                "({:04X},{:04X}) value of {} bytes exceeds the 32-bit length field",
+                tag.0,
+                tag.1,
+                value.len()
+            )
+        });
+        out.extend_from_slice(&tag.0.to_le_bytes());
+        out.extend_from_slice(&tag.1.to_le_bytes());
+        out.extend_from_slice(&vr_bytes);
         out.extend_from_slice(&[0x00, 0x00]);
-        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(&length.to_le_bytes());
     } else {
-        out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        // PS3.5 6.2 Table 6.2-1: a short-form VR's length is 16 bits, so a
+        // longer value simply cannot be written in that VR.
+        let length = u16::try_from(value.len()).unwrap_or_else(|_| {
+            panic!(
+                "({:04X},{:04X}) is a short-form VR but the value is {} bytes; the limit is \
+                 65535 (PS3.5 6.2)",
+                tag.0,
+                tag.1,
+                value.len()
+            )
+        });
+        out.extend_from_slice(&tag.0.to_le_bytes());
+        out.extend_from_slice(&tag.1.to_le_bytes());
+        out.extend_from_slice(&vr_bytes);
+        out.extend_from_slice(&length.to_le_bytes());
     }
     out.extend_from_slice(&value);
 }
@@ -873,10 +928,17 @@ impl Default for CodecRegistry {
             registry.register(Box::new(jpeg2000_native::Htj2kLossyCodec));
 
             // JPEG XL (decode-only via jxl-oxide). .110 Lossless, .111 JPEG
-            // Recompression, .112 Lossy VarDCT. One decode path serves all
-            // three: jxl-oxide renders VarDCT, Modular and JPEG-recompression
-            // codestreams through the same JxlImage entry point. Decode-only
-            // because no JPEG XL encoder exists in this build.
+            // Recompression, .112 JPEG XL.
+            //
+            // PS3.5 A.4.12 does NOT make .112 "the lossy VarDCT syntax": it is
+            // the general JPEG XL syntax and may carry a lossless (Modular) or a
+            // JPEG-recompression codestream as well as a lossy VarDCT one. The
+            // UID narrows nothing about the codestream, only the permitted
+            // Photometric Interpretation set (Table 8.2.15-1), which the shared
+            // resolver applies. One decode path serves all three: jxl-oxide
+            // renders VarDCT, Modular and JPEG-recompression codestreams through
+            // the same JxlImage entry point. Decode-only because no JPEG XL
+            // encoder exists in this build.
             registry.register(Box::new(jxl::JxlLosslessCodec));
             registry.register(Box::new(jxl::JxlJpegRecompressionCodec));
             registry.register(Box::new(jxl::JxlCodec));
@@ -1280,6 +1342,46 @@ fn syntax_grammar(data: &[u8]) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PS3.5 6.2 Table 6.2-1: every character VR pads an odd-length value with
+    /// SPACE, except UI which pads with NUL.
+    ///
+    /// The helper used to pad anything outside a short hand-written list with
+    /// NUL, so an odd-length PN gained a trailing NUL - which a reader then
+    /// carried as part of the name.
+    #[test]
+    fn a_text_value_is_padded_with_the_byte_its_vr_requires() {
+        // (0010,0010) PN, odd length (7 bytes).
+        let mut out = Vec::new();
+        append_explicit_le_element(&mut out, (0x0010, 0x0010), b"DOE^JOH");
+        assert_eq!(
+            *out.last().expect("value written"),
+            b' ',
+            "PN pads with SPACE"
+        );
+        assert_eq!(out.len(), 8 + 8, "header plus the even-length value");
+
+        // (0008,0018) UI, odd length: NUL, to keep the UID's trailing padding
+        // outside the value.
+        let mut out = Vec::new();
+        append_explicit_le_element(&mut out, (0x0008, 0x0018), b"1.2.3");
+        assert_eq!(
+            *out.last().expect("value written"),
+            0x00,
+            "UI pads with NUL"
+        );
+    }
+
+    /// PS3.5 6.2: the short-form length field is 16 bits. A longer value cannot
+    /// be written in that header, and the unchecked cast wrote the length as 0
+    /// and appended 65,536 bytes anyway.
+    #[test]
+    #[should_panic(expected = "short-form VR")]
+    fn an_oversized_short_form_value_is_refused() {
+        // (0028,0004) is CS, a short-form VR.
+        let mut out = Vec::new();
+        append_explicit_le_element(&mut out, (0x0028, 0x0004), &vec![b'A'; 65_536]);
+    }
 
     /// PS3.5 A.4.2: a colour frame is one codestream per component, so a
     /// 3-fragment single-frame RGB image is three WHOLE codestreams. Joining

@@ -567,6 +567,7 @@ mod tests {
             samples_per_pixel: 3,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "RGB".to_string(),
             planar_configuration: planar,
             pixel_representation: 0,

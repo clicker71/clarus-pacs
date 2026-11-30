@@ -89,7 +89,11 @@ def load_address():
     if os.name != "nt":
         return ("unix", pathlib.Path(__file__).with_name(SOCKET_NAME))
     config = pathlib.Path(__file__).with_name("worker.conf")
-    if not config.is_file():
+    # `is_file()` is false for a DIRECTORY named worker.conf, so the old guard
+    # fell through to the default endpoint and contacted a daemon the operator
+    # never configured. Absence is the only case that earns the default: any
+    # other state is attempted, and the read below turns it into a ConfigError.
+    if not config.exists():
         return ("tcp", (DEFAULT_HOST, DEFAULT_PORT))
     try:
         settings = json.loads(config.read_text(encoding="utf-8"))

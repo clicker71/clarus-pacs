@@ -199,6 +199,8 @@ fn ct_workdir(parent: &Path, modalities: &[&str]) -> workdir::Workdir {
             slice_spacing: Some(12.0),
             position: Some([-12.4, -102.0, at as f64 * 12.0]),
             orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            rescale: None,
+            modality_lut_sequence: false,
         })
         .collect();
 

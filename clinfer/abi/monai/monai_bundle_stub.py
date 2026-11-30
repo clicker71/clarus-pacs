@@ -68,5 +68,18 @@ class Segmenter(object):
             mean = float(volume[k].astype(numpy.float64).mean())
             offsets = MARKER_COLUMNS.get(mean, (0,))
             for offset in offsets:
-                mask[k, inner_rows.start, inner_columns.start + offset] = 1
+                # A narrow volume (3, 4, 2) has a two-column inner region, so
+                # the second and third markers point past the last column and
+                # the write raised IndexError on its way out of the model. The
+                # markers are a fixture property, not a guarantee about the
+                # input width: skip the ones this volume cannot hold rather
+                # than refusing to segment a narrow image. The bound is the
+                # FRAME's width, not the inner region's, because the marker at
+                # offset 2 sits past the inner region but still inside the 4x4
+                # frame - bounding by the region would drop a marker the
+                # fixture has always painted.
+                column = inner_columns.start + offset
+                if column >= columns:
+                    continue
+                mask[k, inner_rows.start, column] = 1
         return mask

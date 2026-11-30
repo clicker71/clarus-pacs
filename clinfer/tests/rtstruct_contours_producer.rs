@@ -186,6 +186,8 @@ fn blob_workdir(parent: &Path) -> workdir::Workdir {
         slice_spacing: Some(1.0),
         position: Some([0.0, 0.0, 0.0]),
         orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        rescale: None,
+        modality_lut_sequence: false,
     }];
 
     workdir::build(

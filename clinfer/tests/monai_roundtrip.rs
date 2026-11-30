@@ -538,10 +538,9 @@ fn the_affine_slice_column_is_the_normal() {
         r#"{PROLOGUE}
 root, _ = staged()
 manifest = monai_worker.read_manifest(root)
-ordered, spacing_z = monai_worker.plan_volume(manifest['frames'])
+ordered, spacing_z, axis = monai_worker.plan_volume(manifest['frames'])
 _index, _file, position, orientation, spacing = ordered[0]
 affine = monai_worker.volume_affine(position, orientation, spacing, spacing_z)
-axis = monai_worker.normal(orientation)
 moved = [affine[r][0] for r in range(3)]
 assert all(abs(moved[r] - axis[r] * spacing_z) <= 1e-9 for r in range(3)), (moved, axis, spacing_z)
 # The in-plane columns must not be the normal: a stack that only moves along z
@@ -599,7 +598,7 @@ fn the_ras_seam_round_trips_and_leaves_the_mask_bytes_alone() {
         r#"{PROLOGUE}
 root, document = staged()
 manifest = monai_worker.read_manifest(root)
-ordered, spacing_z = monai_worker.plan_volume(manifest['frames'])
+ordered, spacing_z, _axis = monai_worker.plan_volume(manifest['frames'])
 _index, _file, position, orientation, spacing = ordered[0]
 ras = monai_worker.volume_affine(position, orientation, spacing, spacing_z)
 lps = monai_worker.from_ras_affine(ras)
@@ -744,6 +743,70 @@ print('ok')
     );
 }
 
+/// The measured slice step must not drift with a slowly rotating orientation.
+///
+/// `same_orientation` admits cosines that differ by up to its tolerance, so a
+/// stack whose gantry rotates by 4e-5 rad per slice passes the orientation
+/// guard. Projecting each position onto its OWN frame's normal lets that
+/// rotation accumulate along the series: the projections shift by about
+/// 0.1 mm per slice and the measured step comes out over 1.0 mm for a stack
+/// that steps exactly 1.0 mm. The affine's slice column then places every voxel
+/// off its own slice.
+///
+/// The gate is the MEASURED step, not the refusal: this stack is legal and
+/// must be accepted with the true step.
+#[test]
+fn a_rotating_orientation_measures_the_true_slice_step() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import math
+
+def rotating(count, step, per_slice):
+    """A stack stepping `step` along its normal, the gantry rotating per slice.
+
+    The row stays along +z and the COLUMN rotates in the xy-plane, so the
+    normal - the cross product of the two - swings from +y toward -x as the
+    series advances. A stack shifted to a large x keeps a zero perpendicular
+    residual (the whole stack moves together) while the rotated normal's x
+    component picks up 1000 * sin(k*d): the drift the plan must not absorb.
+    """
+    frames = []
+    for k in range(count):
+        angle = k * per_slice
+        orientation = [0.0, 0.0, 1.0, math.cos(angle), math.sin(angle), 0.0]
+        frames.append({{
+            'index': k + 1,
+            'file': f'{{k:04d}}.raw',
+            'width': 4, 'height': 4, 'bits': 16,
+            'pixel_spacing': [0.8, 0.8],
+            'position': [1000.0, k * step, 0.0],
+            'orientation': orientation,
+        }})
+    return frames
+
+frames = rotating(64, 1.0, 1.5e-6)
+# The rotation is real but inside the tolerance, so the stack is ONE volume.
+assert monai_worker.same_orientation(frames[0]['orientation'], frames[-1]['orientation']), (
+    'the fixture must be inside the orientation tolerance, or it is testing the '
+    'wrong guard'
+)
+_ordered, spacing_z, _axis = monai_worker.plan_volume(frames)
+assert abs(spacing_z - 1.0) <= 1e-6, (
+    'a stack that steps exactly 1.0 mm must measure 1.0 mm: per-frame normals '
+    f'accumulate the rotation and give {{spacing_z:.6f}} (PS3.3 C.7.6.2: one '
+    'volume has one orientation, and the step is measured against it)'
+)
+print('ok', round(spacing_z, 9))
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "the slice step must be measured against ONE reference normal, got: {text}"
+    );
+}
+
 /// A4: the mask array is indexed by z RANK while `seg.files[].frame` names the
 /// SOURCE frame. With `study_ok`'s manifest order (z ranks are manifest frames
 /// 3, 1, 2) a lost index attaches every mask to the wrong image.
@@ -764,7 +827,7 @@ declared = {{entry['frame']: entry['file'] for entry in result['seg']['files']}}
 assert sorted(declared) == sorted(frame['index'] for frame in document['frames']), declared
 
 manifest = monai_worker.read_manifest(root)
-ordered, spacing_z = monai_worker.plan_volume(manifest['frames'])
+ordered, spacing_z, _axis = monai_worker.plan_volume(manifest['frames'])
 ranks = [entry[0] for entry in ordered]
 assert ranks != sorted(ranks), f'the fixture must not already be in z order: {{ranks}}'
 
@@ -919,6 +982,95 @@ fn a_broken_worker_config_is_a_non_zero_exit() {
         output.status.code(),
         Some(7),
         "a malformed worker.conf must be a configuration error, not a connect failure"
+    );
+}
+
+/// A DIRECTORY named `worker.conf` is a configuration error, not a fallback.
+///
+/// `Path.is_file()` is false for a directory, so the guard treated a present
+/// but unusable path as ABSENT and both the client and the daemon quietly used
+/// the default endpoint. Two processes then agree only by accident, and the
+/// operator's configuration is silently ignored. Absence is the only state
+/// that earns the default.
+#[test]
+fn a_worker_conf_directory_is_a_configuration_error() {
+    let Some(python) = interpreter() else { return };
+    if !cfg!(windows) {
+        println!("skipped: worker.conf does not select the Unix transport");
+        return;
+    }
+    let scratch = Scratch::new("config-dir");
+    std::fs::copy(
+        demo().join("worker_client.py"),
+        scratch.path().join("worker_client.py"),
+    )
+    .expect("client copy");
+    std::fs::create_dir(scratch.path().join("worker.conf")).expect("config directory");
+
+    let output = Command::new(&python)
+        .arg(scratch.path().join("worker_client.py"))
+        .arg(scratch.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("client runs");
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "a directory named worker.conf must be a configuration error, not a \
+         silent fall back to the default endpoint: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("worker.conf"),
+        "the refusal names the path, got: {stderr}"
+    );
+}
+
+/// A narrow volume is segmented, not crashed on.
+///
+/// The stub paints markers at fixed column offsets from the inner region. In a
+/// (3, 4, 2) volume that region is two columns wide, so the second and third
+/// markers point past the last column and the write raised IndexError out of
+/// the model - a daemon that dies on a valid narrow image. The markers are a
+/// fixture property, so the ones the volume cannot hold are skipped.
+///
+/// The bound must be the FRAME's width, not the inner region's: the marker at
+/// offset 2 falls outside a 4-wide inner region of 2 but still inside the 4x4
+/// frame, and bounding by the region would silently drop a marker the golden
+/// depends on.
+#[test]
+fn a_narrow_volume_is_segmented_instead_of_raising() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+stub = monai_worker.segmenter()
+
+narrow = numpy.full((3, 4, 2), 19.0, dtype=numpy.float32)
+mask = stub.segment(narrow, numpy.eye(4))
+assert mask.shape == narrow.shape, f'the mask keeps the volume shape, got {{mask.shape}}'
+assert int(mask.sum()) >= 1, 'a narrow volume still gets its first marker'
+
+# The 4x4 fixture keeps the markers it always had: one, two and three pixels
+# of the inner row, because its markers reach past the inner REGION but stay
+# inside the frame.
+for value, expected in ((7.0, 1), (13.0, 2), (19.0, 3)):
+    wide = numpy.full((3, 4, 4), value, dtype=numpy.float32)
+    painted = stub.segment(wide, numpy.eye(4)).reshape(3, -1).sum(axis=1)
+    assert list(painted) == [expected] * 3, (
+        f'the fixture volume must still paint {{expected}} marker(s) per slice '
+        f'for {{value}}, got {{list(painted)}}'
+    )
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "a narrow volume must segment rather than raise IndexError, got: {text}"
     );
 }
 
@@ -1217,7 +1369,6 @@ print('ok')
 
 /// Verify-only: does `close()` with an unread keepalive in the receive buffer
 /// send RST on Windows loopback and discard the final OK/ERROR?
-///
 /// The daemon writes the verdict and then closes. If unread bytes turn that
 /// close into a reset, the client can lose the reply and report a dropped
 /// connection for a task that succeeded. This pins the observed behaviour so a
@@ -1268,6 +1419,73 @@ LISTENER.close()
     println!("{text}");
 }
 
+/// The drain has ONE deadline, so a peer dripping bytes cannot hold the loop.
+///
+/// A per-`recv` timeout is reset by every byte that arrives in time. A peer
+/// sending one byte every half timeout therefore keeps `close_gracefully`
+/// (and the single-threaded serve loop behind it) alive past the budget, and
+/// the next client waits. The gate measures the WALL TIME the drain takes,
+/// which is the only observable the defect changes: with a per-call timeout
+/// the loop keeps re-arming, with an absolute deadline it ends.
+#[test]
+fn a_peer_dripping_bytes_past_the_deadline_is_closed() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import socket, sys, threading, time
+sys.path.insert(0, '.')
+import monai_worker
+
+LISTENER = socket.socket()
+LISTENER.bind(('127.0.0.1', 0))
+LISTENER.listen(4)
+client_sock = socket.create_connection(LISTENER.getsockname(), timeout=10.0)
+server_sock, _ = LISTENER.accept()
+
+stop = threading.Event()
+sent = [0]
+
+def drip():
+    # Just inside the drain budget: a per-call timeout re-arms every time.
+    interval = monai_worker.CLOSE_DRAIN_SECS * 0.75
+    while not stop.is_set():
+        try:
+            client_sock.sendall(b'K')
+            sent[0] += 1
+            time.sleep(interval)
+        except OSError:
+            return
+
+thread = threading.Thread(target=drip, daemon=True)
+thread.start()
+time.sleep(0.05)  # let the first byte land
+
+started = time.monotonic()
+monai_worker.close_gracefully(server_sock)
+elapsed = time.monotonic() - started
+stop.set()
+try:
+    client_sock.close()
+except OSError:
+    pass
+LISTENER.close()
+
+# One budget, plus a small allowance for scheduler slack. Two budgets would
+# mean the per-recv timeout is still deciding when the drain ends.
+budget = monai_worker.CLOSE_DRAIN_SECS * 1.5
+assert elapsed <= budget, (
+    f'the drain ran {elapsed:.2f}s against a {monai_worker.CLOSE_DRAIN_SECS}s '
+    f'budget after {sent[0]} dripped byte(s): a per-recv timeout is being '
+    'reset by the peer instead of an absolute deadline ending the drain'
+)
+print('ok', round(elapsed, 3), sent[0])
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(
+        ok,
+        "the drain must be bounded by one absolute deadline, got: {text}"
+    );
+}
+
 /// Run a Python snippet with `dir` as the working directory.
 fn python_snippet_in(python: &Path, dir: &Path, body: &str) -> (bool, String) {
     let output = Command::new(python)
@@ -1283,4 +1501,237 @@ fn python_snippet_in(python: &Path, dir: &Path, body: &str) -> (bool, String) {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     (output.status.success(), text)
+}
+
+// ---------------------------------------------------------------------------
+// STL-mesh geometry tolerances (DS rounding)
+// ---------------------------------------------------------------------------
+
+/// Prologue for the `STL-mesh.py` gates: load the script as a module.
+///
+/// The script's name has a hyphen, so it cannot be imported by name. Loading
+/// it through `importlib` runs the real file rather than a copy, which is the
+/// same rule the other producer gates follow.
+const STL_PROLOGUE: &str = r#"
+import importlib.util, pathlib, sys
+_spec = importlib.util.spec_from_file_location('stl_mesh', 'STL-mesh.py')
+stl_mesh = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(stl_mesh)
+
+AXIAL = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+def stack(positions, orientation=AXIAL):
+    return {'frames': [
+        {
+            'index': k + 1,
+            'position': p,
+            'orientation': orientation,
+            'pixel_spacing': [0.8, 0.8],
+        }
+        for k, p in enumerate(positions)
+    ]}
+
+def accept(manifest):
+    stl_mesh.geometry(manifest, 1)
+
+def refuse(manifest, needle):
+    try:
+        stl_mesh.geometry(manifest, 1)
+    except SystemExit as error:
+        assert needle in str(error), f'expected {needle!r} in {error!r}'
+        return
+    raise AssertionError(f'the stack was accepted; {needle!r} was not enforced')
+"#;
+
+/// A 0.3125 mm acquisition rounded to three decimals is still uniform.
+///
+/// DS values carry a limited precision, so z = 0, 0.313, 0.625, 0.938, 1.25 is
+/// what a 0.3125 mm acquisition looks like on the wire. Its four steps are
+/// 0.313 and 0.312 against a mean of 0.3125 - a relative deviation of 1.6e-3 -
+/// and resolved perpendicular to the oblique normal it leaves 0.00032 mm. Both
+/// are rounding, not non-uniformity, and refusing the stack would reject a
+/// perfectly sampled acquisition.
+#[test]
+fn a_ds_rounded_uniform_stack_is_accepted() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{STL_PROLOGUE}
+# Axial z rounded to three decimals: a 0.3125 mm step.
+accept(stack([[0.0, 0.0, 0.0], [0.0, 0.0, 0.313], [0.0, 0.0, 0.625],
+              [0.0, 0.0, 0.938], [0.0, 0.0, 1.25]]))
+
+# An oblique (0.8, -0.6, 0) normal with every component rounded: the residual
+# grows to 0.00032 mm, which is rounding and not a sideways shift.
+OBLIQUE = [0.6, 0.8, 0.0, 0.0, 0.0, 1.0]
+positions = []
+for k in range(16):
+    positions.append([round(-341.7 + k * 0.3125 * 0.8, 3),
+                      round(-122.4 + k * 0.3125 * -0.6, 3),
+                      round(-88.9, 3)])
+accept(stack(positions, OBLIQUE))
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet_in(&python, demo().parent().unwrap(), &body);
+    assert!(
+        ok,
+        "a DS-rounded but uniform stack must be accepted, got: {text}"
+    );
+}
+
+/// A genuinely non-uniform stack is still refused, and a sideways shift with it.
+///
+/// The widened tolerances exist to absorb rounding, not to admit the defect
+/// they were raised past: 0, 1, 2, 9, 10 deviates by 0.6 relative to its mean
+/// (two orders above `STEP_TOLERANCE`) and a 0.5 mm lateral offset is 500x
+/// `LINE_TOLERANCE_MM`.
+#[test]
+fn a_genuinely_nonuniform_or_shifted_stack_is_refused() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{STL_PROLOGUE}
+# 0, 1, 2, 9, 10 mm: the steps are 1, 1, 7, 1 against a mean of 2.5.
+refuse(stack([[0.0, 0.0, z] for z in (0.0, 1.0, 2.0, 9.0, 10.0)]), 'not uniform')
+
+# A uniform stack with ONE slice displaced 0.5 mm sideways keeps every
+# projection onto the normal, so only the perpendicular residual can see it.
+shifted = [[0.0, 0.0, 2.0 * k] for k in range(5)]
+shifted[2] = [0.5, 0.0, 4.0]
+refuse(stack(shifted), 'off the volume normal')
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet_in(&python, demo().parent().unwrap(), &body);
+    assert!(
+        ok,
+        "a non-uniform or laterally shifted stack must be refused, got: {text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Modality LUT gates (PS3.3 C.11.1)
+// ---------------------------------------------------------------------------
+
+/// A declared slope/intercept pair reaches the bundle as modality units.
+///
+/// The fixture stores 1024 in every pixel with slope 1 and intercept -1024,
+/// so the volume the bundle is handed must read 0.0: stored 1024 is air, not
+/// tissue. A daemon that ignored the pair would hand over 1024 and every
+/// threshold in the model would be measured against the wrong scale.
+#[test]
+fn a_declared_modality_lut_reaches_the_bundle_as_hungarian_units() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+
+def ct(values):
+    # The stored samples are OURS, not the fixture's: a rescale gate needs a
+    # value the transform provably moves, and 1024 is the air value for a
+    # slope of 1 with an intercept of -1024.
+    root, document = staged(lambda frame: frame.update(
+        {{'rescale_slope': 1.0, 'rescale_intercept': -1024.0, 'rescale_type': 'HU'}}
+    ))
+    for frame in document['frames']:
+        (root / 'frames' / frame['file']).write_bytes(
+            numpy.full(frame['width'] * frame['height'], values, dtype=numpy.uint16).tobytes()
+        )
+    return root
+
+root = ct(1024)
+manifest = monai_worker.read_manifest(root)
+volume, _affine = monai_worker.build_volume(root, manifest, numpy)
+assert volume.dtype == numpy.float32, f'the LUT output is REAL, got {{volume.dtype}}'
+assert set(volume.ravel().tolist()) == {{0.0}}, (
+    'slope 1 / intercept -1024 maps stored 1024 to 0.0 HU (PS3.3 C.11.1), got '
+    f'{{sorted(set(volume.ravel().tolist()))[:4]}}'
+)
+# The output is signed even though the stored samples are unsigned: a CT
+# whose stored range starts at 0 has modality values below zero, and a
+# volume that could not hold them would clip the air the model looks for.
+assert volume.min() <= 0.0, 'the LUT output must be able to hold negative units'
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(ok, "a declared Modality LUT must be applied: {text}");
+}
+
+/// No declared pair is the IDENTITY, not a default of slope 1 / intercept -1024.
+///
+/// The fixture declares neither, so its stored values must arrive unchanged.
+/// Substituting the CT default here would be this producer inventing a
+/// transform that PS3.3 C.11-1 says an absent LUT does not perform.
+#[test]
+fn an_absent_modality_lut_leaves_the_samples_untouched() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+root, document = staged()
+assert 'rescale_slope' not in document['frames'][0], 'the fixture declares no LUT'
+
+manifest = monai_worker.read_manifest(root)
+volume, _affine = monai_worker.build_volume(root, manifest, numpy)
+assert set(volume.ravel().tolist()) == {{7.0, 13.0, 19.0}}, (
+    'an absent Modality LUT is the identity transformation (PS3.3 C.11-1), so '
+    f'the stored values arrive unchanged, got {{sorted(set(volume.ravel().tolist()))}}'
+)
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(ok, "an absent Modality LUT must not be substituted: {text}");
+}
+
+/// The sequence form is refused rather than approximated.
+///
+/// C.11.1 makes the pair and the sequence exclusive, and the sequence is an
+/// arbitrary table with no slope to stand in for it. Treating it as the
+/// identity would hand the bundle stored samples under the name of modality
+/// units, which the bundle cannot detect.
+#[test]
+fn a_modality_lut_sequence_is_refused_rather_than_approximated() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+root, _document = staged(lambda frame: frame.update({{'modality_lut_sequence': True}}))
+manifest = monai_worker.read_manifest(root)
+expect_refusal(
+    lambda: monai_worker.build_volume(root, manifest, numpy),
+    'Modality LUT Sequence',
+)
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "a Modality LUT Sequence must be refused, not substituted: {text}"
+    );
+}
+
+/// Half a pair is a truncated source, so no transform is applied.
+///
+/// Applying the intercept alone would add an offset the slope was meant to
+/// scale, which is a wrong volume rather than a refused one.
+#[test]
+fn half_a_rescale_pair_applies_no_transform() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+root, _document = staged(lambda frame: frame.update({{'rescale_intercept': -1024.0}}))
+manifest = monai_worker.read_manifest(root)
+volume, _affine = monai_worker.build_volume(root, manifest, numpy)
+assert set(volume.ravel().tolist()) == {{7.0, 13.0, 19.0}}, (
+    'an intercept without its slope is a truncated source, not a partial '
+    f'transform, got {{sorted(set(volume.ravel().tolist()))}}'
+)
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(ok, "half a rescale pair must not be applied: {text}");
 }

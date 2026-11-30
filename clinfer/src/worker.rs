@@ -1245,6 +1245,8 @@ fn run_external(
                 slice_spacing: crate::pixels::spacing_between_slices(&bytes),
                 position: crate::pixels::image_position_patient(&bytes),
                 orientation: crate::pixels::image_orientation_patient(&bytes),
+                rescale: crate::pixels::rescale(&bytes),
+                modality_lut_sequence: crate::pixels::has_modality_lut_sequence(&bytes),
                 frame_offset: owned.len(),
             });
             owned.push(frame.bytes().to_vec());
@@ -1286,6 +1288,8 @@ fn run_external(
             slice_spacing: entry.slice_spacing,
             position: entry.position,
             orientation: entry.orientation,
+            rescale: entry.rescale.clone(),
+            modality_lut_sequence: entry.modality_lut_sequence,
         })
         .collect();
     let label = format!("{study_uid}-{}", model.id);
@@ -1551,6 +1555,13 @@ struct FrameMeta {
     /// segmentation's SHARED Plane Orientation so a reader can rotate the
     /// mask onto the source's image plane.
     orientation: Option<[f64; 6]>,
+    /// (0028,1053)/(0028,1052)/(0028,1054): the instance's linear Modality
+    /// LUT, published so a producer sees modality units instead of stored
+    /// samples. `None` is the identity case (PS3.3 C.11-1 note).
+    rescale: Option<crate::pixels::Rescale>,
+    /// (0028,3000) present: the Modality LUT SEQUENCE form, which the linear
+    /// pair cannot stand in for (C.11-1, one or the other).
+    modality_lut_sequence: bool,
     /// Index into the borrowed byte buffers, so the frames vector can be
     /// built after the borrow of the metadata is taken.
     frame_offset: usize,

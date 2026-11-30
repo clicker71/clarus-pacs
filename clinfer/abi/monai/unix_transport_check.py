@@ -34,8 +34,19 @@ assert "pathlib.Path(__file__).with_name(SOCKET_NAME)" in client_source, (
 bound = daemon_dir / SOCKET_NAME
 dialled = client_dir / SOCKET_NAME
 
+# Refuse to run against a directory that already holds a socket. `unlink()`
+# here would delete a LIVE daemon's socket, and every subsequent client would
+# dial a path nothing is listening on - this check would have broken the very
+# transport it exists to verify. A stale socket left by a crash is the
+# operator's to remove, so the refusal is unconditional rather than trying to
+# tell the two apart.
 if bound.exists():
-    bound.unlink()
+    raise SystemExit(
+        f"{bound} already exists; refusing to unlink it, because a running "
+        "daemon may own it. Run this check in a directory that has no socket, "
+        "or stop the daemon and remove the stale socket yourself."
+    )
+
 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 listener.bind(str(bound))
 os.chmod(bound, stat.S_IRUSR | stat.S_IWUSR)
@@ -52,5 +63,8 @@ try:
     print(f"unix transport: client dialled {dialled}, daemon bound {bound} - one socket")
 finally:
     listener.close()
-    bound.unlink()
+    # The existence check above refused every directory that already held a
+    # socket, so whatever is here is the one this check bound.
+    if bound.exists():
+        bound.unlink()
 sys.exit(0)

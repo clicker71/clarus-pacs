@@ -235,9 +235,10 @@ def unit(vector):
 def plan_volume(frames):
     """Order the frames along the slice normal.
 
-    Returns `(ordered, spacing_z)`, where `ordered` is
+    Returns `(ordered, spacing_z, axis)`, where `ordered` is
     `[(manifest_index, file, position, orientation, pixel_spacing), ...]`
-    ascending along the normal. The manifest's frame order is series order and
+    ascending along the normal, `spacing_z` is the measured slice step and
+    `axis` is the ONE reference normal both were measured against. The manifest's frame order is series order and
     then instance order (abi/README.md 3), which is not z order, so the sort
     happens here - and the manifest index travels WITH each slice, because the
     mask that comes back is indexed by z rank while `seg.files[].frame` names
@@ -251,10 +252,20 @@ def plan_volume(frames):
         raise TaskError("the study has one frame; a segmentation model needs a volume")
     planned = []
     reference = None
+    reference_axis = None
     for index, frame in enumerate(frames, start=1):
         spacing, position, orientation = frame_geometry(frame, index)
         if reference is None:
             reference = (spacing, orientation)
+            # ONE axis for the whole stack. `same_orientation` admits
+            # cosines that differ by up to its tolerance, and projecting each
+            # position onto its OWN frame's normal makes those differences
+            # accumulate along the series: a stack that rotates by 4e-5 rad
+            # per slice measures 1.04 mm instead of 1.0, and both the
+            # spacing and the affine would be built from the drift. This is
+            # deliberately the same axis the residual check and the affine
+            # use below, so the step is the step the affine places.
+            reference_axis = unit(normal(orientation))
         else:
             reference_spacing, reference_orientation = reference
             if not same_orientation(reference_orientation, orientation):
@@ -268,8 +279,7 @@ def plan_volume(frames):
                     f"frame {index} has pixel_spacing {spacing}, frame 1 has {reference_spacing}; "
                     "one volume has one in-plane spacing"
                 )
-        axis = normal(orientation)
-        along = sum(a * p for a, p in zip(axis, position))
+        along = sum(a * p for a, p in zip(reference_axis, position))
         planned.append((along, index, frame["file"], position, orientation, spacing))
     planned.sort(key=lambda entry: entry[0])
     steps = [b[0] - a[0] for a, b in zip(planned, planned[1:])]
@@ -297,7 +307,7 @@ def plan_volume(frames):
     # the fitted step by up to half a micron while the slice still sits exactly
     # on the line. Measuring the components would report that rounding as a
     # sideways shift. The step-uniformity check above is the axial gate.
-    axis = unit(normal(planned[0][4]))
+    axis = reference_axis
     origin = planned[0][3]
     for rank, entry in enumerate(planned):
         _, index, _, position, _, _ = entry
@@ -318,10 +328,10 @@ def plan_volume(frames):
         (index, file, position, orientation, spacing)
         for _, index, file, position, orientation, spacing in planned
     ]
-    return ordered, spacing_z
+    return ordered, spacing_z, axis
 
 
-def volume_affine(position, orientation, spacing, spacing_z):
+def volume_affine(position, orientation, spacing, spacing_z, axis=None):
     """The 4x4 affine of the sorted stack, in RAS space.
 
     The columns follow the ARRAY's own axes, which is what an affine maps:
@@ -343,7 +353,12 @@ def volume_affine(position, orientation, spacing, spacing_z):
     """
     row = orientation[0:3]
     column = orientation[3:6]
-    axis = normal(orientation)
+    # The slice axis is the caller's, when it has one: `plan_volume` measures
+    # the z step against ONE reference normal, and the affine has to place the
+    # slices along that same axis or the step it was measured at is not the
+    # step the grid uses.
+    if axis is None:
+        axis = normal(orientation)
     lps = [
         [axis[0] * spacing_z, column[0] * spacing[0], row[0] * spacing[1], position[0]],
         [axis[1] * spacing_z, column[1] * spacing[0], row[1] * spacing[1], position[1]],
@@ -411,6 +426,34 @@ def read_manifest(workdir):
     return manifest
 
 
+def modality_lut(frame, name):
+    """The linear Modality LUT a frame declares, as `(slope, intercept)` or None.
+
+    PS3.3 C.11.1 defines the stage as `output = m*SV + b`, with Rescale Slope
+    (0028,1053) as `m` and Rescale Intercept (0028,1052) as `b`. An instance
+    that declares neither is the IDENTITY transformation, not a slope of 1
+    with an intercept of -1024: inventing that pair would shift an MR whose
+    samples are already meaningful.
+
+    The sequence form is refused rather than approximated. C.11.1 makes the
+    two forms exclusive and the sequence is an arbitrary table with no slope
+    to substitute, so treating it as the identity would hand the bundle
+    stored samples under the name of modality units.
+    """
+    if frame.get("modality_lut_sequence"):
+        raise TaskError(
+            f"{name} carries a Modality LUT Sequence; this producer applies only the "
+            "linear rescale and will not treat stored samples as modality units"
+        )
+    slope = frame.get("rescale_slope")
+    intercept = frame.get("rescale_intercept")
+    if slope is None or intercept is None:
+        # Half a pair is a truncated source, not a partial transform: applying
+        # the intercept alone adds an offset the slope was meant to scale.
+        return None
+    return float(slope), float(intercept)
+
+
 def build_volume(workdir, manifest, numpy):
     """Stack the ordered frames into a `(z, rows, columns)` array and an affine.
 
@@ -419,7 +462,7 @@ def build_volume(workdir, manifest, numpy):
     a written intermediate would be one more artefact to clean up and one
     more place a stale file could be read from.
     """
-    ordered, spacing_z = plan_volume(manifest["frames"])
+    ordered, spacing_z, axis = plan_volume(manifest["frames"])
     declared = {frame["file"]: frame for frame in manifest["frames"]}
     planes = []
     extent = None
@@ -451,11 +494,22 @@ def build_volume(workdir, manifest, numpy):
             dtype = numpy.int8 if bits == 8 else numpy.int16
         else:
             dtype = numpy.uint8 if bits == 8 else numpy.uint16
-        planes.append(numpy.frombuffer(raw, dtype=dtype).reshape(rows, columns))
+        plane = numpy.frombuffer(raw, dtype=dtype).reshape(rows, columns)
+        # The rescale is applied AFTER decoding, in float32, because the
+        # output of the Modality LUT stage is REAL: a CT whose samples are
+        # unsigned 0..4095 becomes -1024..3071 HU, and fitting that back into
+        # the stored integer range would clip every value below zero - the
+        # air a segmentation model is asked to find.
+        lut = modality_lut(frame, name)
+        if lut is not None:
+            slope, intercept = lut
+            plane = (slope * plane.astype(numpy.float32)) + numpy.float32(intercept)
+        planes.append(plane)
     first_index, first_file, first_position, first_orientation, first_spacing = ordered[0]
     del first_file, first_index
-    affine = volume_affine(first_position, first_orientation, first_spacing, spacing_z)
+    affine = volume_affine(first_position, first_orientation, first_spacing, spacing_z, axis)
     return numpy.stack(planes, axis=0), affine
+
 
 
 def pack_mask(mask, numpy):
@@ -604,7 +658,7 @@ def run_task(workdir, checkpoint):
     # mask for z-rank k belongs to `ordered[k]`'s manifest frame, and writing
     # `mask-{k}.raw` with `frame: k` attached every mask to the wrong image
     # whenever the manifest order was not already z order.
-    ordered, _ = plan_volume(frames)
+    ordered, _, _ = plan_volume(frames)
     for rank, (index, _file, _position, _orientation, _spacing) in enumerate(ordered):
         (workdir / f"mask-{index - 1:04d}.raw").write_bytes(pack_mask(mask[rank], numpy))
     write_result(workdir, result_document(range(1, len(frames) + 1)))
@@ -775,9 +829,20 @@ def close_gracefully(sock):
     except OSError:
         return
     try:
-        sock.settimeout(CLOSE_DRAIN_SECS)
-        while sock.recv(1024):
-            pass
+        # ONE deadline for the whole drain, not one per `recv`. A peer that
+        # sends a byte every CLOSE_DRAIN_SECS/2 resets a per-call timeout
+        # forever, and because the serve loop is single-threaded that peer
+        # holds the daemon - no other client is accepted while it drips. The
+        # remaining budget is computed on each pass so the total stays
+        # CLOSE_DRAIN_SECS whatever the peer's cadence.
+        deadline = time.monotonic() + CLOSE_DRAIN_SECS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            sock.settimeout(remaining)
+            if not sock.recv(1024):
+                break
     except OSError:
         pass
     finally:
@@ -803,7 +868,12 @@ def load_config():
     and `true` is not a port, so it is refused too.
     """
     config = pathlib.Path(__file__).with_name("worker.conf")
-    if not config.is_file():
+    # `is_file()` is false for a DIRECTORY named worker.conf, which made the
+    # daemon listen on the default port while the client, reading the same
+    # path, also fell back - two processes agreeing only by accident. Absence
+    # is the one state that earns the default; anything else is attempted so
+    # the read below reports it.
+    if not config.exists():
         return (TCP_HOST, TCP_PORT)
     try:
         settings = json.loads(config.read_text(encoding="utf-8"))

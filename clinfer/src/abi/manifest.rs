@@ -87,6 +87,22 @@ pub struct FrameEntry {
     /// (0020,0037) Image Orientation (Patient): the direction cosines, six
     /// values, row direction first.
     pub orientation: Option<[f64; 6]>,
+    /// (0028,1053)/(0028,1052)/(0028,1054): the instance's linear Modality
+    /// LUT (PS3.3 C.11.1). `None` means the instance declared no
+    /// slope/intercept pair, which the standard defines as the IDENTITY
+    /// transformation - not as a default of slope 1 and intercept -1024.
+    ///
+    /// Published because a bundle that expects modality units (HU for CT)
+    /// and is handed stored samples is silently wrong: it windows and
+    /// normalises a range the source never defined.
+    pub rescale: Option<crate::pixels::Rescale>,
+    /// (0028,3000) present on the instance: the Modality LUT SEQUENCE form.
+    ///
+    /// Written as a FLAG and never as slope/intercept, because C.11-1 makes
+    /// the two forms exclusive and the sequence is an arbitrary table with
+    /// no slope to substitute. A producer that reads the flag refuses the
+    /// run; a producer that ignores it at least has the fact recorded.
+    pub modality_lut_sequence: bool,
 }
 
 /// The study context a processor may use as its own model's input.
@@ -291,6 +307,31 @@ impl Manifest {
                 }
                 out.push(']');
             }
+            // The Modality LUT, keyed by ROLE rather than by tag number:
+            // (0028,1052) is the intercept and (0028,1053) the slope, so a
+            // reader that trusts the names cannot swap them. The pair is
+            // written only when both halves were declared (a slope without
+            // an intercept, or the reverse, is a truncated source).
+            if let Some(rescale) = &frame.rescale
+                && rescale.slope.is_finite()
+                && rescale.intercept.is_finite()
+            {
+                let _ = write!(
+                    out,
+                    ", \"rescale_slope\": {}, \"rescale_intercept\": {}",
+                    rescale.slope, rescale.intercept
+                );
+                if let Some(units) = &rescale.units
+                    && !units.is_empty()
+                {
+                    out.push_str(", \"rescale_type\": ");
+                    write_json_string(&mut out, units);
+                }
+            }
+            // A flag, never a substitution: the sequence form has no slope.
+            if frame.modality_lut_sequence {
+                out.push_str(", \"modality_lut_sequence\": true");
+            }
             out.push('}');
             if at + 1 < self.frames.len() {
                 out.push(',');
@@ -453,6 +494,9 @@ mod tests {
                     slice_spacing: None,
                     position: None,
                     orientation: None,
+                    // No declared Modality LUT, which is the identity case.
+                    rescale: None,
+                    modality_lut_sequence: false,
                 },
                 FrameEntry {
                     index: 2,
@@ -468,6 +512,14 @@ mod tests {
                     slice_spacing: Some(12.0),
                     position: Some([-12.4, -102.0, 6.0]),
                     orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                    // Tag numbers run opposite to roles: (0028,1052) is the
+                    // intercept, (0028,1053) the slope.
+                    rescale: Some(crate::pixels::Rescale {
+                        slope: 1.0,
+                        intercept: -1024.0,
+                        units: Some("HU".to_string()),
+                    }),
+                    modality_lut_sequence: false,
                 },
             ],
         }
@@ -567,6 +619,85 @@ mod tests {
             vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             "orientation is six direction cosines"
         );
+    }
+
+    #[test]
+    fn the_modality_lut_reaches_the_document_by_role() {
+        // A producer handed stored samples for a CT believes it is looking
+        // at a range that starts at zero; it is looking at raw pixels with
+        // a -1024 offset. The pair has to travel, and it has to travel
+        // under names that cannot be read backwards.
+        let text = manifest().to_json();
+        let parsed = crate::json::parse(text.as_bytes()).expect("the manifest parses");
+        let frames = parsed
+            .get("frames")
+            .and_then(|f| f.as_array())
+            .expect("frames array");
+
+        assert_eq!(
+            frames[1].get("rescale_slope").and_then(|v| v.as_f64()),
+            Some(1.0),
+            "the slope is m of m*SV + b"
+        );
+        assert_eq!(
+            frames[1].get("rescale_intercept").and_then(|v| v.as_f64()),
+            Some(-1024.0),
+            "the intercept is b, and it is NEGATIVE - a reader that swapped \
+             the pair would read this as the slope"
+        );
+        assert_eq!(
+            frames[1]
+                .get("rescale_type")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            Some("HU".to_string()),
+            "the output units travel with the pair"
+        );
+    }
+
+    #[test]
+    fn an_absent_modality_lut_is_omitted_and_a_sequence_is_a_flag() {
+        // No declared LUT means the identity transformation (PS3.3 C.11-1),
+        // so a default pair here would be an invented transform. The
+        // sequence form has no slope at all, so it is signalled as a flag
+        // and never as a substitute pair.
+        let mut manifest = manifest();
+        manifest.frames[1].rescale = Some(crate::pixels::Rescale {
+            slope: 1.0,
+            intercept: -1024.0,
+            units: None,
+        });
+        manifest.frames[1].modality_lut_sequence = true;
+        let parsed = crate::json::parse(manifest.to_json().as_bytes()).expect("parses");
+        let frames = parsed
+            .get("frames")
+            .and_then(|f| f.as_array())
+            .expect("frames array");
+        assert_eq!(
+            frames[1]
+                .get("modality_lut_sequence")
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "the sequence form is reported as a fact"
+        );
+        assert!(
+            frames[1].get("rescale_type").is_none(),
+            "no units were declared, so no units are published"
+        );
+
+        let mut bare = manifest;
+        for frame in &mut bare.frames {
+            frame.rescale = None;
+            frame.modality_lut_sequence = false;
+        }
+        let text = bare.to_json();
+        for key in ["rescale_slope", "rescale_intercept", "rescale_type"] {
+            assert!(
+                !text.contains(key),
+                "{key} must be absent when the instance declared no LUT, and \
+                 must not be written as the default slope 1 / intercept 0"
+            );
+        }
     }
 
     #[test]

@@ -151,6 +151,8 @@ fn built_workdir(parent: &Path) -> workdir::Workdir {
             slice_spacing: None,
             position: None,
             orientation: None,
+            rescale: None,
+            modality_lut_sequence: false,
         },
         Frame {
             sop_uid: "1.2.3.2",
@@ -164,6 +166,8 @@ fn built_workdir(parent: &Path) -> workdir::Workdir {
             slice_spacing: None,
             position: None,
             orientation: None,
+            rescale: None,
+            modality_lut_sequence: false,
         },
     ];
     workdir::build(

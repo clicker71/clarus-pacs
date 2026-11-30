@@ -1497,15 +1497,19 @@ fn a_segmentation_is_stored_with_its_masks_packed_verbatim() {
     );
     let object = segments[0];
 
-    // The masks, concatenated in frame order and unchanged.
+    // The masks as ONE continuous bit stream (PS3.5 8.1: "the individual
+    // Frames are not padded ... padding bits (if necessary) applied to the
+    // complete Value Field"). The two planes are four bits each, so the
+    // SECOND frame starts in the middle of the first byte and the whole
+    // Value Field is one byte plus the even-length pad - not two bytes.
     let payload = pixel_data(object).expect("pixel data");
-    let mut expected = mask_one.clone();
-    expected.extend_from_slice(&mask_two);
     assert_eq!(
         payload,
-        expected.as_slice(),
-        "the masks are copied verbatim"
+        [0x3A, 0x00],
+        "frame 1's nibble low (0xA), frame 2's nibble above it (0x3), then the pad"
     );
+    assert_eq!(payload[0] & 0x0F, 0xA, "frame 1 decodes from bits 0..4");
+    assert_eq!(payload[0] >> 4, 0x3, "frame 2 decodes from bits 4..8");
 
     // Bits Allocated 1, and the photometric a segmentation declares.
     let at = find_subslice(object, &[0x28, 0x00, 0x00, 0x01]).expect("(0028,0100)");
@@ -1597,6 +1601,102 @@ fn a_segmentation_is_stored_with_its_masks_packed_verbatim() {
         find_subslice(object, &[0x08, 0x00, 0x1B, 0x00]).is_none(),
         "(0008,001B) must not be written"
     );
+}
+
+/// The 3x3 example `abi/README.md` documents, written by the real SEG writer.
+///
+/// Two frames of 9 bits each: `101 000 011` then `111 000 000`. Per-file
+/// padding would make 2 bytes per frame, so the README claims 12 bytes under
+/// naive file concatenation (3 segments x ... ) against 3 when the bits are
+/// packed continuously. This gate pins the number the documentation promises,
+/// so the example cannot drift away from the writer while both look plausible.
+#[test]
+fn the_readme_three_by_three_example_is_the_stream_the_writer_emits() {
+    let python = require_python!();
+    let scratch = Scratch::new("seg-3x3");
+    // A 3x3 study: Rows 3, Columns 3, 8 bits, one sample - the same shape the
+    // README's table describes.
+    let instance = |uid: &str| -> Vec<u8> {
+        let mut out = vec![0u8; 128];
+        out.extend_from_slice(b"DICM");
+        out.extend_from_slice(&element(0x0008, 0x0005, b"CS", b"ISO_IR 192"));
+        out.extend_from_slice(&element(
+            0x0008,
+            0x0016,
+            b"UI",
+            b"1.2.840.10008.5.1.4.1.1.1.1\0",
+        ));
+        let padded = if uid.len().is_multiple_of(2) {
+            uid.to_string()
+        } else {
+            format!("{uid}\0")
+        };
+        out.extend_from_slice(&element(0x0008, 0x0018, b"UI", padded.as_bytes()));
+        out.extend_from_slice(&element(0x0008, 0x0060, b"CS", b"DX"));
+        out.extend_from_slice(&element(0x0028, 0x0002, b"US", &1u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0004, b"CS", b"MONOCHROME2"));
+        out.extend_from_slice(&element(0x0028, 0x0010, b"US", &3u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0011, b"US", &3u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0100, b"US", &8u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0101, b"US", &8u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0103, b"US", &0u16.to_le_bytes()));
+        // 3x3 at 8 bits is nine bytes, padded to even.
+        out.extend_from_slice(&element(0x7FE0, 0x0010, b"OW", &[0u8; 10]));
+        out
+    };
+    let first = instance("1.2.3.4.5.1");
+    let second = instance("1.2.3.4.5.2");
+    // Row-major, LSB first within each byte: the README's `101 000 011` is
+    // bits 0, 2 and 7, so the low byte is 0b1000_0101 and the next is 0x01.
+    let mask_one: Vec<u8> = vec![0b1000_0101, 0b0000_0001];
+    let mask_two: Vec<u8> = vec![0b0000_0111, 0b0000_0000];
+    let script = scratch.script(
+        "seg.py",
+        &seg_script(
+            &[
+                ("mask-1.raw", mask_one.clone()),
+                ("mask-2.raw", mask_two.clone()),
+            ],
+            &seg_body(&[("mask-1.raw", 1), ("mask-2.raw", 2)]),
+        ),
+    );
+    let conf = external_conf(scratch.path(), &script, &python);
+    let fake = FakeOrigin::start(
+        Answers::new(&[first, second], &["1.2.3.4.5.1", "1.2.3.4.5.2"]).then(success_tail(1)),
+    );
+    let counters = std::sync::Arc::new(Counters::default());
+    let (channels, models) = topology(&origin(&fake), &conf, &counters);
+    let outcome = worker::process(&origin(&fake), &conf, "1.2.3", &counters, &channels);
+    for handle in models.join() {
+        let _ = handle.join();
+    }
+    assert!(matches!(outcome, worker::Processed::Claimed), "{outcome:?}");
+
+    let stored = stored_objects(&fake);
+    let segments = objects_of_class(&stored, SEG_CLASS);
+    let object = segments.first().expect("one segmentation");
+    let payload = pixel_data(object).expect("pixel data");
+
+    // 18 bits is ceil(18/8) = 3 bytes, and the Value Field must be even, so
+    // the length is 4 and the last byte is the pad.
+    assert_eq!(payload.len(), 4, "18 bits is 3 bytes, padded once to 4");
+    assert_eq!(
+        &payload[..3],
+        [0x85, 0x0F, 0x00],
+        "the README's continuous stream: frame 2 starts at bit 9 (PS3.5 8.1.1), \
+         not at the next byte of its own file"
+    );
+    // And the claim the README makes about reading it back.
+    let mut second_bits = String::new();
+    for at in 9..18 {
+        let byte = payload[at / 8];
+        second_bits.push(if (byte >> (at % 8)) & 1 == 1 {
+            '1'
+        } else {
+            '0'
+        });
+    }
+    assert_eq!(second_bits, "111000000", "frame 2 decodes from bit 9");
 }
 
 #[test]
@@ -1702,12 +1802,17 @@ fn a_two_segment_mask_carries_both_bit_planes() {
         .into_iter()
         .next()
         .expect("a segmentation");
-    // Both planes reach Pixel Data, in order, unchanged.
+    // Both planes reach Pixel Data, in order, as ONE continuous bit stream:
+    // four bits each, so the second segment's plane continues inside the
+    // same byte and only the Value Field is padded (PS3.5 8.1).
+    let payload = pixel_data(object).expect("pixel data");
     assert_eq!(
-        pixel_data(object).expect("pixel data"),
-        mask.as_slice(),
-        "both bit planes are copied verbatim"
+        payload,
+        [0xFA, 0x00],
+        "segment 1's 0xA low, segment 2's 0xF above it, then the even-length pad"
     );
+    assert_eq!(payload[0] & 0x0F, 0xA, "segment 1 decodes from bits 0..4");
+    assert_eq!(payload[0] >> 4, 0xF, "segment 2 decodes from bits 4..8");
     // One frame per (source, segment): two frames, each naming its
     // segment in its per-frame Segment Identification item.
     assert_eq!(
@@ -1792,13 +1897,15 @@ fn the_declared_frames_decide_which_mask_goes_where() {
         .next()
         .expect("a segmentation");
     let payload = pixel_data(object).expect("pixel data");
-    let mut expected = mask_one.clone();
-    expected.extend_from_slice(&mask_two);
+    // One continuous stream: frame 1's 0xA low, frame 2's 0x5 above it.
     assert_eq!(
         payload,
-        expected.as_slice(),
-        "frame 1's mask comes first regardless of the order they were declared"
+        [0x5A, 0x00],
+        "frame 1's mask comes first regardless of the order they were declared, \
+         packed continuously with frame 2's above it"
     );
+    assert_eq!(payload[0] & 0x0F, 0xA, "frame 1 decodes from bits 0..4");
+    assert_eq!(payload[0] >> 4, 0x5, "frame 2 decodes from bits 4..8");
 }
 
 #[test]

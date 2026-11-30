@@ -509,8 +509,30 @@ multi-frame image "are not padded" and that padding bits go "to the end of
 the Value Field". That is `numpy.packbits(mask.ravel(), bitorder="little")`,
 and a **plane** is `ceil(rows * cols / 8)` bytes. A **frame** carries one
 plane per declared segment, one after the other, so its size is
-`segments * ceil(rows * cols / 8)` bytes; the object's Pixel Data is the
-frames concatenated in frame order.
+`segments * ceil(rows * cols / 8)` bytes.
+
+**Concatenation is not file concatenation.** A mask FILE may carry its own
+even-byte padding (the SEG object's Pixel Data must have even length, PS3.5
+7.1.1), but the SEG writer does not stack files: it appends each frame's
+BITS into one accumulator and pads ONCE, at the end of the whole stream.
+PS3.5 8.1.1 is explicit that a frame may start inside a byte, so a frame
+that is not a whole number of bytes is written where the previous frame
+left off rather than being pushed to the next boundary.
+
+The 3x3 two-frame example makes the difference visible. Each frame is 9
+bits, so `ceil(9/8) = 2` bytes per file, `3 * 2 = 6` bytes per frame at one
+segment, and the naive file concatenation would emit 12 bytes:
+
+| frame | mask bits (row-major) | file bytes | stream bits   |
+|-------|-----------------------|------------|---------------|
+| 1     | `101 000 011`         | `0x85 0x01`| 0..8          |
+| 2     | `111 000 000`         | `0x07 0x00`| 9..17         |
+
+The continuous stream is 18 bits, `ceil(18/8) = 3` bytes with no pad:
+`0x85, 0x0F, 0x00`. Frame 2 begins at bit 9 - the first bit of byte 1 -
+which is exactly what "a frame may start inside a byte" permits. Reading
+those nine bits back out of the stream yields `111 000 000` again; the
+file-concatenation reading would have decoded `000 000 101`.
 
 The two readings only differ when the column count is not a multiple of
 8, and then they differ by a byte per row: a 100x100 1-bit frame is 1250
@@ -518,10 +540,23 @@ bytes, while the row-aligned reading is 1300 and shifts the following
 frame by 50. A row-aligned producer writes an image whose rows after the
 first do not decode where a conformant reader puts them.
 
-A file whose size is not exactly that is a **named cancel**: a mask that
-is not the shape of the frame it describes cannot be laid over it. The
-masks are copied into Pixel Data **verbatim** - there is no unpack/repack
-step, so the bytes clinfer stores are the bytes the processor wrote.
+A file whose size is not exactly `segments * ceil(rows * cols / 8)` is a
+**named cancel**: a mask that is not the shape of the frame it describes
+cannot be laid over it. Per-file padding is stripped as the bits are
+appended - if a file is longer than that, the excess is not pixels.
+
+**Modality units.** The manifest publishes the source instance's linear
+Modality LUT as `rescale_slope` (0028,1053), `rescale_intercept`
+(0028,1052) and `rescale_type` (0028,1054) - see the `FrameEntry` fields.
+A producer MUST apply them (`output = slope * stored + intercept`) and hand
+the model **modality units named by Rescale Type, HU for CT**, not stored
+samples. A bundle that expects HU and rescales again applies the transform
+twice and windows a range the source never defined. A frame with none of
+the three declared is the identity case (PS3.3 C.11-1) and carries no keys.
+A frame carrying `"modality_lut_sequence": true` uses the SEQUENCE form,
+which has no slope to stand in for it: refuse the run rather than treat
+stored samples as modality units.
+
 
 ### 4.7 `stl` (optional): one surface mesh
 

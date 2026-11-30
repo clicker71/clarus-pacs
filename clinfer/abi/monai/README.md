@@ -228,3 +228,43 @@ of each fixture. Each gate is falsifiable on its own:
 - No first-class clinfer `attach` mode. It stays the "resident mode" that
   `../README.md` 11 records as a later step; this demo is what that step will
   be measured against.
+
+## 12. Two boundaries the code does not hide
+
+### 12.1 The Windows TCP listener has no caller authentication
+
+On Unix the daemon binds a filesystem socket with mode 0600, so the
+kernel's own file permissions decide who may connect. The Windows
+transport is a plain TCP listener on `127.0.0.1`, and **any local process
+may connect to it** - there is no token, no peering check, no credential.
+A client that reaches the port can submit a work directory path, and the
+daemon will read it and write masks beside it.
+
+That is acceptable only because the boundary is the machine: the default
+bind is loopback, the daemon runs as the same user as the client, and this
+is a demo rather than a shared service. It is NOT safe to bind `0.0.0.0`,
+to run the daemon as a more privileged user than its clients, or to place
+it on a host where untrusted local processes run. Authentication is
+deliberately out of scope for this round; a deployment that needs it needs
+a different transport.
+
+### 12.2 A heartbeat can only cancel BETWEEN inferences
+
+`worker_client.py` sends keepalives and the daemon's `checkpoint()` raises
+`TaskError` when the client has gone silent. That check runs at the phase
+boundaries the daemon controls: before reading a request, while waiting
+for the next line, and around the work directory it was given.
+
+It does **not** interrupt a model that is already running. A MONAI
+inference call is opaque and blocking - the daemon hands the volume to
+`Segmenter.segment` and waits for the array back - so a client killed
+halfway through a 90-second inference leaves the daemon to finish it. The
+result is written to the work directory the dead client named and then
+discarded on the next `checkpoint()`; the cost is the wasted compute, not
+a lost answer, and the work directory keeps its `result.json` either way
+(`a_failed_run_keeps_its_workdir_for_forensics`).
+
+Cancelling mid-inference would need either a thread with a cancellation
+flag the bundle honours, or a subprocess per task that can be killed -
+both are a redesign of the single-threaded serve loop, and neither is
+worth it before anything has asked for one.

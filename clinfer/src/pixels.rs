@@ -58,6 +58,20 @@ const TAG_IMAGE_ORIENTATION_PATIENT: (u16, u16) = (0x0020, 0x0037);
 const TAG_SPACING_BETWEEN_SLICES: (u16, u16) = (0x0018, 0x0088);
 /// (0002,0010) Transfer Syntax UID, from the file meta group.
 const TAG_TRANSFER_SYNTAX_UID: (u16, u16) = (0x0002, 0x0010);
+/// (0028,1053) Rescale Slope: the `m` of `m*SV + b` (PS3.3 C.11.1.1.1).
+///
+/// The tag numbers run opposite to the roles: the INTERCEPT is (0028,1052)
+/// and the SLOPE is (0028,1053), so a reader that trusted counting order
+/// would apply the pair backwards.
+const TAG_RESCALE_SLOPE: (u16, u16) = (0x0028, 0x1053);
+/// (0028,1052) Rescale Intercept: the `b` of `m*SV + b` (PS3.3 C.11.1.1.1).
+const TAG_RESCALE_INTERCEPT: (u16, u16) = (0x0028, 0x1052);
+/// (0028,1054) Rescale Type: the units the transformed output is in, `HU`
+/// for CT. Part of the same table as the pair above.
+const TAG_RESCALE_TYPE: (u16, u16) = (0x0028, 0x1054);
+/// (0028,3000) Modality LUT Sequence: the OTHER Modality LUT form, a table
+/// rather than a line. C.11.1 makes the two mutually exclusive.
+const TAG_MODALITY_LUT_SEQUENCE: (u16, u16) = (0x0028, 0x3000);
 
 /// How a frame's samples are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,6 +425,65 @@ pub fn transfer_syntax_uid(data: &[u8]) -> Option<&[u8]> {
     } else {
         Some(trimmed)
     }
+}
+
+/// The linear Modality LUT an instance declares, PS3.3 C.11.1.
+///
+/// `Output units = m*SV + b`, where `m` is Rescale Slope (0028,1053) and
+/// `b` is Rescale Intercept (0028,1052). The tag numbers run opposite to
+/// the roles, which is why this reads them by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rescale {
+    /// (0028,1053) Rescale Slope: the `m` of `m*SV + b`.
+    pub slope: f64,
+    /// (0028,1052) Rescale Intercept: the `b` of `m*SV + b`.
+    pub intercept: f64,
+    /// (0028,1054) Rescale Type: the output units, `HU` for CT.
+    pub units: Option<String>,
+}
+
+/// The instance's linear Modality LUT, or `None` for the identity case.
+///
+/// Absent attributes are the IDENTITY transformation: "the Modality LUT
+/// stage ... is defined to be an identity transformation" (C.11 C.11-1
+/// note). A sloping default of 1 with intercept -1024 would be this reader
+/// inventing a transform the source never declared, so a pair that is not
+/// fully declared yields `None` and the caller passes stored samples
+/// through unchanged.
+///
+/// Both halves are required for the same reason: Table C.11-1b makes Slope
+/// 1C "Required if Rescale Intercept is present", so an intercept without
+/// a slope is a truncated source, and applying the intercept alone would
+/// add `b` to samples the slope was meant to scale.
+#[must_use]
+pub fn rescale(data: &[u8]) -> Option<Rescale> {
+    let slope = ds_value(data, TAG_RESCALE_SLOPE)?;
+    let intercept = ds_value(data, TAG_RESCALE_INTERCEPT)?;
+    Some(Rescale {
+        slope,
+        intercept,
+        units: text(data, TAG_RESCALE_TYPE),
+    })
+}
+
+/// Whether the instance declares the Modality LUT SEQUENCE form.
+///
+/// A sequence and the slope/intercept pair are mutually exclusive
+/// (C.11.1), and the sequence is a table rather than a line, so a consumer
+/// that only implements `m*SV + b` must report it rather than approximate
+/// it. Presence is all this asks: decoding the entries would be work
+/// nothing here reads.
+#[must_use]
+pub fn has_modality_lut_sequence(data: &[u8]) -> bool {
+    find_tag(data, TAG_MODALITY_LUT_SEQUENCE).is_some()
+}
+
+/// A single DS value read by tag and parsed, when present and finite.
+fn ds_value(data: &[u8], tag: (u16, u16)) -> Option<f64> {
+    // `text` already trims, and a value that does not parse is treated as
+    // absent rather than as zero, for the same reason `pixel_spacing` does.
+    let value = text(data, tag)?.trim().parse::<f64>().ok()?;
+    if value.is_finite() { Some(value) } else { None }
 }
 
 /// Borrow the first frame's pixel bytes out of an instance.
@@ -1344,5 +1417,58 @@ mod tests {
         // would place the landmark at a number nobody wrote.
         let data = instance(&[("US", 0x0070, 0x0022, vec![1, 0, 0, 0])], None);
         assert_eq!(number(&data, TAG_X), None);
+    }
+
+    #[test]
+    fn the_rescale_pair_is_read_by_role_not_by_tag_number() {
+        // (0028,1052) is the INTERCEPT and (0028,1053) the SLOPE, so a
+        // reader that trusted the counting order would report slope -1024
+        // and intercept 1 for this instance - the transform inverted, and
+        // every HU value wrong.
+        let data = instance(
+            &[
+                ("DS", 0x0028, 0x1052, b"-1024 ".to_vec()),
+                ("DS", 0x0028, 0x1053, b"1 ".to_vec()),
+                ("LO", 0x0028, 0x1054, b"HU".to_vec()),
+            ],
+            None,
+        );
+        let rescale = rescale(&data).expect("a declared pair");
+        assert_eq!(rescale.slope, 1.0);
+        assert_eq!(rescale.intercept, -1024.0);
+        assert_eq!(rescale.units.as_deref(), Some("HU"));
+    }
+
+    #[test]
+    fn an_absent_modality_lut_is_identity_and_not_a_default() {
+        // A source with no Rescale Intercept/Slope gets no transformation
+        // (C.11 C.11-1). Reporting slope 1 with intercept -1024 here would
+        // be this reader inventing a LUT, which is what turns a correctly
+        // stored MR into apparent air.
+        let data = instance(&[("US", 0x0028, 0x0010, us(4))], None);
+        assert_eq!(rescale(&data), None);
+    }
+
+    #[test]
+    fn a_slope_without_an_intercept_is_a_truncated_source() {
+        // Table C.11-1b makes Slope 1C "required if Rescale Intercept is
+        // present"; a lone slope is a source this reader will not guess the
+        // offset for.
+        let data = instance(&[("DS", 0x0028, 0x1053, b"2.5 ".to_vec())], None);
+        assert_eq!(rescale(&data), None);
+    }
+
+    #[test]
+    fn a_modality_lut_sequence_is_reported_as_the_other_form() {
+        // The sequence form has no slope to substitute, and C.11.1 makes
+        // the two forms exclusive. Detected separately so a consumer that
+        // can only do m*SV + b refuses instead of passing stored samples
+        // off as modality units.
+        let data = instance(
+            &[("SQ", 0x0028, 0x3000, vec![0xFF, 0xFF, 0xFF, 0xFF])],
+            None,
+        );
+        assert!(has_modality_lut_sequence(&data));
+        assert_eq!(rescale(&data), None);
     }
 }

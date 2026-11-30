@@ -58,6 +58,14 @@ pub struct Frame<'a> {
     pub position: Option<[f64; 3]>,
     /// (0020,0037) Image Orientation (Patient), when declared.
     pub orientation: Option<[f64; 6]>,
+    /// (0028,1053)/(0028,1052)/(0028,1054): the instance's linear Modality
+    /// LUT, so a producer can hand MONAI modality units (HU for CT) rather
+    /// than stored samples. `None` is the identity case, not a default.
+    pub rescale: Option<crate::pixels::Rescale>,
+    /// (0028,3000) present on the instance: the OTHER Modality LUT form.
+    /// Published so a producer that only implements the linear one can
+    /// REFUSE the run instead of treating stored samples as modality units.
+    pub modality_lut_sequence: bool,
 }
 
 /// A work directory that was built, and what is in it.
@@ -206,6 +214,8 @@ pub fn build_with_parameters(
             slice_spacing: frame.slice_spacing,
             position: frame.position,
             orientation: frame.orientation,
+            rescale: frame.rescale.clone(),
+            modality_lut_sequence: frame.modality_lut_sequence,
         });
     }
 
@@ -423,6 +433,9 @@ mod tests {
             slice_spacing: None,
             position: None,
             orientation: None,
+            // Likewise absent: an instance with no linear Modality LUT.
+            rescale: None,
+            modality_lut_sequence: false,
         }
     }
     fn scratch(name: &str) -> PathBuf {

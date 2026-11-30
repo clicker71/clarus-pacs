@@ -72,9 +72,17 @@ LEVEL = 0.5
 ORIENTATION_TOLERANCE_MM = 1e-4
 
 # Largest distance, in millimetres, a slice centre may sit from the line fitted
-# through the stack. 1e-4 mm is two orders below the finest clinical voxel
-# (0.05 mm), so a genuine lateral shift is caught while DS rounding is not.
-LINE_TOLERANCE_MM = 1e-4
+# through the stack. Two orders below the finest clinical voxel (0.05 mm), so a
+# genuine lateral shift is caught while DS rounding is not.
+#
+# 1e-3 rather than 1e-4 because the residual has TWO rounding sources, not one:
+# each of the three position components is rounded independently to the DS
+# precision (0.001 mm on the default Template TID), and the fitted step itself
+# is a mean of rounded steps. A 0.3125 mm acquisition - z = 0, 0.313, 0.625,
+# 0.938, 1.25 - resolved perpendicular to a normal of [0.8, -0.6, 0] leaves
+# 0.00032 mm: three times the old bound on a stack that is perfectly sampled.
+# A genuine sideways shift is nowhere near: 0.5 mm is 500x this tolerance.
+LINE_TOLERANCE_MM = 1e-3
 
 # Largest relative difference tolerated between the in-plane spacing of a
 # sampled frame and the first frame's. The manifest reports what each instance
@@ -86,7 +94,16 @@ SPACING_TOLERANCE = 1e-6
 # Largest relative deviation of a slice step from the mean step. Uniform
 # sampling is the grid marching cubes interpolates on; a mean step over
 # 0, 1, 2, 9, 10 mm would place every slice but the ends off its anatomy.
-STEP_TOLERANCE = 1e-3
+#
+# 5e-3 rather than 1e-3 because the step is measured from POSITIONS rounded to
+# three decimals: a 0.3125 mm acquisition rounds to z = 0, 0.313, 0.625, 0.938,
+# 1.25, whose four steps are 0.313 and 0.312 against a mean of 0.3125 - a
+# relative deviation of 1.6e-3 for a stack that is uniformly sampled. Half a
+# unit in the last written decimal is the most DS rounding can cost, so 5e-3
+# absorbs it with room for one more digit of rounding. A genuinely non-uniform
+# stack is nowhere near: 0, 1, 2, 9, 10 deviates by 0.6, two orders of
+# magnitude above this bound.
+STEP_TOLERANCE = 5e-3
 
 # Decimation budget: the clustering grid has this many cells along the
 # longest bounding-box axis. The raw marching-cubes surface of a torso is

@@ -26,23 +26,24 @@
 //! do overlap would be lying, and absence tells a reader to check every
 //! pixel.
 //!
-//! # Why the masks are copied rather than packed here
+//! # What this writer copies, and what it re-packs
 //!
 //! Bits Allocated 1 means the pixel data is bit-packed. PS3.5 8.1 fixes the
 //! order inside a byte: the FIRST pixel is the LEAST significant bit, which
 //! is `numpy.packbits(..., bitorder="little")` - NOT the default
 //! `bitorder="big"`, which puts pixel k in bit 7-k and produces a mask whose
 //! bits are reversed within every byte. The same paragraph packages the bits
-//! CONTINUOUSLY across the Value Field and pads only at its end, so a row
-//! boundary is not a byte boundary. So the processor writes the packed
-//! bytes, this writer copies them VERBATIM into the Pixel Data element, and
-//! the packing order is the processor's single point of responsibility.
+//! CONTINUOUSLY across the Value Field and pads only at its end, so neither a
+//! row boundary nor a FRAME boundary is a byte boundary.
 //!
-//! That is a deliberate choice over unpacking and repacking in Rust: it
-//! keeps the payload a single memcpy, it removes any chance of this writer
-//! disagreeing with the processor about bit order, and it means the byte
-//! count the processor declares is the byte count that has to arrive - a
-//! check the caller makes before anything is stored.
+//! The processor writes one mask FILE per source frame, and a file is a
+//! whole number of bytes, so every plane arrives byte-padded. That padding
+//! belongs to the file, not to the image: [`StreamPacker`] copies each
+//! plane's `rows * cols` significant bits and skips the file's own tail, so
+//! the Pixel Data is one continuous stream and only the complete Value Field
+//! is padded. The bit ORDER inside each byte stays the processor's: this
+//! writer never reverses a byte, which is what makes the boundary a single
+//! memcpy whenever the frame is byte-aligned.
 //!
 //! # Sizing
 //!
@@ -53,9 +54,10 @@
 //! column count is not a multiple of 8 - a 100x100 frame is 1250 bytes, while
 //! the row-aligned reading is 1300 and shifts the next frame by 50.
 //!
-//! A written frame is exactly one plane ([`plane_bytes`]); an ABI mask
-//! FILE is `segments.len() * plane_bytes` ([`frame_bytes`]), one plane per
-//! segment, one after the other.
+//! [`plane_bytes`] and [`frame_bytes`] size the ABI MASK FILE, which is what
+//! the caller checks on arrival; the Pixel Data element is `ceil(bits * frames
+//! / 8)` bytes plus one even-length pad, and is assembled by
+//! [`StreamPacker`].
 
 use crate::abi::schema::{Code, Segment};
 use crate::pixels::Geometry;
@@ -158,8 +160,10 @@ pub struct SegFrame {
     /// (0062,000B) Referenced Segment Number: which declared segment this
     /// frame's single bit plane belongs to.
     pub segment_number: u16,
-    /// The packed bit plane, continuous across the row ends. Exactly
-    /// [`plane_bytes`] of the source geometry.
+    /// The packed bit plane, continuous across the row ends and padded
+    /// only to a whole byte because it ARRIVES in a file. Exactly
+    /// [`plane_bytes`] of the source geometry; the writer uses only the
+    /// first `rows * cols` bits of it ([`StreamPacker`]).
     pub mask: Vec<u8>,
     /// The source image this frame was derived from. Two frames of two
     /// segments over the same image share one source.
@@ -208,7 +212,9 @@ pub struct SegIdentity {
     /// number `i + 1`, matching the ABI's "bit position + 1" rule.
     pub segments: Vec<Segment>,
     /// The frames, in frame order: one per (source image, segment) pair,
-    /// each carrying its segment number and one packed bit plane.
+    /// each carrying its segment number and one packed bit plane. The Pixel
+    /// Data is these planes packed as ONE bit stream, not concatenated
+    /// byte-wise (PS3.5 8.1).
     pub frames: Vec<SegFrame>,
     /// (0062,0013) Segments Overlap, when the producer declares it.
     ///
@@ -277,10 +283,115 @@ pub fn plane_bytes(geometry: &Geometry) -> usize {
 /// The processor packs every segment's plane into one file per source
 /// frame; the writer then emits ONE FRAME PER SEGMENT (C.8.20.3.1), so
 /// this is the file size the ABI seam checks, while [`plane_bytes`] is
-/// what each written frame's mask is.
+/// what each written frame's mask is. Both describe the ABI FILE, never
+/// the DICOM stream: the writer strips each plane's trailing byte padding
+/// and packs the frames continuously ([`StreamPacker`]).
 #[must_use]
 pub fn frame_bytes(geometry: &Geometry, segments: usize) -> usize {
     plane_bytes(geometry) * segments
+}
+
+/// Joins frame planes into ONE continuous bit stream (PS3.5 8.1).
+///
+/// Appends `bits_per_frame` bits from each plane, LSB-first within every
+/// byte - the order the ABI fixed in round 1 - so a plane whose bit count is
+/// not a multiple of 8 contributes its significant bits and NOT its own
+/// trailing pad. "In a Multi-frame Image ... the individual Frames are not
+/// padded. The individual Frames shall be concatenated and padding bits (if
+/// necessary) applied to the complete Value Field": a frame may start in the
+/// middle of a byte.
+///
+/// `bits_per_frame` is always a multiple of 8 in the common case, and then
+/// this is a plain copy: the accumulator is empty at every frame boundary, so
+/// byte-aligned streams come out byte-for-byte as they did before.
+struct StreamPacker<'a> {
+    out: &'a mut Vec<u8>,
+    /// Bits that did not fill a byte yet, loaded LSB-first.
+    carry: u8,
+    /// How many of `carry`'s low bits are live (0..8).
+    carried: u32,
+    /// The declared Value Field length, including the even-length pad byte.
+    budget: usize,
+    /// How many bytes have been appended so far.
+    written: usize,
+}
+
+impl<'a> StreamPacker<'a> {
+    fn new(out: &'a mut Vec<u8>, budget: usize) -> Self {
+        Self {
+            out,
+            carry: 0,
+            carried: 0,
+            budget,
+            written: 0,
+        }
+    }
+
+    /// Append the first `bits` bits of `plane`, LSB-first.
+    fn append(&mut self, plane: &[u8], bits: usize) {
+        let mut remaining = bits;
+        for &byte in plane {
+            if remaining == 0 {
+                break;
+            }
+            if remaining >= 8 {
+                if self.carried == 0 {
+                    self.push(byte);
+                } else {
+                    // The carried low bits are already in place; the plane's
+                    // byte supplies the high ones. `carried` is 1..=7 here,
+                    // so the shift never reaches 8.
+                    let joined = self.carry | (byte << self.carried);
+                    self.push(joined);
+                    self.carry = byte >> (8 - self.carried);
+                }
+                remaining -= 8;
+                continue;
+            }
+            // A partial tail: take its low `remaining` bits into the carry.
+            let head = byte & ((1u8 << remaining) - 1);
+            self.carry |= head << self.carried;
+            self.carried += remaining as u32;
+            if self.carried == 8 {
+                let carry = self.carry;
+                self.carry = 0;
+                self.carried = 0;
+                self.push(carry);
+            }
+            remaining = 0;
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        // The declared length was computed from the same bit count, so a
+        // write past it is a writer bug rather than a caller's; asserting
+        // keeps the declared length and the bytes in step instead of
+        // silently truncating the stream.
+        debug_assert!(
+            self.written < self.budget,
+            "the bit budget came from the frames"
+        );
+        self.out.push(byte);
+        self.written += 1;
+    }
+
+    /// Flush the carried bits, then the single even-length pad byte.
+    fn finish(self) {
+        let out = self.out;
+        let mut written = self.written;
+        if self.carried > 0 {
+            out.push(self.carry);
+            written += 1;
+        }
+        // Zero-fill: the pad is "not part of the image and shall not be
+        // considered significant" (PS3.5 8.1), and 0 leaves a BINARY mask
+        // segment at BACKGROUND rather than marking a pixel.
+        while written < self.budget {
+            out.push(0);
+            written += 1;
+        }
+        debug_assert_eq!(written, self.budget, "the payload length is declared above");
+    }
 }
 
 /// Serialize one BINARY segmentation as a Part-10 file.
@@ -573,34 +684,40 @@ pub fn serialize(identity: &SegIdentity) -> Vec<u8> {
     // top-level Rows/Columns above stay the authoritative size.
 
     // -- Pixel Data --------------------------------------------------
-    // The packed planes, concatenated in frame order and copied verbatim.
-    // One buffer, one memcpy per frame, no per-pixel loop: the processor
-    // already produced exactly these bytes.
-    let payload: usize = identity.frames.iter().map(|frame| frame.mask.len()).sum();
+    // One continuous bit stream, in frame order (PS3.5 8.1): "the individual
+    // Frames are not padded. The individual Frames shall be concatenated and
+    // padding bits (if necessary) applied to the complete Value Field." A
+    // frame may therefore START INSIDE A BYTE, and each plane's own trailing
+    // byte padding is not part of the image - it is only there because the
+    // ABI's per-file mask is a whole number of bytes.
+    //
+    // Byte-wise concatenation of the planes (what this used to do) put a pad
+    // after every frame instead of one at the end: visible whenever
+    // rows*cols is not a multiple of 8, and a conformant reader then decodes
+    // every frame after the first from the wrong bit offset.
+    let bits_per_frame =
+        identity.source_geometry.rows as usize * identity.source_geometry.cols as usize;
+    let total_bits: usize = bits_per_frame * identity.frames.len();
     // PS3.5 8.1: the Value Field of Pixel Data shall be an EVEN number of
-    // bytes, and in a native multi-frame image the frames are not padded
-    // individually - the padding goes after the complete Value Field. An odd
-    // sum therefore needs one trailing pad byte and an even declared length.
-    // Declaring the odd sum instead left the next element one byte early,
-    // which a reader resolves by reading value bytes as a VR.
-    let pad = payload % 2;
+    // bytes, and the padding goes after the complete Value Field. A pad bit
+    // count that lands on an odd byte count therefore needs one trailing pad
+    // byte and an even declared length; declaring the odd count instead left
+    // the next element one byte early, which a reader resolves by reading
+    // value bytes as a VR.
+    let unpadded_bytes = total_bits.div_ceil(8);
+    let pad = unpadded_bytes % 2;
+    let payload = unpadded_bytes + pad;
     // (7FE0,0010) Pixel Data, OW with a defined length: a bit-packed
     // payload's size is known before the element is written, and OW is
     // the word form the 1-bit case is encoded in (the payload is byte
     // identical to OB; the VR is what tells a native decoder the packed
-    // bits are 1-bit words rather than bytes). The frames' single planes
-    // are concatenated in frame order, which is the layout C.8.20.3.1
-    // gives each frame a segment name for.
-    write_explicit_header(&mut dataset, 0x7FE0, 0x0010, b"OW", payload + pad);
+    // bits are 1-bit words rather than bytes).
+    write_explicit_header(&mut dataset, 0x7FE0, 0x0010, b"OW", payload);
+    let mut bits = StreamPacker::new(&mut dataset, payload);
     for frame in &identity.frames {
-        dataset.extend_from_slice(&frame.mask);
+        bits.append(&frame.mask, bits_per_frame);
     }
-    if pad == 1 {
-        // Zero-fill: the pad is "not part of the image and shall not be
-        // considered significant" (PS3.5 8.1), and 0 leaves a BINARY mask
-        // segment at BACKGROUND rather than marking a pixel.
-        dataset.push(0);
-    }
+    bits.finish();
 
     // -- SOP Common (C.12.1) -----------------------------------------
     // (0008,0012)/(0008,0013) Instance Creation Date/Time were written
@@ -1563,6 +1680,61 @@ mod tests {
         let at = find(&bytes, 0x7FE0, 0x0010).expect("(7FE0,0010)");
         assert_eq!(&bytes[at + 12..at + 14], first.as_slice());
         assert_eq!(&bytes[at + 14..at + 16], second.as_slice());
+    }
+
+    /// P0: frames are packed as ONE bit stream, not one byte-aligned plane
+    /// each (PS3.5 8.1: "the individual Frames are not padded ... padding
+    /// bits (if necessary) applied to the complete Value Field").
+    ///
+    /// The 2x2 fixture is the case that shows it: 4 bits per frame, so two
+    /// frames are one byte and the second frame STARTS IN THE MIDDLE of it.
+    /// Byte-wise concatenation would write two bytes (0xA0, 0x30 here) and a
+    /// conformant reader would decode frame 2 from bit 8 - i.e. as 0x00.
+    #[test]
+    fn frames_are_packed_as_one_continuous_bit_stream() {
+        let mut two_by_two = geometry();
+        two_by_two.rows = 2;
+        two_by_two.cols = 2;
+        assert_eq!(
+            plane_bytes(&two_by_two),
+            1,
+            "the ABI mask file pads to a byte"
+        );
+        // The finding's own case: 0xA and 0x3 in the low nibble of each plane.
+        let frames = vec![vec![0x0A], vec![0x03]];
+        let document = SegIdentity {
+            source_geometry: two_by_two,
+            ..identity(frames, 2)
+        };
+        let bytes = serialize(&document);
+        let at = find(&bytes, 0x7FE0, 0x0010).expect("(7FE0,0010)");
+        let length =
+            u32::from_le_bytes([bytes[at + 8], bytes[at + 9], bytes[at + 10], bytes[at + 11]]);
+        let payload = &bytes[at + 12..at + 12 + length as usize];
+        assert_eq!(
+            payload,
+            &[0x3A, 0x00],
+            "frame 1's nibble low, frame 2's nibble above it, then the even-length pad"
+        );
+        assert_eq!(length, 2, "eight bits plus the even-length pad byte");
+        // A reader that takes frame 2 at bit offset 4 gets 0x3 back.
+        assert_eq!(
+            payload[0] >> 4,
+            0x3,
+            "frame 2 decodes from the middle of the byte"
+        );
+        assert_eq!(payload[0] & 0x0F, 0xA, "and frame 1 keeps its own nibble");
+
+        // The byte-aligned path is unchanged: a 2x8 frame is two whole bytes,
+        // so a stream of them is the planes concatenated, byte for byte.
+        let aligned = vec![vec![0xAA, 0xAA], vec![0x55, 0x55]];
+        let bytes = serialize(&identity(aligned, 2));
+        let at = find(&bytes, 0x7FE0, 0x0010).expect("(7FE0,0010)");
+        assert_eq!(
+            &bytes[at + 12..at + 16],
+            [0xAA, 0xAA, 0x55, 0x55],
+            "byte-aligned frames are still verbatim"
+        );
     }
 
     #[test]

@@ -21,6 +21,8 @@ const JXL_FRAME_A: &[u8] = include_bytes!("fixtures/jxl/twoframe_a.jxl");
 const JXL_FRAME_B: &[u8] = include_bytes!("fixtures/jxl/twoframe_b.jxl");
 const JXL_12BIT: &[u8] = include_bytes!("fixtures/jxl/lossless_12bit.jxl");
 const JXL_12BIT_4X4: &[u8] = include_bytes!("fixtures/jxl/lossless_12bit_4x4.jxl");
+const JXL_10BIT_4X4: &[u8] = include_bytes!("fixtures/jxl/lossless_10bit_4x4.jxl");
+const JXL_16BIT_200X200: &[u8] = include_bytes!("fixtures/jxl/lossless_16bit_200x200.jxl");
 const JXL_8BIT_4X4: &[u8] = include_bytes!("fixtures/jxl/lossless_8x8_4x4.jxl");
 const JXL_RGB_4X4: &[u8] = include_bytes!("fixtures/jxl/lossless_rgb_4x4.jxl");
 const JXL_4BIT: &[u8] = include_bytes!("fixtures/jxl/lossless_4bit_4x4.jxl");
@@ -154,6 +156,7 @@ fn wrap_jxl_signed(
     pi: &str,
     rows: u16,
     cols: u16,
+    bits_allocated: u16,
     bits_stored: u16,
     pixel_representation: u16,
     pixeldata: &[u8],
@@ -179,7 +182,7 @@ fn wrap_jxl_signed(
     buf.extend_from_slice(b"1 ");
     append_us_28(&mut buf, 0x0010, rows);
     append_us_28(&mut buf, 0x0011, cols);
-    append_us_28(&mut buf, 0x0100, 16);
+    append_us_28(&mut buf, 0x0100, bits_allocated);
     append_us_28(&mut buf, 0x0101, bits_stored);
     // PS3.5 7.1 ascending tag order: 0028,0103 follows 0028,0101.
     append_us_28(&mut buf, 0x0103, pixel_representation);
@@ -315,14 +318,13 @@ fn jxl_dims_refusal_names_both_pairs() {
 #[test]
 fn jxl_frames_with_different_precision_are_refused() {
     let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata_multi(
-        &[JXL_12BIT_4X4.to_vec(), JXL_8BIT_4X4.to_vec()],
+        &[JXL_12BIT_4X4.to_vec(), JXL_10BIT_4X4.to_vec()],
         1,
     )
     .expect("multi-fragment pixel data");
-    // Both codestreams are 4x4 and both fit a one-byte container once the
-    // container is derived from the byte width alone (12 bits round to 16, and
-    // 8 to 8) - the pre-fix comparison used that width, so only the PRECISION
-    // itself catches the pair.
+    // Both codestreams are 4x4 and both live in a 16-bit container (10 and 12
+    // bits both round to two bytes), so the CONTAINER width cannot tell them
+    // apart - only the precision itself catches the pair.
     let dicom = wrap_jxl_full("MONOCHROME2", 1, 4, 4, 16, 2, &pixeldata);
     let registry = CodecRegistry::default();
     let err = registry
@@ -332,7 +334,7 @@ fn jxl_frames_with_different_precision_are_refused() {
         .unwrap_err();
     assert!(
         matches!(err, CodecError::NonConformantCodestream(_)),
-        "12-bit next to 8-bit is a conformance refusal, got {err:?}"
+        "12-bit next to 10-bit is a conformance refusal, got {err:?}"
     );
     assert!(
         err.to_string().contains("precision"),
@@ -571,18 +573,21 @@ fn jxl_huge_declared_geometry_is_refused_by_the_budget() {
 /// accepted either error and therefore proved nothing about the budget.
 ///
 /// A conformant over-budget input is a multi-frame image whose frames are each
-/// a REAL 200x200 codestream: PS3.5 A.4.12 requires one fragment per frame, and
-/// 13,422 frames of 200x200x2 bytes exceed the 1 GiB output budget. The budget
-/// check runs after the dimension check but before any frame is rendered, so
-/// only the first fragment is parsed.
+/// a REAL 200x200 16-bit codestream: PS3.5 A.4.12 requires one fragment per
+/// frame, and 13,422 frames of 200x200x2 bytes exceed the 1 GiB output budget.
+/// The budget check runs after the dimension check but before any frame is
+/// rendered, so only the first fragment is parsed.
 #[test]
 fn jxl_an_over_budget_but_conformant_image_is_a_resource_limit() {
-    // 200 * 200 * 1 * 2 = 80,000 bytes per frame; 13,422 * 80,000 > 1 GiB.
+    // 200 * 200 * 1 * 2 = 80,000 bytes per frame at the writer's 16-bit width;
+    // 13,422 * 80,000 > 1 GiB. A 16-bit .110 fixture, not the 8-bit VarDCT one:
+    // once the budget charges the writer's REAL width, an 8-bit fixture is
+    // 40,000 bytes per frame and 13,422 of them no longer exceed the cap.
     let frames = 13_422u32;
-    let fragments: Vec<Vec<u8>> = (0..frames).map(|_| JXL_VARDCT_200.to_vec()).collect();
+    let fragments: Vec<Vec<u8>> = (0..frames).map(|_| JXL_16BIT_200X200.to_vec()).collect();
     let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata_multi(&fragments, 1)
         .expect("multi-fragment pixel data");
-    let dicom = wrap_jxl_full("MONOCHROME2", 1, 200, 200, 8, frames, &pixeldata);
+    let dicom = wrap_jxl_full("MONOCHROME2", 1, 200, 200, 16, frames, &pixeldata);
     let registry = CodecRegistry::default();
     let err = registry
         .get(ts_uid::JXL_LOSSLESS)
@@ -621,7 +626,7 @@ fn jxl_signed_samples_round_trip_exactly() {
     // more-than-8-bit codestream or the 8-bit writer handles it and the signed
     // path is never entered.
     let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_12BIT);
-    let dicom = wrap_jxl_signed("MONOCHROME2", 4, 4, 12, 1, &pixeldata);
+    let dicom = wrap_jxl_signed("MONOCHROME2", 4, 4, 16, 12, 1, &pixeldata);
     let pixels = decode(ts_uid::JXL_LOSSLESS, &dicom);
     assert_eq!(
         pixels.bits_allocated, 16,
@@ -639,5 +644,67 @@ fn jxl_signed_samples_round_trip_exactly() {
     assert_eq!(
         pixels.data, expected,
         "the signed f32 rescale must recover the stored integers exactly"
+    );
+}
+
+/// PS3.5 8.2.15-1: Pixel Representation 1 with BitsAllocated <= 8 is refused
+/// at the METADATA check, before any codestream is parsed - the decoder's only
+/// 8-bit writer is unsigned and would drop the sign. The fixture declares the
+/// sign around an UNSIGNED 8-bit codestream: the refusal must fire on the
+/// metadata alone, which is exactly why no signed JXL codestream is needed.
+#[test]
+fn jxl_signed_8bit_is_refused_at_the_metadata_check() {
+    let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_8BIT_4X4);
+    let dicom = wrap_jxl_signed("MONOCHROME2", 4, 4, 8, 8, 1, &pixeldata);
+    let registry = CodecRegistry::default();
+    let err = registry
+        .get(ts_uid::JXL_LOSSLESS)
+        .expect("registered")
+        .decode(&dicom)
+        .unwrap_err();
+    assert!(
+        matches!(err, CodecError::NonConformantCodestream(_)),
+        "signed 8-bit is a conformance refusal, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("signed 8-bit"),
+        "the refusal names the sign and the width: {err}"
+    );
+}
+
+/// The ISO/IEC 18181-2 container signature: a 12-byte "JXL " signature box.
+const JXL_CONTAINER_SIG: [u8; 12] = *b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a";
+
+/// Wrap a raw codestream in a JPEG XL container that also carries a raw Exif
+/// box and an XMP box, the metadata the decode path strips before `read()`.
+fn jxl_container_with_aux(codestream: &[u8]) -> Vec<u8> {
+    fn push_box(out: &mut Vec<u8>, ty: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(ty);
+        out.extend_from_slice(payload);
+    }
+    let mut container = Vec::new();
+    container.extend_from_slice(&JXL_CONTAINER_SIG);
+    // A large raw Exif box (4 KiB) and an XMP box. The strip drops both, so
+    // the decoded pixels must be identical to the bare codestream's.
+    push_box(&mut container, b"Exif", &vec![0u8; 4096]);
+    push_box(&mut container, b"xml ", b"<x:xmpmeta/>");
+    push_box(&mut container, b"jxlc", codestream);
+    container
+}
+
+/// Behaviour-preservation falsifier for the aux-box strip: a container with a
+/// large Exif/XMP box decodes to the SAME pixels as the bare codestream it
+/// wraps. The strip must not alter the pixel path, only remove the metadata.
+#[test]
+fn jxl_aux_boxes_do_not_change_the_decoded_pixels() {
+    let container = jxl_container_with_aux(JXL_LOSSLESS_8X8);
+    let dicom = wrap_jxl("MONOCHROME2", 1, 8, 8, &container);
+    let pixels = decode(ts_uid::JXL_LOSSLESS, &dicom);
+    assert_eq!((pixels.rows, pixels.columns), (8, 8));
+    assert_eq!(
+        pixels.data,
+        (0u8..64).collect::<Vec<u8>>(),
+        "the Exif/XMP boxes must not alter the pixels"
     );
 }

@@ -251,11 +251,16 @@ fn encoder_bit_depth(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<u8, Cod
             pixels.bits_allocated
         )));
     }
-    // The interleaved buffer is laid out at the CONTAINER width, so the
-    // significant width must round to the same byte count or j2k's geometry
-    // check sees a buffer of the wrong length (a BitsStored=8 value in a
-    // 16-bit container is one byte per sample to j2k and two here).
-    if bits_stored.div_ceil(8) != pixels.bits_allocated.div_ceil(8) {
+    // `encoder_samples` repacks BitsStored=8 in a 16-bit container to one byte
+    // per sample, so the significant width must round to the same byte count as
+    // the buffer that is actually handed to j2k. Anything else is a stride the
+    // encoder would read back at the wrong length.
+    let buffer_bps = if pixels.bits_allocated == 16 && bits_stored <= 8 {
+        1
+    } else {
+        pixels.bits_allocated.div_ceil(8)
+    };
+    if bits_stored.div_ceil(8) != buffer_bps {
         return Err(CodecError::EncodeFailed(format!(
             "J2K: BitsStored {bits_stored} does not fill the {}-bit container byte width",
             pixels.bits_allocated
@@ -349,7 +354,16 @@ fn encoder_samples(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, 
             pixels.data.len()
         )));
     }
+    // BitsStored=8 in a 16-bit container stores each value in the LOW byte of a
+    // 2-byte sample (PS3.5 8.1.1), while j2k's encoder takes one byte per
+    // sample at an 8-bit significant width. Feeding the 2-byte buffer straight
+    // in desynchronised the stride; repacking preserves each value in the byte
+    // width the encoder expects. 12-in-16 is unchanged (still two bytes).
+    let repack_to_8 = bytes_per_sample == 2 && meta.bits_stored <= 8;
     if components <= 1 {
+        if repack_to_8 {
+            return Ok(repack_16to8(&pixels.data));
+        }
         return Ok(pixels.data.clone());
     }
     let mut interleaved = Vec::new();
@@ -361,7 +375,24 @@ fn encoder_samples(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, 
         bytes_per_sample,
         &mut interleaved,
     )?;
+    if repack_to_8 {
+        return Ok(repack_16to8(&interleaved));
+    }
     Ok(interleaved)
+}
+
+/// Down-pack a 16-bit-container sample buffer to one byte per sample.
+///
+/// The value lives in the LOW byte of each little-endian 16-bit sample
+/// (PS3.5 8.1.1: BitsStored=8 means the high byte is padding), so the repack
+/// keeps every low byte in place. Used for both the monochrome clone and the
+/// interleaved colour buffer, so the width rule lives in one function.
+fn repack_16to8(buffer: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(buffer.len() / 2);
+    for chunk in buffer.chunks_exact(2) {
+        out.push(chunk[0]);
+    }
+    out
 }
 
 // -- Codec structs ---------------------------------------------------------
@@ -369,6 +400,8 @@ fn encoder_samples(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, 
 /// JPEG 2000 EOC (T.800 A.9.2) and SOD (start of data).
 const J2K_MARKER_EOC: u8 = 0xD9;
 const J2K_MARKER_SOD: u8 = 0x93;
+/// SOT (start of tile-part, T.800 A.4.2).
+const J2K_MARKER_SOT: u8 = 0x90;
 /// SOC (start of codestream). SOC, EOC and SOD are standalone.
 const J2K_MARKER_SOC: u8 = 0x4F;
 
@@ -533,8 +566,19 @@ fn split_j2k_at_codestream_endings(
                         // FF FF inside packet data: keep one and stay ready.
                         current.push(0xFF);
                         State::TileAfterFF
+                    } else if byte == J2K_MARKER_SOT {
+                        // T.800 A.4.2: a multi-tile-part codestream follows its
+                        // tile-part data with another SOT, whose header segments
+                        // (a COM inside them) may legally contain 0xFFD9. Reading
+                        // the SOT as packet data let such a 0xFFD9 end the frame
+                        // inside the NEXT tile-part's header. Consume the SOT
+                        // segment by its declared length and resume the header
+                        // grammar until the next SOD.
+                        current.push(0xFF);
+                        current.push(byte);
+                        State::LengthHigh
                     } else {
-                        // Not an EOC, so both bytes are packet data.
+                        // Not an EOC or SOT, so both bytes are packet data.
                         current.push(0xFF);
                         current.push(byte);
                         State::TileData
@@ -551,6 +595,10 @@ fn split_j2k_at_codestream_endings(
                             J2K_MARKER_EOC => {
                                 out.push(std::mem::take(&mut current));
                                 skip_pad = true;
+                                // Same A.4.4 guard as the TileAfterFF path: the
+                                // rest of this Item may only be the pad byte, so
+                                // a second codestream cannot be emitted from it.
+                                closed_in_this_fragment = true;
                                 State::Code
                             }
                             // T.800 A.9.2: SOC and SOD are standalone markers;
@@ -631,7 +679,7 @@ fn decode_j2k_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
         dicom_bytes,
         super::jpegls::BitWidthPolicy::Jpeg2000,
     )?;
-    let fragments = super::jpegls::extract_encapsulated_fragments(dicom_bytes)?;
+    let fragments = super::jpegls::extract_encapsulated_fragments(dicom_bytes, usize::MAX)?;
     let frames = meta.frames.max(1) as usize;
 
     // Aggregate output budget, checked BEFORE any codestream is decoded. The
@@ -889,6 +937,19 @@ fn decode_j2k_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
                 declared,
                 meta.samples_per_pixel,
             )?;
+            // PS3.5 8.2.4-1: YBR_RCT / YBR_ICT name a codestream that applies a
+            // multi-component transform; the samples are RGB only because the
+            // decoder UNDID it. The table therefore resolves such a label to
+            // RGB, so the contradiction has to be tested on the DECLARED label:
+            // one that declares a transform while the codestream carries none
+            // (mct == false) yields raw Y,Cb,Cr, and neither the resolved RGB
+            // nor the declared label is the truth. Refuse rather than guess.
+            if mct == Some(false) && (declared == "YBR_RCT" || declared == "YBR_ICT") {
+                return Err(CodecError::NonConformantCodestream(format!(
+                    "J2K: {declared} declares a multi-component transform but the codestream \
+                     carries none (COD has no RCT/ICT)"
+                )));
+            }
             // The codestream's own COD marker decides whether the samples came
             // back RGB: j2k applies the inverse RCT/ICT during decode, so a
             // YBR_FULL object whose codestream still declares a transform is
@@ -1213,6 +1274,37 @@ mod tests {
             .expect("YBR_FULL with a transform decodes to RGB");
         assert_eq!(px.photometric_interpretation, "RGB");
         assert_eq!(px.samples_per_pixel, 3);
+    }
+
+    /// PS3.5 8.2.4-1: YBR_RCT / YBR_ICT NAME a codestream that applies a
+    /// multi-component transform. A no-transform codestream under such a label
+    /// contradicts itself: the buffer holds raw Y,Cb,Cr and neither RGB nor the
+    /// declared label is the truth - so the decoder refuses rather than guess.
+    #[test]
+    fn a_ybr_rct_label_without_a_transform_is_refused() {
+        let (w, h) = (4u32, 4u32);
+        let plane = (w * h) as usize;
+        let mut ybr = Vec::with_capacity(plane * 3);
+        for _ in 0..plane {
+            ybr.push(100u8);
+            ybr.push(128u8);
+            ybr.push(128u8);
+        }
+        // `encode_j2k_no_mct` writes COD with no RCT/ICT, so the codestream
+        // carries no transform while the header declares YBR_RCT (one did).
+        let codestream = encode_j2k_no_mct(&ybr, w, h, 3, 8);
+        let dicom = wrap_j2k("YBR_RCT", 3, &codestream);
+        let err = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect_err("YBR_RCT without a transform must be refused");
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("YBR_RCT"),
+            "the refusal names the interpretation: {err}"
+        );
     }
 
     /// A5: the encoder takes BitsStored as the significant width, not

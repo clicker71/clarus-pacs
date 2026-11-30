@@ -18,12 +18,14 @@
 
 #![forbid(unsafe_code)]
 
+use super::TAG_PIXEL_DATA;
 use super::jpegls::BitWidthPolicy;
 use super::{CodecError, DecodedPixels, DicomCodec, DicomMeta, ts_uid};
-use super::{
-    TAG_BITS_ALLOCATED, TAG_BITS_STORED, TAG_COLUMNS, TAG_PHOTOMETRIC_INTERPRETATION,
-    TAG_PIXEL_DATA, TAG_PIXEL_REPRESENTATION, TAG_ROWS, TAG_SAMPLES_PER_PIXEL,
-};
+// The pixel-module tag constants are only referenced by the test fixtures now
+// that `parse_jpeg_meta` delegates to the shared reader; the product build
+// only needs `TAG_PIXEL_DATA` (the lossless fragment extractor).
+#[cfg(test)]
+use super::{TAG_BITS_ALLOCATED, TAG_BITS_STORED, TAG_COLUMNS, TAG_ROWS, TAG_SAMPLES_PER_PIXEL};
 
 /// Codec for JPEG Baseline (1.2.840.10008.1.2.4.50).
 pub struct JpegBaselineCodec;
@@ -65,7 +67,7 @@ impl DicomCodec for JpegBaselineCodec {
         // Encapsulated PixelData: one JPEG codestream per frame. Reuse the
         // shared fragment extractor (BOT detection incl. the filled 1-entry
         // case, 01.09 field).
-        let fragments = super::jpegls::extract_encapsulated_fragments(dicom_bytes)
+        let fragments = super::jpegls::extract_encapsulated_fragments(dicom_bytes, usize::MAX)
             .map_err(|e| CodecError::DecodeFailed(format!("JPEG pixel data not found: {e}")))?;
         if fragments.is_empty() {
             return Err(CodecError::DecodeFailed("JPEG pixel data is empty".into()));
@@ -174,6 +176,17 @@ impl DicomCodec for JpegBaselineCodec {
                      Table 8.2.1-1 defines this syntax as baseline only",
                     info.coding_process
                 )));
+            }
+            // T.81 B.2.2 with PS3.5 Table 8.2.1-1: the syntax is SOF0 only.
+            // `coding_process == DctSequential` also admits SOF1 (extended
+            // sequential), which the baseline row does not define; the marker
+            // itself is the only thing that tells the two apart.
+            if first_sof_marker(&frag[..]) != Some(0xC0) {
+                return Err(CodecError::NonConformantCodestream(
+                    "JPEG Baseline: the frame's Start-of-Frame marker is not SOF0; PS3.5 \
+                     Table 8.2.1-1 defines this syntax as baseline (SOF0) only"
+                        .into(),
+                ));
             }
             super::verify_codestream_dims(
                 u32::from(info.width),
@@ -437,15 +450,26 @@ pub(crate) fn group_fragments_by_frame(
     // fragment's Item tag to the first byte of the target frame's Item tag, so
     // every declared boundary must land EXACTLY on an Item start - including
     // the FIRST, which must be 0 because the first frame starts at the first
-    // Item. The grouping loop below only compares `>=`, so an offset one byte
-    // past a real boundary - or rounded UP to the next Item start - still
-    // produced a plausible grouping and decoded: the table was wrong and
-    // nothing said so. `.skip(1)` left bot[0] unchecked, so a table opening
-    // at 5 passed and the first frame's real first fragment was dropped.
+    // Item. The membership loop below cannot express that: bot[0] == 8 (the
+    // second fragment's start) passes a binary search, so the first entry is
+    // checked explicitly here.
+    if bot[0] != 0 {
+        return Err(CodecError::NonConformantCodestream(format!(
+            "Basic Offset Table entry 0 is {}, but PS3.5 A.4 requires the first offset to be 0 \
+             (the first frame starts at the first Fragment Item)",
+            bot[0]
+        )));
+    }
+    // The grouping loop below only compares `>=`, so an offset one byte past a
+    // real boundary - or rounded UP to the next Item start - still produced a
+    // plausible grouping and decoded: the table was wrong and nothing said so.
     //
-    // Validated here, before the loop consumes `starts`.
-    for (index, offset) in bot.iter().enumerate() {
-        if !starts.contains(offset) {
+    // Validated here, before the loop consumes `starts`. `starts` is built by
+    // accumulation and therefore sorted, so membership is a binary search
+    // rather than a linear rescan per frame; entry 0 was already checked, so
+    // only the remaining entries need the membership test.
+    for (index, offset) in bot.iter().enumerate().skip(1) {
+        if starts.binary_search(offset).is_err() {
             return Err(CodecError::NonConformantCodestream(format!(
                 "Basic Offset Table entry {index} is {offset}, which is not the start of any \
                  Fragment Item (starts: {starts:?}); PS3.5 A.4 requires an offset to point at \
@@ -486,6 +510,47 @@ pub(crate) fn group_fragments_by_frame(
 /// same two bytes, so one predicate serves both codecs that share the empty-BOT
 /// path.
 const MARKER_END_OF_CODESTREAM: [u8; 2] = [0xFF, 0xD9];
+
+/// The first Start-of-Frame marker code (0xC0..=0xCF) in a JPEG codestream.
+///
+/// PS3.5 Table 8.2.1-1 defines the JPEG Baseline syntax as SOF0 only.
+/// `jpeg_decoder` folds SOF0 and SOF1 (extended sequential) into the one
+/// `DctSequential` process, so the coding process alone cannot tell them apart;
+/// the SOF marker code is the only distinction. The scan skips the
+/// length-delimited segments between SOI and the frame header (APPn/COM/DQT/
+/// DHT/DRI), which is exactly where a stray 0xFFC0 could otherwise appear.
+fn first_sof_marker(codestream: &[u8]) -> Option<u8> {
+    if codestream.get(..2) != Some(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut i = 2;
+    while i + 4 <= codestream.len() {
+        if codestream[i] != 0xFF {
+            return None;
+        }
+        let marker = codestream[i + 1];
+        // Byte-stuffing (FF 00) and the standalone SOI/EOI markers do not
+        // appear between SOI and the frame header.
+        if marker == 0x00 || marker == 0xD8 || marker == 0xD9 {
+            return None;
+        }
+        if (0xC0..=0xCF).contains(&marker)
+            && marker != 0xC4 // DHT
+            && marker != 0xC8 // JPG (reserved)
+            && marker != 0xCC
+        // DAC
+        {
+            return Some(marker);
+        }
+        // T.81 B.1.1.4: the segment length includes its own two bytes.
+        let len = u16::from_be_bytes([codestream[i + 2], codestream[i + 3]]) as usize;
+        if len < 2 {
+            return None;
+        }
+        i += 2 + len;
+    }
+    None
+}
 
 /// Split `fragments` into `frames` codestreams by their own end markers.
 ///
@@ -714,111 +779,21 @@ pub(crate) fn split_at_codestream_endings(
 }
 
 // ===========================================================================
-// DICOM tag parsing helpers (self-contained)
+// DICOM tag parsing helpers
 // ===========================================================================
 
-/// Read Rows/Columns as a plain US, refusing a value that runs past the data.
+/// JPEG Baseline / JPEG Lossless metadata, parsed by the SHARED reader.
 ///
-/// This goes through the SHARED depth-tracking walker
-/// (`jpegls::find_tag_us_checked`) rather than the local `find_tag_bytes`,
-/// because that one has no notion of nesting: an undefined-length Icon Image
-/// Sequence (0088,0200, PS3.3 C.7.6.1.1.5) carries a whole thumbnail with its
-/// own Rows/Columns, and the local walker returned those as if they described
-/// the image. The budget was then charged the THUMBNAIL's dimensions while the
-/// fragment extractor still selected the top-level Pixel Data - a small icon
-/// geometry authorising a large image.
-fn image_us(data: &[u8], tag: (u16, u16)) -> Result<Option<u16>, CodecError> {
-    super::jpegls::find_tag_us_checked(data, tag)
-}
-
+/// `jpegls::parse_meta_with_policy` is the one source of truth for "tag absent
+/// -> default; present but blank/unparseable -> reject; present out-of-range ->
+/// reject" (BitsStored, NumberOfFrames, Photometric Interpretation). The
+/// private walker this replaced drifted from it in two places: a PRESENT
+/// BitsStored outside 1..=BitsAllocated was silently clamped to BitsAllocated
+/// instead of being refused, and a present-blank NumberOfFrames was read as
+/// absent (one frame). The caller's width policy - `Eight` for Baseline,
+/// `EightOrSixteen` for Lossless - is passed straight through.
 fn parse_jpeg_meta(data: &[u8], policy: BitWidthPolicy) -> Result<DicomMeta, CodecError> {
-    let rows = image_us(data, TAG_ROWS)?
-        .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
-    let columns = image_us(data, TAG_COLUMNS)?
-        .ok_or_else(|| CodecError::InvalidMetadata("Missing Columns (0028,0011)".into()))?;
-    // PS3.3 C.7.6.3.1.1: SamplesPerPixel is 1 (grayscale) or 3 (colour).
-    // Matching on the u16 BEFORE any narrowing refuses a declared 259 instead
-    // of truncating it to 3 with `as u8` and decoding a colour image the file
-    // never described.
-    let samples_per_pixel: u8 = match image_us(data, TAG_SAMPLES_PER_PIXEL)? {
-        None => 1,
-        Some(1) => 1,
-        Some(3) => 3,
-        Some(other) => {
-            return Err(CodecError::InvalidMetadata(format!(
-                "SamplesPerPixel (0028,0002) must be 1 or 3, got {other}"
-            )));
-        }
-    };
-    // PS3.5 8.1.1: Bits Allocated is 1 or a multiple of 8. JPEG Baseline's
-    // Sequential DCT is 8-bit, while JPEG Lossless (Process 14) also carries
-    // 16-bit - this parser serves BOTH, so the caller's width policy selects
-    // the legal set and a declared 264 is refused instead of narrowing to 8.
-    let bits_allocated: u8 = match image_us(data, TAG_BITS_ALLOCATED)? {
-        None => 8,
-        Some(8) => 8,
-        Some(16) if policy != BitWidthPolicy::Eight => 16,
-        Some(other) => {
-            return Err(CodecError::InvalidMetadata(format!(
-                "unsupported BitsAllocated (0028,0100) {other} for this transfer syntax"
-            )));
-        }
-    };
-    // PS3.5 8.1.1: BitsStored (0028,0101) is the count of bits that actually
-    // carry signal and shall never exceed BitsAllocated (0028,0100). Reading
-    // BitsAllocated here declared a 12-bit-in-16 CT as 16-bit, so the
-    // re-encoded output carried BitsStored=16 / HighBit=15 and a viewer showed
-    // the four uninitialised low bits as signal.
-    //
-    // A PRESENT value is narrowed with `u8::try_from`, never `as` (256 no
-    // longer wraps to 0), then range-filtered: a value outside 1..=BitsAllocated
-    // falls back to BitsAllocated. The flag records the FILTERED option, so it
-    // is false whenever the returned value is that default - the earlier
-    // `declared.is_some()` on the raw u16 said "asserted" for a value that had
-    // just been replaced.
-    let declared_bits_stored: Option<u8> = image_us(data, TAG_BITS_STORED)?
-        .and_then(|v| u8::try_from(v).ok())
-        .filter(|v| *v > 0 && *v <= bits_allocated);
-    let bits_stored: u8 = declared_bits_stored.unwrap_or(bits_allocated);
-    let photometric_interpretation = find_tag_str(data, TAG_PHOTOMETRIC_INTERPRETATION)
-        .unwrap_or_else(|| "MONOCHROME2".to_string());
-    // NumberOfFrames (0028,0008) is IS, a SIGNED 32-bit decimal string
-    // (PS3.5 6.2 Table 6.2-1). Absent means one frame; a present "abc", "0"
-    // or negative value is a malformed file, not a silent single-frame decode.
-    let frames: u32 = match find_tag_str(data, (0x0028, 0x0008)) {
-        None => 1,
-        Some(text) => {
-            let trimmed = text.trim();
-            let parsed: i32 = trimmed.parse().map_err(|_| {
-                CodecError::InvalidMetadata(format!(
-                    "NumberOfFrames (0028,0008) is not an IS value: {trimmed:?}"
-                ))
-            })?;
-            if parsed <= 0 {
-                return Err(CodecError::InvalidMetadata(format!(
-                    "NumberOfFrames (0028,0008) is {parsed}; an IS frame count must be positive"
-                )));
-            }
-            u32::try_from(parsed).map_err(|_| {
-                CodecError::InvalidMetadata(format!(
-                    "NumberOfFrames (0028,0008) {parsed} does not fit a frame count"
-                ))
-            })?
-        }
-    };
-
-    Ok(DicomMeta {
-        rows,
-        columns,
-        samples_per_pixel,
-        bits_allocated,
-        bits_stored,
-        bits_stored_from_source: declared_bits_stored.is_some(),
-        photometric_interpretation,
-        planar_configuration: None,
-        pixel_representation: find_tag_u16(data, TAG_PIXEL_REPRESENTATION).unwrap_or(0),
-        frames,
-    })
+    super::jpegls::parse_meta_with_policy(data, policy)
 }
 
 fn extract_jpeg_pixel_data(data: &[u8]) -> Option<Vec<u8>> {
@@ -875,28 +850,6 @@ fn find_tag_bytes(data: &[u8], target: (u16, u16)) -> Option<Vec<u8>> {
         }
     }
     None
-}
-
-fn find_tag_u16(data: &[u8], tag: (u16, u16)) -> Option<u16> {
-    let bytes = find_tag_bytes(data, tag)?;
-    if bytes.len() >= 2 {
-        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-    } else if bytes.len() == 1 {
-        Some(bytes[0] as u16)
-    } else {
-        None
-    }
-}
-
-fn find_tag_str(data: &[u8], tag: (u16, u16)) -> Option<String> {
-    let bytes = find_tag_bytes(data, tag)?;
-    let s = String::from_utf8_lossy(&bytes);
-    let t = s.trim_end_matches([' ', '\0']);
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
-    }
 }
 
 fn dicom_start(data: &[u8]) -> Option<usize> {
@@ -1458,14 +1411,14 @@ mod tests {
             "declared in-range is asserted"
         );
 
-        // A declared BitsStored above BitsAllocated falls back to the container
-        // width and the flag is false.
-        let meta =
-            parse_jpeg_meta(&build_meta(1, 8, 20, None), BitWidthPolicy::Eight).expect("metadata");
-        assert_eq!(meta.bits_stored, 8, "clamped to BitsAllocated");
+        // A PRESENT BitsStored above BitsAllocated is refused, not silently
+        // clamped to the container width.
+        let err = parse_jpeg_meta(&build_meta(1, 8, 20, None), BitWidthPolicy::Eight)
+            .expect_err("out-of-range BitsStored is refused");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
         assert!(
-            !meta.bits_stored_from_source,
-            "a replaced value is a default, not an assertion"
+            err.to_string().contains("BitsStored"),
+            "the refusal names the attribute: {err}"
         );
 
         // The 16-bit container belongs to JPEG Lossless, not Baseline: under
@@ -1533,11 +1486,7 @@ mod tests {
         push_us(&mut out, TAG_BITS_ALLOCATED, bits_allocated);
         push_us(&mut out, TAG_BITS_STORED, bits_stored);
         if let Some(text) = frames {
-            out.extend_from_slice(&0x0028u16.to_le_bytes());
-            out.extend_from_slice(&0x0008u16.to_le_bytes());
-            out.extend_from_slice(b"IS");
-            out.extend_from_slice(&u16::try_from(text.len()).expect("fits").to_le_bytes());
-            out.extend_from_slice(text.as_bytes());
+            crate::codec::append_explicit_le_element(&mut out, (0x0028, 0x0008), text.as_bytes());
         }
         out
     }
@@ -1812,18 +1761,13 @@ mod tests {
         us_tag(&mut dicom, (0x0028, 0x0002), 1);
         us_tag(&mut dicom, (0x0028, 0x0100), 8);
         dicom.extend_from_slice(&0x0028u16.to_le_bytes());
-        dicom.extend_from_slice(&0x0008u16.to_le_bytes());
-        dicom.extend_from_slice(b"IS");
-        dicom.extend_from_slice(&1u16.to_le_bytes());
-        dicom.extend_from_slice(b"2");
-        dicom.push(b' ');
-        let pi = b"MONOCHROME2";
-        dicom.extend_from_slice(&0x0028u16.to_le_bytes());
         dicom.extend_from_slice(&0x0004u16.to_le_bytes());
         dicom.extend_from_slice(b"CS");
+        let pi = b"MONOCHROME2";
         dicom.extend_from_slice(&(pi.len() as u16).to_le_bytes());
         dicom.extend_from_slice(pi);
         dicom.push(b' ');
+        crate::codec::append_explicit_le_element(&mut dicom, (0x0028, 0x0008), b"2");
         dicom.extend_from_slice(&enc);
 
         let pixels = JpegBaselineCodec.decode(&dicom).unwrap();
@@ -2013,20 +1957,11 @@ mod tests {
         us(&mut d, (0x0028, 0x0002), 1);
         us(&mut d, (0x0028, 0x0100), 8);
         if frames > 1 {
-            d.extend_from_slice(&0x0028u16.to_le_bytes());
-            d.extend_from_slice(&0x0008u16.to_le_bytes());
-            d.extend_from_slice(b"IS");
-            let text = frames.to_string();
-            let len = if text.len().is_multiple_of(2) {
-                text.len()
-            } else {
-                text.len() + 1
-            };
-            d.extend_from_slice(&(len as u16).to_le_bytes());
-            d.extend_from_slice(text.as_bytes());
-            if !text.len().is_multiple_of(2) {
-                d.push(b' ');
-            }
+            crate::codec::append_explicit_le_element(
+                &mut d,
+                (0x0028, 0x0008),
+                frames.to_string().as_bytes(),
+            );
         }
         let pi = b"MONOCHROME2 ";
         d.extend_from_slice(&0x0028u16.to_le_bytes());
@@ -2076,17 +2011,29 @@ mod tests {
     }
 
     /// PS3.5 A.4: the FIRST Basic Offset Table entry must be 0 - the first
-    /// frame starts at the first Item. `.skip(1)` left bot[0] unchecked, so a
-    /// table opening at 5 passed and the first frame's real first fragment was
-    /// dropped before it was ever decoded.
+    /// frame starts at the first Item. A table opening at 5 fails the
+    /// membership test, but a table opening at the SECOND fragment's real
+    /// start (a later, legal boundary) would slip through a bare membership
+    /// check, so the first entry is tested for 0 explicitly.
     #[test]
     fn a_non_zero_first_offset_table_entry_is_refused() {
         let (rows, columns) = (8u16, 8u16);
         let frame0 = encode_frame(20, rows, columns);
         let frame1 = encode_frame(220, rows, columns);
         let second = (8 + frame0.len()) as u32;
-        let err = group_fragments_by_frame(vec![frame0, frame1], vec![5u32, second], 2)
-            .expect_err("a first offset that is not 0 is refused");
+        let err =
+            group_fragments_by_frame(vec![frame0.clone(), frame1.clone()], vec![5u32, second], 2)
+                .expect_err("a first offset that is not 0 is refused");
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "got {err:?}"
+        );
+
+        // The falsifier for the explicit check: a first entry equal to a LATER
+        // fragment start is a member of `starts`, so the membership loop alone
+        // would accept it. The explicit bot[0] == 0 check must refuse it.
+        let err = group_fragments_by_frame(vec![frame0, frame1], vec![second, second + 8], 2)
+            .expect_err("a first offset equal to a later Item start is refused");
         assert!(
             matches!(err, CodecError::NonConformantCodestream(_)),
             "got {err:?}"

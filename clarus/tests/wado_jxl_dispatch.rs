@@ -64,39 +64,30 @@ const CODECS: [(&str, &str, &[u8], u16, u16); 3] = [
 /// the reader one byte short at the next tag, and every attribute after it then
 /// reads as absent - which is indistinguishable from a genuinely missing
 /// attribute unless the fixture is built carefully.
-fn explicit_element(buf: &mut Vec<u8>, group: u16, element: u16, vr: &[u8; 2], value: &[u8]) {
+fn explicit_element(buf: &mut Vec<u8>, group: u16, element: u16, value: &[u8]) {
+    // The VR comes from the PS3.6 dictionary, never from a literal beside the
+    // tag: a wrong VR turns the element into something a strict reader cannot
+    // interpret.
+    let vr_str = clarus_adapters::codec::vr_dict::vr_for_tag(group, element);
+    let vr: [u8; 2] = vr_str.as_bytes().try_into().unwrap_or(*b"UN");
     buf.extend_from_slice(&group.to_le_bytes());
     buf.extend_from_slice(&element.to_le_bytes());
-    buf.extend_from_slice(vr);
+    buf.extend_from_slice(&vr);
     let mut padded = value.to_vec();
     if !padded.len().is_multiple_of(2) {
-        // PS3.5 6.2: the pad byte is a SPACE for a text VR and NUL otherwise.
-        let text = matches!(
-            *vr,
-            [b'A', b'E']
-                | [b'A', b'S']
-                | [b'C', b'S']
-                | [b'D', b'A']
-                | [b'D', b'S']
-                | [b'D', b'T']
-                | [b'I', b'S']
-                | [b'L', b'O']
-                | [b'L', b'T']
-                | [b'P', b'N']
-                | [b'S', b'H']
-                | [b'S', b'T']
-                | [b'T', b'M']
-                | [b'U', b'C']
-                | [b'U', b'R']
-                | [b'U', b'T']
-        );
-        padded.push(if text { b' ' } else { 0 });
+        // PS3.5 6.2: string VRs pad with SPACE except UI, which pads with NUL;
+        // the binary VRs pad with NUL. The shared pad helper plus the UI
+        // exception is the one rule, so a fixture cannot drift from the reader.
+        let pad = if vr == *b"UI" || !clarus_adapters::bit_depth::vr_pads_with_space(vr) {
+            0x00
+        } else {
+            b' '
+        };
+        padded.push(pad);
     }
-    // PS3.5 Table 7.1-1: OB/OW/SQ take the 12-byte long-form header (2-byte VR,
-    // 2 reserved bytes, 4-byte length); every other VR here takes the 8-byte
-    // short form (2-byte VR, 2-byte length).
-    let long_form = vr == b"OB" || vr == b"OW" || vr == b"SQ";
-    if long_form {
+    // PS3.5 Table 7.1-1 via the shared width-class table (OB/OW/SQ/UN/... take
+    // the 12-byte extended header; everything else the 8-byte short form).
+    if clarus_adapters::bit_depth::vr_uses_extended_header(vr) {
         buf.extend_from_slice(&[0, 0]);
         buf.extend_from_slice(&(padded.len() as u32).to_le_bytes());
     } else {
@@ -110,24 +101,164 @@ fn explicit_element(buf: &mut Vec<u8>, group: u16, element: u16, vr: &[u8; 2], v
 /// PS3.5 A.4: encapsulated Pixel Data has no length field value - the Item
 /// structure delimits it - so the four bytes after the VR/reserved are
 /// FFFFFFFF. A defined length here is a non-conformant encapsulation even
-/// though several readers tolerate it.
+/// though several readers tolerate it. The tag is found by walking the dataset
+/// element headers, never by raw byte search.
 fn has_undefined_length_pixel_data(data: &[u8]) -> bool {
-    let needle = [0xE0u8, 0x7F, 0x10, 0x00];
-    data.windows(4)
-        .position(|w| w == needle)
-        .and_then(|at| data.get(at + 8..at + 12))
+    let Some(at) = find_top_level_element(data, (0x7FE0, 0x0010)) else {
+        return false;
+    };
+    // PixelData is OB: VR(2) + reserved(2) + 4-byte length, so the length field
+    // sits 8 bytes after the tag.
+    data.get(at + 8..at + 12)
         .is_some_and(|len| len == [0xFF, 0xFF, 0xFF, 0xFF])
 }
 
-/// True when the dataset carries an element with this tag.
+/// Whether the File Meta Information group (0002) carries `tag`, matched at an
+/// ELEMENT boundary.
+///
+/// A raw byte search matched the four tag bytes inside a UID value and reported
+/// (0002,0016) present when no such element existed - the Version tag is only
+/// the tag at a group-0002 element header.
 fn has_tag(data: &[u8], tag: (u16, u16)) -> bool {
-    let needle = [
-        tag.0 as u8,
-        (tag.0 >> 8) as u8,
-        tag.1 as u8,
-        (tag.1 >> 8) as u8,
-    ];
-    data.windows(4).any(|w| w == needle)
+    let mut pos = if data.len() >= 132 && &data[128..132] == b"DICM" {
+        132
+    } else {
+        0
+    };
+    // PS3.10 7.1: the File Meta Information group is always Explicit VR LE.
+    while pos + 4 <= data.len() {
+        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        if g != 0x0002 {
+            return false; // the meta group ended without the tag
+        }
+        let e = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+        pos += 4;
+        let Some(vr) = data.get(pos..pos + 2) else {
+            return false;
+        };
+        let extended = clarus_adapters::bit_depth::vr_uses_extended_header([vr[0], vr[1]]);
+        pos += 2;
+        let len = if extended {
+            if pos + 6 > data.len() {
+                return false;
+            }
+            pos += 2;
+            let l = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
+            pos += 4;
+            l
+        } else {
+            if pos + 2 > data.len() {
+                return false;
+            }
+            let l = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+            pos += 2;
+            l
+        };
+        if (g, e) == tag {
+            return true;
+        }
+        pos += len;
+    }
+    false
+}
+
+/// The byte offset of the first TOP-LEVEL dataset element with `tag`, walking
+/// element headers (skipping the meta group and nested item/sequence streams)
+/// rather than searching raw bytes.
+fn find_top_level_element(data: &[u8], tag: (u16, u16)) -> Option<usize> {
+    let mut pos = if data.len() >= 132 && &data[128..132] == b"DICM" {
+        132
+    } else {
+        0
+    };
+    // Skip the meta group.
+    while pos + 4 <= data.len() {
+        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        if g != 0x0002 {
+            break;
+        }
+        pos += 4;
+        let vr = data.get(pos..pos + 2)?;
+        let extended = clarus_adapters::bit_depth::vr_uses_extended_header([vr[0], vr[1]]);
+        pos += 2;
+        if extended {
+            if pos + 6 > data.len() {
+                return None;
+            }
+            pos += 2;
+            let l = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
+            pos += 4 + l;
+        } else {
+            if pos + 2 > data.len() {
+                return None;
+            }
+            let l = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+            pos += 2 + l;
+        }
+    }
+    let mut depth = 0usize;
+    while pos + 4 <= data.len() {
+        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let e = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+        // PS3.5 7.5: group FFFE carries no VR - the four bytes after the tag
+        // are a length.
+        if g == 0xFFFE {
+            if pos + 8 > data.len() {
+                return None;
+            }
+            let len =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                    as usize;
+            match (e, len) {
+                (0xE000, 0xFFFF_FFFF) => {
+                    depth += 1;
+                    pos += 8;
+                }
+                (0xE000, _) => pos += 8 + len,
+                (0xE00D | 0xE0DD, _) => {
+                    depth = depth.saturating_sub(1);
+                    pos += 8;
+                }
+                _ => pos += 8,
+            }
+            continue;
+        }
+        pos += 4;
+        if depth == 0 && (g, e) == tag {
+            return Some(pos - 4);
+        }
+        let vr = data.get(pos..pos + 2)?;
+        let extended = clarus_adapters::bit_depth::vr_uses_extended_header([vr[0], vr[1]]);
+        pos += 2;
+        let len = if extended {
+            if pos + 6 > data.len() {
+                return None;
+            }
+            pos += 2;
+            let l = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
+            pos += 4;
+            l
+        } else {
+            if pos + 2 > data.len() {
+                return None;
+            }
+            let l = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+            pos += 2;
+            l
+        };
+        if len == 0xFFFF_FFFF {
+            depth += 1;
+            continue;
+        }
+        pos += len;
+        if !len.is_multiple_of(2) {
+            pos += 1;
+        }
+    }
+    None
 }
 
 /// One single-frame JPEG XL instance in encapsulated Pixel Data.
@@ -151,61 +282,37 @@ fn jxl_instance(ts: &str, rows: u16, columns: u16, codestream: &[u8]) -> Vec<u8>
     let meta: Vec<u8> = {
         let mut m = Vec::new();
         // (0002,0001) File Meta Information Version, OB, two bytes.
-        explicit_element(&mut m, 0x0002, 0x0001, b"OB", &[0x00, 0x01]);
-        explicit_element(
-            &mut m,
-            0x0002,
-            0x0002,
-            b"UI",
-            ENHANCED_CT_IMAGE_STORAGE.as_bytes(),
-        );
-        explicit_element(&mut m, 0x0002, 0x0003, b"UI", SOP.as_bytes());
+        explicit_element(&mut m, 0x0002, 0x0001, &[0x00, 0x01]);
+        explicit_element(&mut m, 0x0002, 0x0002, ENHANCED_CT_IMAGE_STORAGE.as_bytes());
+        explicit_element(&mut m, 0x0002, 0x0003, SOP.as_bytes());
         // UI values carry no explicit NUL here: `explicit_element` pads them.
-        explicit_element(&mut m, 0x0002, 0x0010, b"UI", ts.as_bytes());
-        explicit_element(
-            &mut m,
-            0x0002,
-            0x0012,
-            b"UI",
-            b"1.2.826.0.1.3680043.10.1234",
-        );
-        explicit_element(&mut m, 0x0002, 0x0013, b"SH", b"1");
+        explicit_element(&mut m, 0x0002, 0x0010, ts.as_bytes());
+        explicit_element(&mut m, 0x0002, 0x0012, b"1.2.826.0.1.3680043.10.1234");
+        explicit_element(&mut m, 0x0002, 0x0013, b"1");
         m
     };
-    explicit_element(
-        &mut d,
-        0x0002,
-        0x0000,
-        b"UL",
-        &(meta.len() as u32).to_le_bytes(),
-    );
+    explicit_element(&mut d, 0x0002, 0x0000, &(meta.len() as u32).to_le_bytes());
     d.extend_from_slice(&meta);
-    explicit_element(
-        &mut d,
-        0x0008,
-        0x0016,
-        b"UI",
-        ENHANCED_CT_IMAGE_STORAGE.as_bytes(),
-    );
-    explicit_element(&mut d, 0x0008, 0x0018, b"UI", SOP.as_bytes());
+    explicit_element(&mut d, 0x0008, 0x0016, ENHANCED_CT_IMAGE_STORAGE.as_bytes());
+    explicit_element(&mut d, 0x0008, 0x0018, SOP.as_bytes());
     // PS3.5 7.1: the Data Set is ordered by ascending tag. An out-of-order
     // element is not a syntax error the reader can recover from - it has no
     // length to skip past the element it did not expect - so the walk would end
     // there and the required tags after it read as absent.
-    explicit_element(&mut d, 0x0008, 0x0060, b"CS", b"CT");
-    explicit_element(&mut d, 0x0010, 0x0010, b"PN", b"JXL^DISPATCH ");
-    explicit_element(&mut d, 0x0010, 0x0020, b"LO", b"JXLDISPATCH01");
-    explicit_element(&mut d, 0x0020, 0x000D, b"UI", STUDY.as_bytes());
-    explicit_element(&mut d, 0x0020, 0x000E, b"UI", SERIES.as_bytes());
-    explicit_element(&mut d, 0x0028, 0x0002, b"US", &1u16.to_le_bytes());
-    explicit_element(&mut d, 0x0028, 0x0004, b"CS", b"MONOCHROME2 ");
-    explicit_element(&mut d, 0x0028, 0x0008, b"IS", b"1 ");
-    explicit_element(&mut d, 0x0028, 0x0010, b"US", &rows.to_le_bytes());
-    explicit_element(&mut d, 0x0028, 0x0011, b"US", &columns.to_le_bytes());
-    explicit_element(&mut d, 0x0028, 0x0100, b"US", &8u16.to_le_bytes());
-    explicit_element(&mut d, 0x0028, 0x0101, b"US", &8u16.to_le_bytes());
-    explicit_element(&mut d, 0x0028, 0x0102, b"US", &7u16.to_le_bytes());
-    explicit_element(&mut d, 0x0028, 0x0103, b"US", &0u16.to_le_bytes());
+    explicit_element(&mut d, 0x0008, 0x0060, b"CT");
+    explicit_element(&mut d, 0x0010, 0x0010, b"JXL^DISPATCH ");
+    explicit_element(&mut d, 0x0010, 0x0020, b"JXLDISPATCH01");
+    explicit_element(&mut d, 0x0020, 0x000D, STUDY.as_bytes());
+    explicit_element(&mut d, 0x0020, 0x000E, SERIES.as_bytes());
+    explicit_element(&mut d, 0x0028, 0x0002, &1u16.to_le_bytes());
+    explicit_element(&mut d, 0x0028, 0x0004, b"MONOCHROME2 ");
+    explicit_element(&mut d, 0x0028, 0x0008, b"1 ");
+    explicit_element(&mut d, 0x0028, 0x0010, &rows.to_le_bytes());
+    explicit_element(&mut d, 0x0028, 0x0011, &columns.to_le_bytes());
+    explicit_element(&mut d, 0x0028, 0x0100, &8u16.to_le_bytes());
+    explicit_element(&mut d, 0x0028, 0x0101, &8u16.to_le_bytes());
+    explicit_element(&mut d, 0x0028, 0x0102, &7u16.to_le_bytes());
+    explicit_element(&mut d, 0x0028, 0x0103, &0u16.to_le_bytes());
 
     // (7FE0,0010) OB, UNDEFINED length (FFFFFFFF) - PS3.5 A.4 requires it for
     // encapsulated Pixel Data. The Item structure is otherwise the same: an
@@ -463,6 +570,17 @@ fn decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
         let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
         pos += line_end + 2;
         if size == 0 {
+            // RFC 9112 7.1.2: the zero-size chunk ends the message and is
+            // followed by a trailer (optional header lines) terminated by an
+            // EMPTY line. Consume it so the returned body stops at the real end;
+            // a message that closes before the blank line is truncated.
+            loop {
+                let term = find(&data[pos..], b"\r\n")?;
+                pos += term + 2;
+                if term == 0 {
+                    break;
+                }
+            }
             break;
         }
         out.extend_from_slice(data.get(pos..pos + size)?);

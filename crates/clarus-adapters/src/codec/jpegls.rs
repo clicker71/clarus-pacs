@@ -208,7 +208,7 @@ fn jpegls_decode_component(
 /// PixelData sequence.
 fn jpegls_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, CodecError> {
     let meta = parse_jpegls_meta(dicom_bytes)?;
-    let fragments = extract_encapsulated_fragments(dicom_bytes)?;
+    let fragments = extract_encapsulated_fragments(dicom_bytes, usize::MAX)?;
 
     if fragments.is_empty() {
         return Err(CodecError::DecodeFailed(
@@ -517,7 +517,16 @@ pub(crate) fn extract_basic_offset_table(data: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-pub(crate) fn extract_encapsulated_fragments(data: &[u8]) -> Result<Vec<Vec<u8>>, CodecError> {
+/// Extract all data fragments from an encapsulated PixelData element.
+///
+/// `max_fragment_bytes` bounds one fragment BEFORE its payload is copied into
+/// an owned `Vec`: the copy is where the memory is committed, so a caller that
+/// caps fragments (the JPEG XL codec's per-fragment budget) must be able to
+/// refuse without ever holding the bytes. Callers with no cap pass `usize::MAX`.
+pub(crate) fn extract_encapsulated_fragments(
+    data: &[u8],
+    max_fragment_bytes: usize,
+) -> Result<Vec<Vec<u8>>, CodecError> {
     let pix_pos = find_tag_position(data, TAG_PIXEL_DATA)
         .ok_or_else(|| CodecError::DecodeFailed("PixelData (7FE0,0010) not found".into()))?;
 
@@ -627,6 +636,15 @@ pub(crate) fn extract_encapsulated_fragments(data: &[u8]) -> Result<Vec<Vec<u8>>
                     return Err(CodecError::DecodeFailed(
                         "JPEG-LS: fragment extends past data".into(),
                     ));
+                }
+                // Refuse an over-budget fragment BEFORE `to_vec` commits the
+                // payload: the copy is the allocation, so the cap must sit
+                // ahead of it rather than in the caller's post-copy loop.
+                if item_len > max_fragment_bytes {
+                    return Err(CodecError::ResourceLimit(format!(
+                        "encapsulated fragment is {item_len} bytes, above the \
+                         {max_fragment_bytes}-byte per-fragment limit"
+                    )));
                 }
                 fragments.push(data[pos..pos + item_len].to_vec());
                 pos += item_len;
@@ -778,7 +796,7 @@ pub(crate) fn parse_meta_with_policy(
     // makes PhotometricInterpretation Type 1, so a zero-length element is a
     // malformed file rather than a request for the default.
     let photometric_interpretation: String =
-        match find_tag_str(data, TAG_PHOTOMETRIC_INTERPRETATION) {
+        match find_tag_str(data, TAG_PHOTOMETRIC_INTERPRETATION)? {
             None => "MONOCHROME2".to_string(),
             Some(text) if text.trim().is_empty() => {
                 return Err(CodecError::InvalidMetadata(
@@ -793,7 +811,7 @@ pub(crate) fn parse_meta_with_policy(
     // into a single-frame image with no complaint, and this helper is shared by
     // the JPEG-LS, JPEG 2000 and JPEG XL decoders, so the same silence reached
     // three codecs.
-    let frames: u32 = match find_tag_str(data, TAG_NUMBER_OF_FRAMES) {
+    let frames: u32 = match find_tag_str(data, TAG_NUMBER_OF_FRAMES)? {
         None => 1,
         Some(text) => {
             let trimmed = text.trim().trim_end_matches('\0').trim();
@@ -1008,9 +1026,6 @@ pub(crate) fn find_tag_us_checked(
     let Some((bytes, vr)) = find_tag_bytes_with_vr(data, target)? else {
         return Ok(None);
     };
-    let Some(bytes) = bytes else {
-        return Ok(None);
-    };
     // PS3.5 Table 6.2-1: US is a short-form VR, so `vr` is the two VR bytes.
     if &vr != b"US" {
         return Err(CodecError::InvalidMetadata(format!(
@@ -1032,7 +1047,7 @@ pub(crate) fn find_tag_us_checked(
 }
 
 /// An element's raw value together with its VR.
-type TagValueAndVr = (Option<Vec<u8>>, [u8; 2]);
+type TagValueAndVr = (Vec<u8>, [u8; 2]);
 
 /// [`find_tag_bytes`] with the element's VR alongside the value.
 fn find_tag_bytes_with_vr(
@@ -1057,17 +1072,21 @@ fn find_tag_bytes_with_vr(
         }
     }
 
-    // PS3.5 6.2.2: the Value of an UNVR element whose Length is undefined
-    // "shall be encoded as a Sequence of Items" using IMPLICIT VR Little
-    // Endian - the encoding inside is not Explicit VR, because the receiver has
-    // no VR to read. Walking such a value with the Explicit VR header rules read
-    // the 4-byte implicit length as a VR and a 2-byte length, so the walk left
-    // the element in the wrong place and an attribute after it (Rows) read as
+    // PS3.5 6.2.2: the Value of a UN element whose Length is undefined "shall
+    // be encoded as a Sequence of Items" using IMPLICIT VR Little Endian - the
+    // encoding inside is not Explicit VR, because the receiver has no VR to
+    // read. Walking such a value with the Explicit VR header rules read the
+    // 4-byte implicit length as a VR and a 2-byte length, so the walk left the
+    // element in the wrong place and an attribute after it (Rows) read as
     // absent.
     //
-    // `implicit_depth` counts how many enclosing undefined-length UN values are
-    // open; while it is non-zero, elements are read with the implicit header.
-    let mut implicit_depth: usize = 0;
+    // Each undefined-length UN records the dataset depth it OPENED at; while one
+    // or more are open, elements are read with the implicit header. A bare
+    // counter that only decremented at depth 0 left a NESTED UN's implicit
+    // region open one level too long: closing the inner UN returns depth to 1
+    // (not 0), so the counter stayed at 2 and the elements between the inner
+    // and outer UN were read as implicit when they were explicit again.
+    let mut un_open_depths: Vec<usize> = Vec::new();
     let mut depth: usize = 0;
     while pos + 4 <= end {
         let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
@@ -1096,10 +1115,11 @@ fn find_tag_bytes_with_vr(
                 (0xE000, _) => pos = pos.saturating_add(8).saturating_add(len),
                 (0xE00D | 0xE0DD, _) => {
                     depth = depth.saturating_sub(1);
-                    // Closing an item or a sequence may also close the
-                    // undefined-length UN that held it.
-                    if depth == 0 {
-                        implicit_depth = implicit_depth.saturating_sub(1);
+                    // A closing delimiter returns `depth` to the value it had
+                    // when the matching undefined-length UN opened, so that
+                    // UN's implicit region ends here.
+                    if un_open_depths.last() == Some(&depth) {
+                        un_open_depths.pop();
                     }
                     pos += 8;
                 }
@@ -1108,7 +1128,7 @@ fn find_tag_bytes_with_vr(
             continue;
         }
 
-        if implicit_depth > 0 {
+        if !un_open_depths.is_empty() {
             // Implicit VR Little Endian (PS3.5 7.1.2): tag, then a 4-byte
             // length. There is no VR field to read.
             if pos + 8 > end {
@@ -1132,7 +1152,7 @@ fn find_tag_bytes_with_vr(
                         "({g:04X},{e:04X}) value runs past the end of the dataset"
                     ))
                 })?;
-                return Ok(Some((Some(bytes.to_vec()), *b"US")));
+                return Ok(Some((bytes.to_vec(), *b"US")));
             }
             pos = pos.saturating_add(len);
             if !len.is_multiple_of(2) {
@@ -1152,7 +1172,7 @@ fn find_tag_bytes_with_vr(
 
         if depth == 0 && (g, e) == target {
             if value.len == super::vr_widths::UNDEFINED_LENGTH {
-                return Ok(Some((Some(Vec::new()), vr)));
+                return Ok(Some((Vec::new(), vr)));
             }
             let bytes = data
                 .get(value.start..value.start + value.len)
@@ -1161,16 +1181,17 @@ fn find_tag_bytes_with_vr(
                         "({g:04X},{e:04X}) value runs past the end of the dataset"
                     ))
                 })?;
-            return Ok(Some((Some(bytes.to_vec()), vr)));
+            return Ok(Some((bytes.to_vec(), vr)));
         }
 
         if value.len == super::vr_widths::UNDEFINED_LENGTH {
             pos = pos.saturating_add(value.header_len);
-            depth += 1;
-            // An undefined-length UN switches the nested encoding to implicit.
+            // An undefined-length UN switches the nested encoding to implicit;
+            // record the depth it opens at so the matching close ends it.
             if &vr == b"UN" {
-                implicit_depth += 1;
+                un_open_depths.push(depth);
             }
+            depth += 1;
         } else {
             pos = pos
                 .saturating_add(value.header_len)
@@ -1184,92 +1205,23 @@ fn find_tag_bytes_with_vr(
     Ok(None)
 }
 
-fn find_tag_str(data: &[u8], target: (u16, u16)) -> Option<String> {
-    find_tag_bytes(data, target).map(|bytes| {
+/// Read a text element by tag through the CHECKED walker.
+///
+/// This shares [`find_tag_bytes_with_vr`] so the text lookups for
+/// PhotometricInterpretation and NumberOfFrames traverse implicit VR inside an
+/// undefined-length UN exactly like the US lookups do - the two walkers drifted
+/// apart and a text attribute after an undefined-length UN read as absent.
+/// `Ok(None)` is the ABSENT case only; a malformed or truncated header is an
+/// `Err`, never "absent".
+fn find_tag_str(data: &[u8], target: (u16, u16)) -> Result<Option<String>, CodecError> {
+    let Some((bytes, _vr)) = find_tag_bytes_with_vr(data, target)? else {
+        return Ok(None);
+    };
+    Ok(Some(
         String::from_utf8_lossy(&bytes)
             .trim_end_matches([' ', '\0'])
-            .to_string()
-    })
-}
-
-fn find_tag_bytes(data: &[u8], target: (u16, u16)) -> Option<Vec<u8>> {
-    let mut pos = dicom_start(data)?;
-    let end = data.len();
-
-    // Skip meta-header (group 0002)
-    while pos + 4 <= end {
-        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
-        if g != 0x0002 {
-            break;
-        }
-        pos += 4;
-        if !skip_explicit(data, &mut pos) {
-            return None;
-        }
-    }
-
-    // Walk dataset. PS3.5 7.1: the attributes this function serves are
-    // TOP-LEVEL, and an Icon Image Sequence (PS3.3 C.7.6.1.1.5) carries its
-    // own copy of them, so the walk must not enter the item stream.
-    let mut depth: usize = 0;
-    while pos + 4 <= end {
-        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
-        let e = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
-
-        // PS3.5 7.5: group FFFE carries no VR, so the four bytes after the tag
-        // are a length.
-        if g == 0xFFFE {
-            if pos + 8 > end {
-                return None;
-            }
-            let len =
-                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-                    as usize;
-            match (e, len) {
-                (0xE000, 0xFFFF_FFFF) => {
-                    depth += 1;
-                    pos += 8;
-                }
-                (0xE000, _) => pos = pos.saturating_add(8).saturating_add(len),
-                (0xE00D | 0xE0DD, _) => {
-                    depth = depth.saturating_sub(1);
-                    pos += 8;
-                }
-                _ => pos += 8,
-            }
-            continue;
-        }
-
-        pos += 4;
-
-        if depth == 0 && (g, e) == target {
-            // PS3.5 6.2 Table 6.2-1 via `vr_widths`.
-            let value = super::vr_widths::explicit_value(data, pos, false)?;
-            if value.len == super::vr_widths::UNDEFINED_LENGTH {
-                return Some(Vec::new()); // encapsulated: not a value to return
-            }
-            return data
-                .get(value.start..value.start + value.len)
-                .map(<[u8]>::to_vec);
-        }
-
-        // PS3.5 7.1.2 with 6.2 Table 6.2-1: the width class decides the
-        // header shape, and an undefined length is not a length to step over.
-        let value = super::vr_widths::explicit_value(data, pos, false)?;
-        if value.len == super::vr_widths::UNDEFINED_LENGTH {
-            pos = pos.saturating_add(value.header_len);
-            depth += 1;
-        } else {
-            pos = pos
-                .saturating_add(value.header_len)
-                .saturating_add(value.len);
-            if !value.len.is_multiple_of(2) {
-                pos = pos.saturating_add(1); // PS3.5 7.1 pad byte
-            }
-        }
-    }
-
-    None
+            .to_string(),
+    ))
 }
 
 // ===========================================================================
@@ -1414,7 +1366,7 @@ mod tests {
         out.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
         out.extend_from_slice(&0u32.to_le_bytes());
 
-        let fragments = extract_encapsulated_fragments(&out).expect("fragments");
+        let fragments = extract_encapsulated_fragments(&out, usize::MAX).expect("fragments");
         assert_eq!(fragments.len(), 1, "BOT must not become a fragment");
         assert_eq!(fragments[0], frag.to_vec());
     }
@@ -1458,7 +1410,7 @@ mod tests {
         out.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
         out.extend_from_slice(&0u32.to_le_bytes());
 
-        let fragments = extract_encapsulated_fragments(&out).expect("fragments");
+        let fragments = extract_encapsulated_fragments(&out, usize::MAX).expect("fragments");
         assert_eq!(fragments.len(), 2, "the table is not a fragment");
         assert_eq!(fragments[0], frame0.to_vec());
         assert_eq!(fragments[1], frame1.to_vec());
@@ -2177,9 +2129,10 @@ mod tests {
         // Step 2: EVRLE -> 4.80 on the CURRENT encoder (T87).
         let out = crate::transcode::transcode_dicom(&evrle, TS_JPEGLS_LOSSLESS, &registry)
             .expect("transcode EVRLE -> 4.80 failed");
-        let fragments = extract_encapsulated_fragments(&out).expect("no fragments");
+        let fragments = extract_encapsulated_fragments(&out, usize::MAX).expect("no fragments");
         assert!(!fragments.is_empty());
-        let stored_frag = extract_encapsulated_fragments(&original).expect("stored fragments");
+        let stored_frag =
+            extract_encapsulated_fragments(&original, usize::MAX).expect("stored fragments");
         assert_ne!(
             fragments[0], stored_frag[0],
             "fresh 4.80 fragment must differ from the stored LegacyGo fragment"
@@ -2472,6 +2425,7 @@ mod tests {
         // NumberOfFrames (0028,0008) preserved.
         assert_eq!(
             find_tag_str(&jls, TAG_NUMBER_OF_FRAMES)
+                .expect("text value")
                 .as_deref()
                 .map(|s| s.trim()),
             Some("3"),
@@ -2479,7 +2433,8 @@ mod tests {
         );
 
         // One fragment per frame.
-        let fragments = extract_encapsulated_fragments(&jls).expect("encapsulated fragments");
+        let fragments =
+            extract_encapsulated_fragments(&jls, usize::MAX).expect("encapsulated fragments");
         assert_eq!(fragments.len(), 3, "3 frames -> 3 fragments");
 
         // BOT present with one offset per frame, pointing at each frame's
@@ -2554,6 +2509,7 @@ mod tests {
             .expect("RGB -> 4.80 must succeed");
         assert_eq!(
             find_tag_str(&jls, TAG_PHOTOMETRIC_INTERPRETATION)
+                .expect("text value")
                 .as_deref()
                 .map(|s| s.trim()),
             Some("RGB")
@@ -2586,6 +2542,7 @@ mod tests {
             .expect("patch PI");
         assert_eq!(
             find_tag_str(&tagged, TAG_PHOTOMETRIC_INTERPRETATION)
+                .expect("text value")
                 .as_deref()
                 .map(|s| s.trim()),
             Some("YBR_FULL_422")
@@ -2603,6 +2560,7 @@ mod tests {
             .expect("YBR-tagged baseline -> 4.80 must succeed");
         assert_eq!(
             find_tag_str(&jls, TAG_PHOTOMETRIC_INTERPRETATION)
+                .expect("text value")
                 .as_deref()
                 .map(|s| s.trim()),
             Some("RGB"),
@@ -2800,7 +2758,7 @@ mod tests {
         data.extend_from_slice(&(frag.len() as u32).to_le_bytes());
         data.extend_from_slice(&frag);
 
-        let err = extract_encapsulated_fragments(&data)
+        let err = extract_encapsulated_fragments(&data, usize::MAX)
             .expect_err("the value is not closed by a delimiter");
         let CodecError::DecodeFailed(msg) = err else {
             panic!("expected DecodeFailed");

@@ -3379,6 +3379,29 @@ fn serve_frame_list(
         }
     }
 
+    // Deterministic decode limits are decided BEFORE the 200 head is written, so
+    // a codec refusal (the per-frame megapixel budget) is a 413 with no
+    // multipart body behind it. The list is all-or-none (PS3.18 10.4.3.1) and a
+    // refusal discovered mid-body can only abort a 200 that has already
+    // announced the frame list. The single-frame path resolves the target
+    // inside `frame_part_body`; mirroring just the budget gate here keeps the
+    // list honest without duplicating the transcode itself.
+    #[cfg(feature = "transcode")]
+    if crate::handlers::wado_pure::resolve_target_ts(&wado_query(ctx), ctx.accept())
+        == Some(crate::handlers::wado_pure::EVRLE_TS.to_string())
+        && oref.transfer_syntax != crate::handlers::wado_pure::EVRLE_TS
+        && let Ok(head) = read_cas_head(
+            ctx.state,
+            &oref.sha256,
+            oref.storage_tier,
+            ctx.state.config.max_part_header,
+        )
+        && let Some(pm) = crate::handlers::wado_pure::FramePixelModule::from_head(&head)
+        && let Err(e) = pm.check_budget(ctx.state.config.transcode.max_megapixels)
+    {
+        return wado_err_response(ctx, e);
+    }
+
     // A per-response boundary: the single-part constant is fine for one part,
     // but two concurrent list responses must not share a delimiter.
     let boundary = clarus_adapters::boundary_id();

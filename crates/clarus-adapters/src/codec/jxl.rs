@@ -22,7 +22,9 @@
 
 #![forbid(unsafe_code)]
 
-use jxl_oxide::{AllocTracker, JxlImage};
+use std::borrow::Cow;
+
+use jxl_oxide::{AllocTracker, JpegReconstructionStatus, JxlImage};
 
 use super::{CodecError, DecodedPixels, DicomCodec, DicomMeta, ts_uid};
 
@@ -52,21 +54,113 @@ const JXL_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Budget for ONE compressed fragment, in bytes (64 MiB).
 ///
-/// `JXL_READ_ALLOC_LIMIT_BYTES` bounds the buffers jxl-oxide opens through its
-/// allocation tracker, but the auxiliary metadata boxes do NOT go through that
-/// tracker: a box may carry brotli-compressed XML/Exif, and jxl-oxide decodes it
-/// with a plain `DecompressorWriter<Vec<u8>>` (`aux_box.rs:72`) that has no
-/// output cap. A few kilobytes of brotli can therefore expand into hundreds of
-/// megabytes while the geometric budgets above are still untouched, because the
-/// expansion happens inside `read()` and is not output the decoder allocates on
-/// its own behalf.
-///
-/// Bounding the COMPRESSED input is the only place the bound can be placed
-/// without patching the dependency: no fragment this server accepts at 64 MiB
-/// can expand past the 1 GiB output budget by a factor the process cannot
-/// survive, and a real JPEG XL frame of clinical size is far under it (a
-/// 4096 x 4096 16-bit RGB frame compresses to a few MB).
+/// The auxiliary metadata boxes are stripped by `strip_jxl_aux_boxes` before
+/// `read()` is ever called, so the brotli expansion they could carry never
+/// reaches jxl-oxide's untracked `DecompressorWriter<Vec<u8>>` (`aux_box.rs`).
+/// This cap is the second line of defence: it bounds what one fragment may
+/// claim to be, so no input this server accepts can hide an expansion the
+/// process cannot survive. A real JPEG XL frame of clinical size is far under
+/// it (a 4096 x 4096 16-bit RGB frame compresses to a few MB).
 const JXL_MAX_FRAGMENT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The container box types the strip pass drops before `read()`.
+///
+/// `brob` (ISO/IEC 18181-2 Brotli-compressed box) is the box type whose
+/// payload feeds jxl-oxide's brotli decompressor: `AuxBoxList::handle_event`
+/// (`aux_box.rs`) calls `ensure_brotli()` - a `DecompressorWriter<Vec<u8>>`
+/// with a 4096-byte buffer and NO output cap - for every `AuxBoxStart` whose
+/// `brotli_compressed` flag is set, and that flag is set only for the inner
+/// type of a `brob` box (`container/parse.rs`). Stripping `brob` therefore
+/// removes the unbounded expansion vector regardless of the inner type.
+///
+/// `Exif` and `xml ` are the two metadata types jxl-oxide reads back
+/// (`first_exif`/`first_xml`, `aux_box.rs`), whether raw or brotli-wrapped.
+/// Pixel decode never consults them, so their raw forms are dropped too -
+/// which keeps the walk from having to special-case the wrapper.
+fn is_jxl_aux_box_type(ty: [u8; 4]) -> bool {
+    ty == *b"brob" || ty == *b"Exif" || ty == *b"xml "
+}
+
+/// Strip the auxiliary metadata boxes from a JPEG XL container.
+///
+/// Pixel decode never reads Exif/XMP, but jxl-oxide decompresses them during
+/// `read()` with no output bound. A container whose `brob`/Exif/`xml ` box
+/// expands far past the compressed input would therefore exhaust memory before
+/// the geometry checks run. Dropping those boxes here leaves the codestream
+/// (`jxlc`/`jxlp`), the JPEG reconstruction data (`jbrd`), `ftyp` and every
+/// unknown box untouched.
+///
+/// A bare codestream (signature `ff 0a`) has no boxes and is returned as-is.
+fn strip_jxl_aux_boxes(fragment: &[u8]) -> Cow<'_, [u8]> {
+    // ISO/IEC 18181-2 container signature: a 12-byte "JXL " signature box.
+    const CONTAINER_SIG: [u8; 12] = *b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a";
+    if fragment.len() < CONTAINER_SIG.len() || fragment[..CONTAINER_SIG.len()] != CONTAINER_SIG {
+        return Cow::Borrowed(fragment);
+    }
+
+    let mut kept: Option<Vec<u8>> = None;
+    let mut pos = CONTAINER_SIG.len();
+    while pos + 8 <= fragment.len() {
+        let header = &fragment[pos..];
+        // Box header: 4-byte big-endian length, then 4-byte type.
+        let len32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let ty = [header[4], header[5], header[6], header[7]];
+        let (header_len, payload_len) = match len32 {
+            // length 0: the box runs to the end of the container.
+            0 => (8usize, fragment.len() - pos - 8),
+            // length 1: the next 8 bytes hold a 64-bit big-endian length.
+            1 => {
+                if pos + 16 > fragment.len() {
+                    break;
+                }
+                let len64 = u64::from_be_bytes([
+                    header[8], header[9], header[10], header[11], header[12], header[13],
+                    header[14], header[15],
+                ]);
+                if len64 < 16 {
+                    break;
+                }
+                (16usize, (len64 - 16) as usize)
+            }
+            // 2..=7 is smaller than the header itself: malformed, keep the
+            // rest verbatim and let `read()` refuse it.
+            n if n < 8 => break,
+            n => (8usize, (n - 8) as usize),
+        };
+        // A declared size past the fragment is a truncated box: the walk stops
+        // at EOF and keeps (or drops) the bytes that are actually present.
+        let declared = header_len as u64 + payload_len as u64;
+        let remaining = (fragment.len() - pos) as u64;
+        let end = (pos as u64 + declared.min(remaining)) as usize;
+
+        if is_jxl_aux_box_type(ty) {
+            // First stripped box: materialise everything kept so far. The aux
+            // box itself (pos..end) is dropped by copying nothing.
+            kept.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(fragment.len());
+                v.extend_from_slice(&fragment[..pos]);
+                v
+            });
+        } else if let Some(kept) = kept.as_mut() {
+            kept.extend_from_slice(&fragment[pos..end]);
+        }
+        pos = end;
+        if pos >= fragment.len() {
+            break;
+        }
+    }
+
+    match kept {
+        Some(mut kept) => {
+            // A trailing partial box header is kept verbatim.
+            if pos < fragment.len() {
+                kept.extend_from_slice(&fragment[pos..]);
+            }
+            Cow::Owned(kept)
+        }
+        None => Cow::Borrowed(fragment),
+    }
+}
 
 /// Decode an encapsulated DICOM object whose fragments are JPEG XL codestreams.
 ///
@@ -79,7 +173,8 @@ const JXL_MAX_FRAGMENT_BYTES: usize = 64 * 1024 * 1024;
 /// codestreams.)
 fn decode_jxl_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, CodecError> {
     let meta = super::jpegls::parse_jpegls_meta(dicom_bytes)?;
-    let fragments = super::jpegls::extract_encapsulated_fragments(dicom_bytes)?;
+    let fragments =
+        super::jpegls::extract_encapsulated_fragments(dicom_bytes, JXL_MAX_FRAGMENT_BYTES)?;
     let frames = meta.frames.max(1) as usize;
 
     // PS3.5 A.4.12: one Fragment per Frame. The fragment count IS the frame
@@ -106,6 +201,19 @@ fn decode_jxl_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
                 .into(),
         ));
     }
+    // D3: a signed 8-bit monochrome codestream would be handed to the unsigned
+    // 8-bit writer (`frame_bps == 1` branch below), which drops the sign with
+    // no error. There is no signed 8-bit writer and adding one is out of scope,
+    // so the case is refused here - at the metadata check, before the writer
+    // branch - instead of being decoded unsigned.
+    if signed && meta.bits_allocated <= 8 {
+        return Err(CodecError::NonConformantCodestream(
+            "JXL: signed 8-bit samples (Pixel Representation 1, Bits Allocated 8) are not \
+             supported; the decoder's unsigned 8-bit writer cannot represent the sign \
+             (PS3.5 8.2.15-1)"
+                .into(),
+        ));
+    }
     let pixels = rows
         .checked_mul(columns)
         .ok_or_else(|| CodecError::DecodeFailed("JXL dimensions overflow".into()))?;
@@ -125,26 +233,20 @@ fn decode_jxl_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
     let mut planes: Vec<Vec<u8>> = (0..spp).map(|_| Vec::new()).collect();
 
     for (frame, fragment) in fragments.iter().enumerate() {
-        // The auxiliary-box expansion is not allocation-tracked (see
-        // `JXL_MAX_FRAGMENT_BYTES`), so the compressed size is bounded before it
-        // is handed to the parser that would expand it.
-        if fragment.len() > JXL_MAX_FRAGMENT_BYTES {
-            // ResourceLimit, not a conformance refusal: the file may well be
-            // conformant and merely enormous.
-            return Err(CodecError::ResourceLimit(format!(
-                "JXL frame {frame}: fragment is {} bytes, above the {JXL_MAX_FRAGMENT_BYTES}-byte \
-                 per-fragment limit",
-                fragment.len()
-            )));
-        }
+        // The fragment cap (`JXL_MAX_FRAGMENT_BYTES`) was already applied by
+        // `extract_encapsulated_fragments` BEFORE each payload was copied, so a
+        // fragment that reaches this loop is within budget. The auxiliary
+        // metadata boxes are stripped before `read()` so their brotli
+        // expansion never reaches jxl-oxide's untracked decompressor.
         // The header parse allocates for whatever size the codestream declares,
         // so the budget is applied to the BUILDER: `read` checks its allocation
         // tracker on every buffer it opens and fails once the cap is spent. The
         // output size itself is already bounded by the Rows/Columns check; only
         // this transient needs a bound of its own.
+        let stripped = strip_jxl_aux_boxes(fragment);
         let image = JxlImage::builder()
             .alloc_tracker(AllocTracker::with_limit(JXL_READ_ALLOC_LIMIT_BYTES))
-            .read(fragment.as_slice())
+            .read(stripped.as_ref())
             .map_err(|e| CodecError::DecodeFailed(format!("jxl parse: {e}")))?;
 
         // PS3.5 A.4.12: "each Frame shall be encoded separately as a single
@@ -173,6 +275,24 @@ fn decode_jxl_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
             )));
         }
 
+        // PS3.5 8.2.15: the .111 syntax (JPEG XL JPEG Recompression) carries
+        // JPEG reconstruction data so the ORIGINAL JPEG bytes are recoverable.
+        // Rendering pixels works without it, so a .111 object whose
+        // reconstruction data is absent or invalid used to decode silently as
+        // though it were .112 - the UID promises the data exists, so an object
+        // that cannot deliver it is non-conformant. The pixel decode itself is
+        // unchanged; only the UID's contract is enforced.
+        if uid == ts_uid::JXL_JPEG_RECOMPRESSION {
+            let status = image.jpeg_reconstruction_status();
+            if status != JpegReconstructionStatus::Available {
+                return Err(CodecError::NonConformantCodestream(format!(
+                    "JXL frame {frame}: JPEG Recompression (.111) codestream has JPEG \
+                     reconstruction status {status:?}; PS3.5 8.2.15 requires recoverable \
+                     JPEG data"
+                )));
+            }
+        }
+
         // PS3.5 8.2.15: the Pixel Data attributes (Rows, Columns) "shall
         // contain Values that are consistent with the characteristics of the
         // compressed data stream". Checking the codestream's own size against
@@ -180,36 +300,6 @@ fn decode_jxl_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
         // authoritative, so the values returned below cannot be a truncated
         // reading of a larger codestream.
         super::verify_codestream_dims(image.width(), image.height(), meta.columns, meta.rows)?;
-
-        // The dimensions are now known to agree with the DICOM metadata, so the
-        // per-frame output size is bounded by the u16 Rows/Columns and the
-        // reserve is safe to make. Checked against an explicit budget anyway:
-        // the reserve is `pixels * spp * bytes` for EVERY frame, so a legitimate
-        // 65535x65535 8-bit RGB study would still be 12 GiB of output, and an
-        // allocation that large is a refusal rather than a decode.
-        let frame_bytes = pixels
-            .checked_mul(spp)
-            .and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| CodecError::DecodeFailed("JXL output size overflow".into()))?;
-        let total_bytes = frame_bytes
-            .checked_mul(frames)
-            .ok_or_else(|| CodecError::DecodeFailed("JXL output size overflow".into()))?;
-        if total_bytes > JXL_OUTPUT_LIMIT_BYTES {
-            // ResourceLimit, not NonConformantCodestream: a 513 x 1024 x 1024
-            // study is a perfectly conformant DICOM object, and calling it
-            // non-conformant tells the operator to re-encode a file that is not
-            // broken. The caller answers a resource limit with 413 and a
-            // conformance refusal with 406, so the class decides the status.
-            return Err(CodecError::ResourceLimit(format!(
-                "JXL: {columns}x{rows}x{spp} x {frames} frame(s) needs {total_bytes} bytes, \
-                 above the {JXL_OUTPUT_LIMIT_BYTES}-byte decode budget"
-            )));
-        }
-        if planes[0].capacity() < pixels {
-            for plane in &mut planes {
-                plane.reserve_exact(pixels);
-            }
-        }
 
         // The codestream's own colour bit depth decides the container width,
         // the same rule the JPEG 2000 codec applies: DICOM BitsAllocated
@@ -236,6 +326,39 @@ fn decode_jxl_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
             return Err(CodecError::DecodeFailed(format!(
                 "Unsupported JXL bit depth: {bits} bits/sample"
             )));
+        }
+
+        // The dimensions are now known to agree with the DICOM metadata, so the
+        // per-frame output size is bounded by the u16 Rows/Columns and the
+        // reserve is safe to make. Checked against an explicit budget anyway:
+        // the reserve is `pixels * spp * frame_bps` for EVERY frame, so a
+        // legitimate 65535x65535 8-bit RGB study would still be 12 GiB of
+        // output, and an allocation that large is a refusal rather than a
+        // decode. The width is the WRITER's sample width - one byte at 8-bit
+        // precision, two at 9-16-bit - not a flat two: charging every 8-bit
+        // sample two bytes over-counted an 8-bit instance by 2x.
+        let frame_bytes = pixels
+            .checked_mul(spp)
+            .and_then(|n| n.checked_mul(frame_bps))
+            .ok_or_else(|| CodecError::DecodeFailed("JXL output size overflow".into()))?;
+        let total_bytes = frame_bytes
+            .checked_mul(frames)
+            .ok_or_else(|| CodecError::DecodeFailed("JXL output size overflow".into()))?;
+        if total_bytes > JXL_OUTPUT_LIMIT_BYTES {
+            // ResourceLimit, not NonConformantCodestream: a 513 x 1024 x 1024
+            // study is a perfectly conformant DICOM object, and calling it
+            // non-conformant tells the operator to re-encode a file that is not
+            // broken. The caller answers a resource limit with 413 and a
+            // conformance refusal with 406, so the class decides the status.
+            return Err(CodecError::ResourceLimit(format!(
+                "JXL: {columns}x{rows}x{spp} x {frames} frame(s) needs {total_bytes} bytes, \
+                 above the {JXL_OUTPUT_LIMIT_BYTES}-byte decode budget"
+            )));
+        }
+        if planes[0].capacity() < pixels {
+            for plane in &mut planes {
+                plane.reserve_exact(pixels);
+            }
         }
         // PS3.5 8.1.1: one BitsStored for the whole image, so every frame must
         // carry the SAME precision. Comparing container widths is not that
@@ -425,12 +548,16 @@ fn decode_jxl_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
     // list MONOCHROME1 as well, and NO JPEG XL UID permits PALETTE COLOR or
     // plain YBR_FULL. A one-channel codestream declared colour still fails, but
     // as the contradiction it is rather than as a JEI rule.
-    let source_pi = super::jpeg2000_native::photometric_interpretation_of(dicom_bytes)
-        .unwrap_or_else(|| "MONOCHROME2".to_string());
+    // The interpretation comes from the SHARED metadata parse, not from a
+    // second independent read: `meta.photometric_interpretation` already
+    // defaults an ABSENT attribute to MONOCHROME2, preserves MONOCHROME1 and
+    // rejects a present-but-empty value, so re-reading it here and defaulting a
+    // failed second read to MONOCHROME2 would silently turn a MONOCHROME1
+    // source into MONOCHROME2.
     let photometric_interpretation: String = super::photometric::resolve_pi(
         super::photometric::CodecFamily::Jxl,
         uid,
-        &source_pi,
+        &meta.photometric_interpretation,
         meta.samples_per_pixel,
     )?
     .to_string();
@@ -527,5 +654,73 @@ impl DicomCodec for JxlCodec {
         Err(CodecError::UnsupportedTransferSyntax(
             ts_uid::JXL.to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_jxl_aux_boxes;
+
+    const CONTAINER_SIG: [u8; 12] = *b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a";
+
+    /// Build one JXL container box: 4-byte BE length, 4-byte type, payload.
+    fn jxl_box(ty: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(8 + payload.len());
+        b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        b.extend_from_slice(ty);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    /// A raw Exif, a raw `xml ` and a `brob` box must be dropped, while the
+    /// signature, `jxlc` and `jbrd` survive byte-for-byte.
+    #[test]
+    fn strip_jxl_aux_boxes_drops_metadata_and_keeps_the_codestream() {
+        let codestream = [0xffu8, 0x0a, 0x11, 0x22, 0x33, 0x44];
+        let mut container = Vec::new();
+        container.extend_from_slice(&CONTAINER_SIG);
+        container.extend_from_slice(&jxl_box(b"Exif", b"exif payload"));
+        container.extend_from_slice(&jxl_box(b"xml ", b"xmp payload"));
+        container.extend_from_slice(&jxl_box(b"brob", b"Exif\x00\x00brotli bytes"));
+        container.extend_from_slice(&jxl_box(b"jxlc", &codestream));
+        container.extend_from_slice(&jxl_box(b"jbrd", b"jbrd data"));
+
+        let stripped = strip_jxl_aux_boxes(&container);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&CONTAINER_SIG);
+        expected.extend_from_slice(&jxl_box(b"jxlc", &codestream));
+        expected.extend_from_slice(&jxl_box(b"jbrd", b"jbrd data"));
+        assert_eq!(stripped.as_ref(), expected.as_slice());
+    }
+
+    /// A bare codestream (signature `ff 0a`) has no boxes and must be returned
+    /// unchanged, not reinterpreted as a container.
+    #[test]
+    fn strip_jxl_aux_boxes_returns_a_bare_codestream_unchanged() {
+        let bare = [0xffu8, 0x0a, 0x01, 0x02, 0x03];
+        let stripped = strip_jxl_aux_boxes(&bare);
+        assert_eq!(stripped.as_ref(), &bare[..]);
+    }
+
+    /// The 64-bit length form (32-bit length == 1) must be walked and its aux
+    /// box dropped like the short form.
+    #[test]
+    fn strip_jxl_aux_boxes_handles_the_64_bit_length_form() {
+        let payload = b"long exif";
+        let mut container = Vec::new();
+        container.extend_from_slice(&CONTAINER_SIG);
+        container.extend_from_slice(&1u32.to_be_bytes());
+        container.extend_from_slice(b"Exif");
+        container.extend_from_slice(&((16 + payload.len()) as u64).to_be_bytes());
+        container.extend_from_slice(payload);
+        container.extend_from_slice(&jxl_box(b"jxlc", &[0xff, 0x0a, 0x01]));
+
+        let stripped = strip_jxl_aux_boxes(&container);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&CONTAINER_SIG);
+        expected.extend_from_slice(&jxl_box(b"jxlc", &[0xff, 0x0a, 0x01]));
+        assert_eq!(stripped.as_ref(), expected.as_slice());
     }
 }

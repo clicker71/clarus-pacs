@@ -108,7 +108,18 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, 
     let header = decoder
         .info()
         .ok_or_else(|| CodecError::DecodeFailed("JPEG info unavailable".into()))?;
-    let (meta_columns, meta_rows) = parse_lossless_meta(dicom_bytes)?;
+    // PS3.5 Table 8.2.1-2: the JPEG Lossless syntax is the SOF3 lossless
+    // process only. `read_info` reports the coding process; a SOF0/DCT stream
+    // decodes on this path (jpeg-decoder serves both) and would come back
+    // labelled lossless, so the process is checked before any decode.
+    if header.coding_process != jpeg_decoder::CodingProcess::Lossless {
+        return Err(CodecError::NonConformantCodestream(format!(
+            "JPEG Lossless: coding process {:?} is not Lossless (SOF3); PS3.5 Table 8.2.1-2 \
+             defines this syntax as lossless only",
+            header.coding_process
+        )));
+    }
+    let (meta_columns, meta_rows, meta_spp) = parse_lossless_meta(dicom_bytes)?;
     super::verify_codestream_dims(
         u32::from(header.width),
         u32::from(header.height),
@@ -193,6 +204,17 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, 
         jpeg_decoder::PixelFormat::L8 | jpeg_decoder::PixelFormat::L16 => 1,
         _ => 3,
     };
+    // PS3.3 C.7.6.3.1.1: SamplesPerPixel describes the value that is stored, so
+    // the decoded component count must agree with it. A three-component
+    // codestream declared as one sample used to come back with the DECODED
+    // count silently substituted for the declared one, so the output's
+    // SamplesPerPixel contradicted the source's.
+    if samples != usize::from(meta_spp) {
+        return Err(CodecError::NonConformantCodestream(format!(
+            "JPEG Lossless: codestream has {samples} component(s) but SamplesPerPixel (0028,0002) \
+             declares {meta_spp}"
+        )));
+    }
     // PS3.3 C.7.6.3.1.1 with the JPEG Lossless process. The byte width is derived
     // from the DECODED LENGTH, never from `pixel_format`.
     //
@@ -438,12 +460,26 @@ fn number_of_frames(dicom_bytes: &[u8]) -> Result<u32, CodecError> {
 /// undefined-length sequence BEFORE Rows made the walker step into the item
 /// stream and report Rows "missing", and an SS-VR element was read as an
 /// unsigned count. Two walkers for one job is how they drifted apart.
-fn parse_lossless_meta(dicom_bytes: &[u8]) -> Result<(u16, u16), CodecError> {
+fn parse_lossless_meta(dicom_bytes: &[u8]) -> Result<(u16, u16, u8), CodecError> {
     let rows = super::jpegls::find_tag_us_checked(dicom_bytes, super::TAG_ROWS)?
         .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
     let columns = super::jpegls::find_tag_us_checked(dicom_bytes, super::TAG_COLUMNS)?
         .ok_or_else(|| CodecError::InvalidMetadata("Missing Columns (0028,0011)".into()))?;
-    Ok((columns, rows))
+    // PS3.3 C.7.6.3.1.1: SamplesPerPixel is 1 or 3. The decoded component count
+    // is compared against it below, so it is read with the same checked reader
+    // and narrowed on the u16 BEFORE truncation.
+    let spp: u8 =
+        match super::jpegls::find_tag_us_checked(dicom_bytes, super::TAG_SAMPLES_PER_PIXEL)? {
+            None => 1,
+            Some(1) => 1,
+            Some(3) => 3,
+            Some(other) => {
+                return Err(CodecError::InvalidMetadata(format!(
+                    "JPEG Lossless: SamplesPerPixel must be 1 or 3, got {other}"
+                )));
+            }
+        };
+    Ok((columns, rows, spp))
 }
 
 /// Read the text of a SHORT-form text element (IS/DS/CS/LO/SH) by tag.

@@ -165,6 +165,7 @@ pub struct FramePixelModule {
     pub rows: u16,
     pub columns: u16,
     pub bits_allocated: u16,
+    pub bits_stored: u16,
     pub samples_per_pixel: u16,
 }
 
@@ -176,10 +177,18 @@ impl FramePixelModule {
     /// Guessing Rows/Columns would mislabel the body, which is worse than
     /// not transcoding at all (PS3.18 8.7.3 lets an origin server decline).
     pub fn from_head(head: &[u8]) -> Option<Self> {
+        let bits_allocated = extract_u16(head, (0x0028, 0x0100))?;
         Some(Self {
             rows: extract_u16(head, (0x0028, 0x0010))?,
             columns: extract_u16(head, (0x0028, 0x0011))?,
-            bits_allocated: extract_u16(head, (0x0028, 0x0100))?,
+            bits_allocated,
+            // BitsStored (0028,0101) is optional (PS3.3 C.7.6.3.1.2): an absent
+            // value means BitsAllocated is the precision, which is the only
+            // defensible default for the synthesized header. A PRESENT 12 in a
+            // 16-bit container must be carried, or the synthesized dataset
+            // claims 16 significant bits and the codec's precision check
+            // refuses the very decode this header is built for.
+            bits_stored: extract_u16(head, (0x0028, 0x0101)).unwrap_or(bits_allocated),
             samples_per_pixel: extract_u16(head, (0x0028, 0x0002))?,
         })
     }
@@ -311,18 +320,19 @@ fn evrle_single_frame_dataset(
         0x0028,
         0x0101,
         b"US",
-        &pixel_module.bits_allocated.to_le_bytes(),
+        &pixel_module.bits_stored.to_le_bytes(),
     );
-    // HighBit must be bits_allocated - 1 (PS3.3 C.7.6.3:
+    // HighBit must be bits_stored - 1 (PS3.3 C.7.6.3:
     // bits_allocated >= highBit+1 >= bitsStored). A 12-in-16 source decodes
     // into 16-bit samples but only 12 are meaningful, so HighBit is 11, not
-    // the constant 7 that only fits an 8-bit source.
+    // the constant 7 that only fits an 8-bit source; deriving it from
+    // BitsAllocated wrote 15 and told the reader the low four bits are signal.
     elem(
         &mut d,
         0x0028,
         0x0102,
         b"US",
-        &pixel_module.bits_allocated.saturating_sub(1).to_le_bytes(),
+        &pixel_module.bits_stored.saturating_sub(1).to_le_bytes(),
     );
     elem(&mut d, 0x0028, 0x0103, b"US", &0u16.to_le_bytes());
     // Encapsulated PixelData: undefined length, empty BOT, one Item.
@@ -555,6 +565,22 @@ pub fn maybe_transcode(
                         "Refusing transcode of non-conformant codestream ({stored_ts} -> {target_ts}: {msg}) - 406"
                     );
                     return Err(WadoError::NotAcceptable(msg));
+                }
+                // A conformant image this server declines to decode for capacity
+                // is a 413, NOT the transient fallback: falling back would serve
+                // the very bytes the decode budget exists to keep out of the
+                // response, and calling it non-conformant would tell the
+                // operator to re-encode a file that is correct.
+                clarus_adapters::codec::CodecError::ResourceLimit(reason) => {
+                    crate::clog_warn!(
+                        error = %reason,
+                        target_ts = %target_ts,
+                        "Refusing transcode over the decode budget ({stored_ts} -> {target_ts}: {reason}) - 413"
+                    );
+                    return Err(WadoError::PayloadTooLarge(format!(
+                        "Transcoding '{stored_ts}' to '{target_ts}' exceeds this server's decode \
+                         budget: {reason}"
+                    )));
                 }
                 other => {
                     crate::clog_warn!(
@@ -3223,6 +3249,7 @@ mod tests {
             rows: 2,
             columns: 2,
             bits_allocated: 16,
+            bits_stored: 16,
             samples_per_pixel: 1,
         };
         let ds = evrle_single_frame_dataset(&m16, &[0u8; 4], "1.2.840.10008.1.2.4.50");
@@ -3237,6 +3264,7 @@ mod tests {
             rows: 2,
             columns: 2,
             bits_allocated: 8,
+            bits_stored: 8,
             samples_per_pixel: 1,
         };
         let ds8 = evrle_single_frame_dataset(&m8, &[0u8; 4], "1.2.840.10008.1.2.4.50");
@@ -3257,6 +3285,7 @@ mod tests {
             rows: 2,
             columns: 2,
             bits_allocated: 8,
+            bits_stored: 8,
             samples_per_pixel: 1,
         };
         let ds = evrle_single_frame_dataset(&m, &[0u8; 4], "1.2.840.10008.1.2.4.70");

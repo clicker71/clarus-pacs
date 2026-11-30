@@ -1060,6 +1060,41 @@ fn replace_us_in_place(
     Ok(())
 }
 
+/// Insert a US (2-byte) element immediately after `after_tag`, in the dataset's
+/// own encoding (Explicit VR LE or Implicit VR LE), keeping tag order.
+///
+/// Used when a source omitted BitsStored (0028,0101) and the same-endian
+/// transcode still has to state the width the samples actually hold. The
+/// insertion point is the element end of BitsAllocated (0028,0100), so the
+/// result is an ascending element stream (PS3.5 7.1).
+fn insert_us_after(
+    data: &mut Vec<u8>,
+    after_tag: (u16, u16),
+    target: (u16, u16),
+    value: u16,
+    is_implicit: bool,
+) -> Result<(), CodecError> {
+    let anchor = find_dicom_tag(data, after_tag, false, is_implicit).ok_or_else(|| {
+        CodecError::InvalidMetadata(format!(
+            "anchor tag {:04X},{:04X} not found",
+            after_tag.0, after_tag.1
+        ))
+    })?;
+    let anchor_end = find_element_end(data, anchor, false, is_implicit)?;
+    let mut element = Vec::with_capacity(12);
+    element.extend_from_slice(&target.0.to_le_bytes());
+    element.extend_from_slice(&target.1.to_le_bytes());
+    if is_implicit {
+        element.extend_from_slice(&2u32.to_le_bytes());
+    } else {
+        element.extend_from_slice(b"US");
+        element.extend_from_slice(&2u16.to_le_bytes());
+    }
+    element.extend_from_slice(&value.to_le_bytes());
+    data.splice(anchor_end..anchor_end, element);
+    Ok(())
+}
+
 /// Replace a CS (string) tag value in-place. New value must be <= old length.
 fn replace_cs_in_place(
     data: &mut [u8],
@@ -1242,6 +1277,27 @@ fn transcode_direct(
         bits_allocated as u16,
         out_is_implicit,
     )?;
+    // BitsStored (0028,0101) is optional (PS3.3 C.7.6.3.1.2): a source may omit
+    // it. `replace_us_in_place` skips a missing tag, so a same-endian transcode
+    // of a source without BitsStored used to leave the output without it too,
+    // and a consumer re-deriving HighBit from BitsAllocated then read the
+    // padding bits as signal. Insert the element in tag order (right after
+    // BitsAllocated) so the output still states the width the samples hold.
+    // The insertion is anchored on BitsAllocated, so it only applies when that
+    // element exists - a degenerate source that omits the whole pixel module
+    // is still memcpy'd and left to the reader's own defaults, exactly as the
+    // other in-place patches behave.
+    if find_dicom_tag(&out, (0x0028, 0x0101), false, out_is_implicit).is_none()
+        && find_dicom_tag(&out, (0x0028, 0x0100), false, out_is_implicit).is_some()
+    {
+        insert_us_after(
+            &mut out,
+            (0x0028, 0x0100),
+            (0x0028, 0x0101),
+            bits_stored as u16,
+            out_is_implicit,
+        )?;
+    }
     replace_us_in_place(
         &mut out,
         (0x0028, 0x0101),
@@ -3168,12 +3224,11 @@ fn apply_palette_color_lut(
         )));
     }
 
-    // PS3.3 C.7.6.3.1.4: the first descriptor value is "the number of entries
-    // in the lookup table, ONE less than the actual number" - so a stored 0
-    // means 65,536 entries, which is a perfectly valid DIRECT (not segmented)
-    // table. A segmented palette is identified by its own data attributes
-    // (0028,1221..1223), never by a zero count; rejecting zero here refused
-    // legitimate direct LUTs before their data was ever read.
+    // PS3.3 C.7.6.3.1.5: the first descriptor value IS the number of entries,
+    // with the single special case 0 -> 65,536 (a perfectly valid DIRECT, not
+    // segmented, table). A segmented palette is identified by its own data
+    // attributes (0028,1221..1223), never by a zero count; rejecting zero here
+    // refused legitimate direct LUTs before their data was ever read.
     if find_dicom_tag(data, TAG_SEGMENTED_LUTS[0], source_is_be, is_implicit).is_some() {
         return Err(CodecError::InvalidMetadata(
             "PALETTE COLOR: segmented palette is not supported".into(),
@@ -3195,10 +3250,10 @@ fn apply_palette_color_lut(
             }
         };
         declared = match read_u16(0) {
-            // PS3.3 C.7.6.3.1.4: the stored count is one less than the entries,
-            // so 0 encodes the full 65,536-entry table.
+            // PS3.3 C.7.6.3.1.5: the first descriptor value IS the number of
+            // entries, with the single special case 0 -> 65,536.
             0 => 65_536,
-            n => n as usize + 1,
+            n => n as usize,
         };
         first_mapped = if source_is_be {
             i16::from_be_bytes([v[2], v[3]]) as i32
@@ -3239,7 +3294,7 @@ fn apply_palette_color_lut(
         } else {
             pixels.data[p] as usize
         };
-        // PS3.3 C.7.6.3.1.4: the table maps input values starting at the
+        // PS3.3 C.7.6.3.1.5: the table maps input values starting at the
         // descriptor's second value, so a table that begins at 10 has entry 0
         // for sample 10. Subtracting in the SIGNED domain keeps a negative
         // first mapped value meaningful, and the clamp keeps an out-of-range
@@ -4995,9 +5050,9 @@ mod tests {
             &[10 << 8, 20 << 8, 30 << 8, 40 << 8],
             &[100 << 8, 110 << 8, 120 << 8, 130 << 8],
             &[200 << 8, 210 << 8, 220 << 8, 230 << 8],
-            // PS3.3 C.7.6.3.1.4: the descriptor stores entries - 1, so a
-            // four-entry table stores 3. First mapped value 0.
-            Some(&[3, 0, 8, 0]),
+            // PS3.3 C.7.6.3.1.5: the first descriptor value IS the entry count,
+            // so a four-entry table stores 4. First mapped value 0.
+            Some(&[4, 0, 8, 0]),
         );
         let mut pixels = crate::codec::DecodedPixels {
             data: vec![0, 1, 2, 3],
@@ -5044,7 +5099,7 @@ mod tests {
             &[10],
             &[20],
             &[30],
-            Some(&[1, 0, 8, 0]), // two direct entries
+            Some(&[1, 0, 8, 0]), // one direct entry
         );
         // PS3.3 C.7.6.3.1.6: a segmented palette is identified by the presence
         // of the segmented LUT data attribute, not by a zero entry count.
@@ -5087,7 +5142,7 @@ mod tests {
 
     #[test]
     fn test_palette_index_out_of_range_is_clamped_to_the_last_entry() {
-        // PS3.3 C.7.6.3.1.4 maps input values by offset from the first mapped
+        // PS3.3 C.7.6.3.1.5 maps input values by offset from the first mapped
         // value, so a sample beyond the table is clamped to its last entry
         // rather than aborting the whole conversion.
         let dicom = build_palette_dicom(
@@ -5095,7 +5150,7 @@ mod tests {
             &[10 << 8, 40 << 8],
             &[20 << 8, 50 << 8],
             &[30 << 8, 60 << 8],
-            Some(&[1, 0, 8, 0]), // two entries
+            Some(&[2, 0, 8, 0]), // two entries
         );
         let mut pixels = crate::codec::DecodedPixels {
             data: vec![7], // index 7, the table holds 2 entries
@@ -6095,10 +6150,12 @@ mod tests {
         );
     }
 
-    /// A default palette descriptor: 2 entries, first mapped 0, 8-bit width.
-    fn a2a_palette_descriptor(entries_minus_one: u16, first_mapped: i16) -> Vec<u8> {
+    /// A palette descriptor: `entries` entries, first mapped, 8-bit width.
+    ///
+    /// PS3.3 C.7.6.3.1.5: the first value IS the entry count (0 -> 65,536).
+    fn a2a_palette_descriptor(entries: u16, first_mapped: i16) -> Vec<u8> {
         let mut d = Vec::new();
-        d.extend_from_slice(&entries_minus_one.to_le_bytes());
+        d.extend_from_slice(&entries.to_le_bytes());
         d.extend_from_slice(&first_mapped.to_le_bytes());
         d.extend_from_slice(&8u16.to_le_bytes());
         d
@@ -6125,8 +6182,9 @@ mod tests {
 
     #[test]
     fn transaction_palette_zero_entry_count_is_sixty_five_thousand_entries() {
-        // PS3.3 C.7.6.3.1.4: the stored count is one less than the entries, so
-        // a stored 0 means 65,536. The old code read that as "segmented".
+        // PS3.3 C.7.6.3.1.5: the first descriptor value IS the entry count, so
+        // a stored 0 means 65,536 (the 2^16 special case). The old code read
+        // that as "segmented".
         let mut ds = a2a_implicit_element(0x0028, 0x1101, &a2a_palette_descriptor(0, 0));
         ds.extend_from_slice(&a2a_palette_luts(0, 0, 0));
         let ds = a2a_implicit_file(&ds);
@@ -6153,17 +6211,13 @@ mod tests {
 
     #[test]
     fn transaction_palette_first_mapped_value_shifts_the_index() {
-        // PS3.3 C.7.6.3.1.4: a table starting at input value 10 maps sample 10
-        // to entry 0.
+        // PS3.3 C.7.6.3.1.5: a table starting at input value 10 maps sample 10
+        // to entry 0. The first descriptor value IS the entry count, so 1 is
+        // one entry.
         let mut ds = a2a_implicit_element(0x0028, 0x1101, &a2a_palette_descriptor(1, 10));
-        // Two entries: the descriptor stores one less than the count.
-        let two = |first: u16| -> Vec<u8> {
-            let mut v = first.to_le_bytes().to_vec();
-            v.extend_from_slice(&0u16.to_le_bytes());
-            v
-        };
+        let one = |first: u16| -> Vec<u8> { first.to_le_bytes().to_vec() };
         for (tag, first) in [(0x1201u16, 0xFF00u16), (0x1202u16, 0), (0x1203u16, 0)] {
-            ds.extend_from_slice(&a2a_implicit_element(0x0028, tag, &two(first)));
+            ds.extend_from_slice(&a2a_implicit_element(0x0028, tag, &one(first)));
         }
         let ds = a2a_implicit_file(&ds);
         let mut pixels = a2a_palette_pixels(10);

@@ -280,6 +280,15 @@ pub enum CodecError {
     /// permanent: the receiver must refuse the transcode (406), not fall
     /// back to serving original bytes.
     NonConformantCodestream(String),
+    /// The image is LEGAL but larger than this server is willing to decode
+    /// (aggregate output bytes, or one frame above the per-instance budget).
+    ///
+    /// Distinct from `NonConformantCodestream` on purpose: a 20000 x 20000
+    /// grayscale JPEG is a perfectly conformant DICOM object, so calling it
+    /// non-conformant tells the operator to re-encode a file that is not
+    /// broken. It is a capacity decision, and the caller answers it with a
+    /// resource-limit status rather than a conformance refusal.
+    ResourceLimit(String),
 }
 
 impl std::fmt::Display for CodecError {
@@ -293,6 +302,9 @@ impl std::fmt::Display for CodecError {
             CodecError::InvalidMetadata(msg) => write!(f, "Invalid metadata: {msg}"),
             CodecError::NonConformantCodestream(msg) => {
                 write!(f, "Non-conformant codestream: {msg}")
+            }
+            CodecError::ResourceLimit(msg) => {
+                write!(f, "Resource limit: {msg}")
             }
         }
     }
@@ -313,8 +325,12 @@ impl std::error::Error for CodecError {}
 /// Long-form VRs get the reserved two bytes and a 32-bit length (PS3.5 6.2).
 /// The value is padded to an even length with a trailing space for text VRs and
 /// a NUL otherwise, the padding PS3.5 6.2 Table 6.2-1 prescribes.
-/// `#[cfg(test)]` callers live in the codec fixtures; the function itself is
-/// compiled only for them so the product build carries no fixture writer.
+///
+/// Test-only: the codec fixtures use it to build the dataset around a stored
+/// codestream, and nothing in the product build writes elements this way. It is
+/// therefore `#[cfg(test)]`, which makes it invisible to a lib-only clippy run;
+/// the gate for this crate must be `--all-targets` so the helper is compiled and
+/// its call sites are checked rather than reported as dead.
 #[cfg(test)]
 pub(crate) fn append_explicit_le_element(out: &mut Vec<u8>, tag: (u16, u16), value: &[u8]) {
     let vr = vr_dict::vr_for_tag(tag.0, tag.1);

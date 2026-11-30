@@ -666,7 +666,30 @@ fn build_encapsulated_pixeldata(fragments: &[Vec<u8>]) -> Vec<u8> {
 // DICOM metadata parsing
 // ===========================================================================
 
+/// Which Bits Allocated widths a codec accepts.
+///
+/// PS3.5 8.1.1 says Bits Allocated is 1 or a multiple of 8. JPEG-LS carries
+/// no 1-bit samples, so it accepts 8 and 16 only. JPEG 2000 DOES permit a
+/// 1-bit codestream (PS3.5 Table 8.2.4-1), so it accepts 1 as well - sharing
+/// the JPEG-LS restriction made every one-bit J2K instance fail at METADATA,
+/// before the codestream was even looked at.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BitWidthPolicy {
+    /// 8 or 16 only (JPEG-LS, JPEG XL).
+    EightOrSixteen,
+    /// 1, 8 or 16 (JPEG 2000, which can carry a bit-plane image).
+    Jpeg2000,
+}
+
 pub(crate) fn parse_jpegls_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
+    parse_meta_with_policy(data, BitWidthPolicy::EightOrSixteen)
+}
+
+/// [`parse_jpegls_meta`] with the caller's Bits Allocated policy.
+pub(crate) fn parse_meta_with_policy(
+    data: &[u8],
+    policy: BitWidthPolicy,
+) -> Result<DicomMeta, CodecError> {
     let rows = find_tag_u16(data, TAG_ROWS)
         .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
     let columns = find_tag_u16(data, TAG_COLUMNS)
@@ -687,13 +710,13 @@ pub(crate) fn parse_jpegls_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
     };
     let bits_allocated: u8 = match find_tag_u16(data, TAG_BITS_ALLOCATED) {
         None => 8,
-        // PS3.5 8.1.1 Table 8.1-2: BitsAllocated is 1 or a multiple of 8 for
-        // the sample widths this codec handles; anything above 16 is not a
-        // JPEG-LS sample width and must not wrap.
+        // PS3.5 8.1.1: Bits Allocated is 1 or a multiple of 8. Which of those a
+        // codec accepts is per syntax - see `BitWidthPolicy`.
+        Some(1) if policy == BitWidthPolicy::Jpeg2000 => 1,
         Some(v @ 8..=16) if v.is_multiple_of(8) => v as u8,
         Some(other) => {
             return Err(CodecError::InvalidMetadata(format!(
-                "JPEG-LS: unsupported BitsAllocated {other}"
+                "unsupported BitsAllocated {other} for this transfer syntax"
             )));
         }
     };
@@ -706,7 +729,14 @@ pub(crate) fn parse_jpegls_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
     // defensible default; PRESENT but outside 1..=BitsAllocated is a value that
     // would silently change the output (HighBit follows from it), so it is
     // refused rather than replaced.
-    let bits_stored: u8 = match find_tag_u16(data, TAG_BITS_STORED) {
+    // A zero-length element is PRESENT-but-unusable, and `find_tag_u16` cannot
+    // tell it from an absent one: it returns the first two bytes of whatever the
+    // element holds, so an empty value came back as 0 and was then treated as
+    // "absent" by the defaults below. `find_tag_us_checked` refuses a value that
+    // is not a 2-byte US, which is exactly the PS3.5 6.2 rule for these
+    // attributes; the explicit `Some(0)` arms below keep the present-but-zero
+    // meaning distinct from absent.
+    let bits_stored: u8 = match find_tag_us_checked(data, TAG_BITS_STORED)? {
         None => bits_allocated,
         Some(0) => {
             return Err(CodecError::InvalidMetadata(
@@ -771,7 +801,7 @@ pub(crate) fn parse_jpegls_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
         // samples, it only picks the sign convention, so a stray value is a
         // refusable file rather than a defaultable one. 0/1 are the only legal
         // values (PS3.5 8.1.1 Table 8.1-2).
-        pixel_representation: match find_tag_u16(data, TAG_PIXEL_REPRESENTATION) {
+        pixel_representation: match find_tag_us_checked(data, TAG_PIXEL_REPRESENTATION)? {
             None | Some(0) => 0,
             Some(1) => 1,
             Some(other) => {
@@ -999,11 +1029,24 @@ fn find_tag_bytes_with_vr(
         }
     }
 
+    // PS3.5 6.2.2: the Value of an UNVR element whose Length is undefined
+    // "shall be encoded as a Sequence of Items" using IMPLICIT VR Little
+    // Endian - the encoding inside is not Explicit VR, because the receiver has
+    // no VR to read. Walking such a value with the Explicit VR header rules read
+    // the 4-byte implicit length as a VR and a 2-byte length, so the walk left
+    // the element in the wrong place and an attribute after it (Rows) read as
+    // absent.
+    //
+    // `implicit_depth` counts how many enclosing undefined-length UN values are
+    // open; while it is non-zero, elements are read with the implicit header.
+    let mut implicit_depth: usize = 0;
     let mut depth: usize = 0;
     while pos + 4 <= end {
         let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
         let e = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
 
+        // PS3.5 7.5: group FFFE carries no VR in either encoding - the four
+        // bytes after the tag are a length.
         if g == 0xFFFE {
             if pos + 8 > end {
                 return Ok(None);
@@ -1019,9 +1062,45 @@ fn find_tag_bytes_with_vr(
                 (0xE000, _) => pos = pos.saturating_add(8).saturating_add(len),
                 (0xE00D | 0xE0DD, _) => {
                     depth = depth.saturating_sub(1);
+                    // Closing an item or a sequence may also close the
+                    // undefined-length UN that held it.
+                    if depth == 0 {
+                        implicit_depth = implicit_depth.saturating_sub(1);
+                    }
                     pos += 8;
                 }
                 _ => pos += 8,
+            }
+            continue;
+        }
+
+        if implicit_depth > 0 {
+            // Implicit VR Little Endian (PS3.5 7.1.2): tag, then a 4-byte
+            // length. There is no VR field to read.
+            if pos + 8 > end {
+                return Ok(None);
+            }
+            let len =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                    as usize;
+            pos += 8;
+            if len == 0xFFFF_FFFF {
+                depth += 1;
+                continue;
+            }
+            if depth == 0 && (g, e) == target {
+                // A US value inside an undeclared encoding has no VR to check;
+                // the attribute is still a 2-byte integer.
+                let bytes = data.get(pos..pos.saturating_add(len)).ok_or_else(|| {
+                    CodecError::InvalidMetadata(format!(
+                        "({g:04X},{e:04X}) value runs past the end of the dataset"
+                    ))
+                })?;
+                return Ok(Some((Some(bytes.to_vec()), *b"US")));
+            }
+            pos = pos.saturating_add(len);
+            if !len.is_multiple_of(2) {
+                pos = pos.saturating_add(1); // PS3.5 7.1 pad byte
             }
             continue;
         }
@@ -1052,6 +1131,10 @@ fn find_tag_bytes_with_vr(
         if value.len == super::vr_widths::UNDEFINED_LENGTH {
             pos = pos.saturating_add(value.header_len);
             depth += 1;
+            // An undefined-length UN switches the nested encoding to implicit.
+            if &vr == b"UN" {
+                implicit_depth += 1;
+            }
         } else {
             pos = pos
                 .saturating_add(value.header_len)

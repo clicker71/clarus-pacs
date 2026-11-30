@@ -285,10 +285,28 @@ fn encode_lossy(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, Cod
 /// Monochrome is one plane and needs no conversion.
 fn encoder_samples(pixels: &DecodedPixels) -> Result<Vec<u8>, CodecError> {
     let components = pixels.samples_per_pixel as usize;
+    let pixels_per_frame = pixels.rows as usize * pixels.columns as usize;
+    let bytes_per_sample = (pixels.bits_allocated as usize).div_ceil(8);
+    let frame_bytes = pixels_per_frame
+        .checked_mul(components)
+        .and_then(|n| n.checked_mul(bytes_per_sample))
+        .ok_or_else(|| CodecError::EncodeFailed("J2K: frame size overflow".into()))?;
+    // This encoder emits ONE codestream, and `encode_pixeldata` wraps exactly
+    // that one codestream, so a multi-frame buffer cannot be expressed here.
+    // Silently encoding the first frame and reporting success would produce an
+    // instance whose NumberOfFrames says N and whose Pixel Data holds one -
+    // a file that reads as truncated. A per-frame transcode belongs in the
+    // pipeline that owns the frame loop.
+    if pixels.data.len() > frame_bytes {
+        return Err(CodecError::EncodeFailed(format!(
+            "J2K: the encoder writes a single frame, but the buffer holds {} bytes \
+             ({frame_bytes} per frame): transcode frame by frame",
+            pixels.data.len()
+        )));
+    }
     if components <= 1 {
         return Ok(pixels.data.clone());
     }
-    let bytes_per_sample = (pixels.bits_allocated as usize).div_ceil(8);
     let mut interleaved = Vec::new();
     super::jpeg_baseline::planar_to_interleaved_into(
         &pixels.data,
@@ -303,14 +321,256 @@ fn encoder_samples(pixels: &DecodedPixels) -> Result<Vec<u8>, CodecError> {
 
 // -- Codec structs ---------------------------------------------------------
 
+/// JPEG 2000 EOC (T.800 A.9.2) and SOD (start of data).
+const J2K_MARKER_EOC: u8 = 0xD9;
+const J2K_MARKER_SOD: u8 = 0x93;
+/// SOC (start of codestream). SOC, EOC and SOD are standalone.
+const J2K_MARKER_SOC: u8 = 0x4F;
+
+/// Ceiling on the decoded output of one J2K instance, in bytes (1 GiB).
+///
+/// The same ceiling the JPEG Baseline and JPEG XL codecs apply, so all three
+/// refuse the same sizes. A frame count is as able to exceed it as a single
+/// huge frame, which is why the budget is aggregate rather than per frame.
+const J2K_DECODE_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Group encapsulated fragments into one codestream per frame, with J2K's own
+/// marker grammar.
+///
+/// PS3.5 A.4: "Whether more than one Fragment per Frame is permitted or not is
+/// defined per Transfer Syntax." JPEG 2000 permits it, so a frame may span
+/// Items and the boundaries have to come from the bytes when the Basic Offset
+/// Table is empty.
+///
+/// This is NOT the JPEG scanner. JPEG 2000's COM is FF64 (T.800 A.9.2), its
+/// tile-part data follows SOT rather than a JPEG segment chain, and its
+/// header segments start with SOC/SIZ/COD/QCD rather than SOI/APPn. Reusing
+/// the JPEG scanner treated a J2K COM payload containing 0xFFD9 as an EOC and
+/// refused a conformant two-frame instance.
+fn group_j2k_fragments(
+    fragments: Vec<Vec<u8>>,
+    bot: Vec<u32>,
+    frames: usize,
+) -> Result<Vec<Vec<u8>>, CodecError> {
+    if bot.len() >= 2 && bot.len() == frames {
+        // A usable table names every frame boundary directly; the JPEG
+        // grouping is offset arithmetic and has no marker grammar in it, so it
+        // is correct for both formats.
+        return super::jpeg_baseline::group_fragments_by_frame(fragments, bot, frames);
+    }
+    if frames <= 1 && bot.len() < 2 {
+        return Ok(vec![fragments.into_iter().flatten().collect()]);
+    }
+    split_j2k_at_codestream_endings(fragments, frames)
+}
+
+/// Split a J2K Item stream into `frames` codestreams at their EOC markers.
+///
+/// Only two things can hold a bare 0xFFD9 in a JPEG 2000 codestream: the COM
+/// payload (FF64, length-delimited, T.800 A.9.2) and nothing else - the
+/// packet data after SOD is arithmetic-coded and bit-stuffed (A.4.4), and the
+/// header segments are length-delimited, so their payloads are skipped by
+/// length here too.
+fn split_j2k_at_codestream_endings(
+    fragments: Vec<Vec<u8>>,
+    frames: usize,
+) -> Result<Vec<Vec<u8>>, CodecError> {
+    /// What the scanner expects next.
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        /// Scanning codestream bytes for 0xFF.
+        Code,
+        /// Saw 0xFF; the next byte is a marker code.
+        AfterMarker,
+        /// Waiting for the HIGH byte of a header-segment length.
+        LengthHigh,
+        /// Waiting for the LOW byte of a header-segment length.
+        LengthLow(u8),
+        /// Owing `n` payload bytes of the current header segment.
+        Payload(usize),
+        /// Inside tile-part data (after SOD): arithmetic-coded and bit-stuffed,
+        /// so only an EOC ends the codestream here.
+        TileData,
+        /// Saw 0xFF inside tile data; the next byte decides EOC vs packet byte.
+        TileAfterFF,
+    }
+
+    let byte_bound = fragments.iter().map(Vec::len).sum::<usize>() / 2;
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(frames.min(byte_bound).min(1024));
+    let mut current: Vec<u8> = Vec::new();
+    let mut state = State::Code;
+    // PS3.5 A.4 pads an Item's Value to an even length; one zero byte after a
+    // completed codestream belongs to no codestream.
+    let mut skip_pad = false;
+
+    for fragment in fragments {
+        for &byte in &fragment {
+            if skip_pad {
+                skip_pad = false;
+                if byte == 0x00 {
+                    continue;
+                }
+            }
+            state = match state {
+                State::Payload(remaining) => {
+                    current.push(byte);
+                    if remaining <= 1 {
+                        #[cfg(test)]
+                        eprintln!("payload done -> Code at {:02X}", byte);
+                        // A header segment's payload is back in the marker
+                        // chain; after SOD the caller has already set
+                        // TileData, so this only ever returns to Code.
+                        State::Code
+                    } else {
+                        State::Payload(remaining - 1)
+                    }
+                }
+                State::LengthHigh => {
+                    current.push(byte);
+                    State::LengthLow(byte)
+                }
+                State::LengthLow(high) => {
+                    current.push(byte);
+                    let length = (u16::from(high) << 8) | u16::from(byte);
+                    if length < 2 {
+                        return Err(CodecError::DecodeFailed(format!(
+                            "J2K: marker segment declares length {length}, which cannot \
+                             cover its own length field"
+                        )));
+                    }
+                    let owed = usize::from(length - 2);
+                    if owed == 0 {
+                        State::Code
+                    } else {
+                        State::Payload(owed)
+                    }
+                }
+                State::TileData => {
+                    // T.800 A.4.4: the packet data after SOD is arithmetic-coded
+                    // and bit-stuffed, so a 0xFF in it never starts a marker
+                    // except for the EOC. Routing a stray pair back into the
+                    // header grammar desynchronised the scan - a tile-part
+                    // ending "00 02 FF 7F FF D9" had its FF 7F read as a marker
+                    // with a length field.
+                    if byte == 0xFF {
+                        State::TileAfterFF
+                    } else {
+                        current.push(byte);
+                        State::TileData
+                    }
+                }
+                State::TileAfterFF => {
+                    if byte == J2K_MARKER_EOC {
+                        current.push(0xFF);
+                        current.push(byte);
+                        out.push(std::mem::take(&mut current));
+                        skip_pad = true;
+                        State::Code
+                    } else if byte == 0xFF {
+                        // FF FF inside packet data: keep one and stay ready.
+                        current.push(0xFF);
+                        State::TileAfterFF
+                    } else {
+                        // Not an EOC, so both bytes are packet data.
+                        current.push(0xFF);
+                        current.push(byte);
+                        State::TileData
+                    }
+                }
+                State::AfterMarker => {
+                    current.push(0xFF);
+                    if byte == 0xFF {
+                        // Not a marker code; keep both bytes.
+                        State::AfterMarker
+                    } else {
+                        current.push(byte);
+                        match byte {
+                            J2K_MARKER_EOC => {
+                                out.push(std::mem::take(&mut current));
+                                skip_pad = true;
+                                State::Code
+                            }
+                            // T.800 A.9.2: SOC and SOD are standalone markers;
+                            // every other marker is followed by a 2-byte length.
+                            J2K_MARKER_SOC => State::Code,
+                            J2K_MARKER_SOD => State::TileData,
+                            // SOT opens a tile-part; its 10-byte segment is
+                            // consumed as a header segment and whatever follows
+                            // is scanned as markers until SOD. SOT itself needs
+                            // no special state: the segment length carries it.
+                            _ => State::LengthHigh,
+                        }
+                    }
+                }
+                State::Code => {
+                    if byte == 0xFF {
+                        State::AfterMarker
+                    } else {
+                        current.push(byte);
+                        State::Code
+                    }
+                }
+            };
+        }
+    }
+
+    if state == State::AfterMarker {
+        current.push(0xFF);
+    }
+    if !current.is_empty() {
+        return Err(CodecError::DecodeFailed(format!(
+            "{} byte(s) after the last codestream end marker with {} frame(s) declared and \
+             {} found",
+            current.len(),
+            frames,
+            out.len()
+        )));
+    }
+    if out.len() != frames {
+        return Err(CodecError::DecodeFailed(format!(
+            "J2K: {} codestream end marker(s) in the item stream for NumberOfFrames {}: the \
+             boundaries cannot be resolved, so the frame count is refused rather than guessed",
+            out.len(),
+            frames
+        )));
+    }
+    Ok(out)
+}
+
 /// Decode an encapsulated DICOM object whose fragments are a JPEG 2000 or
 /// HTJ2K codestream. Both share the codestream syntax (ISO/IEC 15444-1 vs
 /// -15 differ only in the block coder named by the CAP marker), so one path
 /// serves the .90/.91 and .201/.202 transfer syntaxes.
 fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-    let meta = super::jpegls::parse_jpegls_meta(dicom_bytes)?;
+    // JPEG 2000 accepts a 1-bit codestream (PS3.5 Table 8.2.4-1), which the
+    // shared reader's JPEG-LS width rule rejected as unsupported metadata.
+    let meta = super::jpegls::parse_meta_with_policy(
+        dicom_bytes,
+        super::jpegls::BitWidthPolicy::Jpeg2000,
+    )?;
     let fragments = super::jpegls::extract_encapsulated_fragments(dicom_bytes)?;
     let frames = meta.frames.max(1) as usize;
+
+    // Aggregate output budget, checked BEFORE any codestream is decoded. The
+    // per-frame dimensions are verified inside the loop, but a frame count is
+    // just as able to exceed the budget as a single huge frame: 10,000 matching
+    // 512 x 512 16-bit frames retain about 2.44 GiB across the per-plane
+    // buffers, and every one of those frames is individually legal. The bound
+    // is the widest this decoder can produce (two bytes per sample, three
+    // samples per pixel) times the declared frame count.
+    let widest_frame = (meta.rows as usize)
+        .saturating_mul(meta.columns as usize)
+        .saturating_mul(meta.samples_per_pixel as usize)
+        .saturating_mul(2);
+    let aggregate = widest_frame.saturating_mul(frames);
+    if aggregate > J2K_DECODE_BUDGET_BYTES {
+        // ResourceLimit, not NonConformantCodestream: these frames are legal.
+        return Err(CodecError::ResourceLimit(format!(
+            "J2K: {frames} frame(s) of {}x{}x{} need up to {aggregate} bytes of decoded \
+             output, above the {J2K_DECODE_BUDGET_BYTES}-byte decode budget",
+            meta.columns, meta.rows, meta.samples_per_pixel
+        )));
+    }
 
     // PS3.5 A.4: "Whether more than one Fragment per Frame is permitted or not
     // is defined per Transfer Syntax." JPEG 2000 permits it, so fragments must
@@ -319,7 +579,7 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
     // distinguishes a split frame from a frame boundary (the JPEG Baseline
     // codec's grouping).
     let bot = super::jpegls::extract_basic_offset_table(dicom_bytes);
-    let codestreams = super::jpeg_baseline::group_fragments_by_frame(fragments, bot, frames)?;
+    let codestreams = group_j2k_fragments(fragments, bot, frames)?;
     if codestreams.len() != frames {
         return Err(CodecError::DecodeFailed(format!(
             "J2K: {} codestream(s) for NumberOfFrames {}",
@@ -460,43 +720,43 @@ fn decode_j2k_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
         // MONOCHROME2 did not invert the samples, so the returned value
         // contradicted both the file and the bytes.
         photometric_interpretation: if spp == 3 {
-            // PS3.3 C.7.6.3.1.1 with PS3.5 8.2.4: the codestream's component
-            // samples are returned in the colour space the codestream was
-            // encoded in, and the j2k engine performs no colour transform - a
-            // YBR_FULL source asked for as Rgb8 yields the Y, Cb and Cr planes
-            // UNCHANGED (fixture: Y=100, Cb=Cr=128 comes back as
-            // [100,128,128]). Labelling those samples "RGB" presented Cb and Cr
-            // as green and blue, which is a wrong picture with a right size.
-            // No YCbCr->RGB conversion exists in this crate, so anything but
-            // RGB is refused rather than mislabelled.
-            let pi = photometric_interpretation_of(dicom_bytes);
-            match pi.as_deref() {
+            // PS3.5 8.2.4-1: the multiple-component transform is applied INSIDE
+            // the codestream. When COD carries a reversible (RCT) or
+            // irreversible (ICT) transform the decoder applies the inverse and
+            // the samples come out in the ORIGINAL colour space, so a
+            // YBR_RCT/YBR_ICT codestream decodes to RGB samples (measured: an
+            // encoded 10/100/200 image returns 10/100/200). Refusing those was
+            // wrong - it rejected conformant colour images that this decoder
+            // handles correctly.
+            //
+            // YBR_FULL is the different case: no codestream transform is
+            // declared, the engine returns the Y, Cb and Cr planes UNCHANGED
+            // (measured: Y=100, Cb=Cr=128 comes back as [100,128,128]) and no
+            // YCbCr->RGB conversion exists here to fix that up. Labelling those
+            // samples RGB would put Cb in green and Cr in blue, so that one is
+            // still refused.
+            match photometric_interpretation_of(dicom_bytes).as_deref() {
                 None | Some("RGB") => "RGB".into(),
+                // The codestream's own inverse transform already produced RGB.
+                Some("YBR_RCT") | Some("YBR_ICT") => "RGB".into(),
                 Some(other) => {
                     return Err(CodecError::NonConformantCodestream(format!(
-                        "J2K: PhotometricInterpretation {other} is not RGB, and this decoder \
-                         performs no colour transform - the samples are returned in the \
-                         codestream's own colour space, so they cannot be relabelled RGB"
+                        "J2K: PhotometricInterpretation {other} is not RGB and declares no \
+                         codestream colour transform, so the samples cannot be relabelled RGB"
                     )));
                 }
             }
         } else {
             // PS3.3 C.7.6.3.1.2: PALETTE COLOR stores INDICES, and the colour
             // comes from the Red/Green/Blue Palette Color Lookup Table
-            // (0028,1101-1103 / 0028,1201-1203). This decoder returns the
-            // indices (fixture: a 0..6 ramp comes back as 0,1,2,3...) and no
-            // LUT path exists anywhere in the pipeline, so emitting them as
-            // MONOCHROME2 drew the index number as if it were luminance - a
-            // different picture, not a degraded one.
+            // (0028,1101-1103 / 0028,1201-1203). The decoder cannot apply the
+            // table - it reads pixel data, not the LUT - so the indices are
+            // returned LABELLED as PALETTE COLOR and the existing
+            // `apply_palette_color_lut` consumer in the transcode pipeline
+            // converts them. Labelling them MONOCHROME2 drew the index number
+            // as luminance; refusing them blocked every palettised image.
             match photometric_interpretation_of(dicom_bytes).as_deref() {
-                Some("PALETTE COLOR") => {
-                    return Err(CodecError::NonConformantCodestream(
-                        "J2K: PALETTE COLOR needs the palette lookup table, which this \
-                         decoder does not implement - the decoded samples are indices, \
-                         not luminance"
-                            .into(),
-                    ));
-                }
+                Some("PALETTE COLOR") => "PALETTE COLOR".into(),
                 other => other
                     .filter(|pi| *pi == "MONOCHROME1")
                     .unwrap_or("MONOCHROME2")
@@ -747,24 +1007,31 @@ mod tests {
         );
     }
 
-    /// PS3.3 C.7.6.3.1.2: PALETTE COLOR samples are INDICES and the colour
-    /// comes from a lookup table this decoder does not implement. Emitting the
-    /// indices as MONOCHROME2 drew the index number as luminance.
+    /// PS3.3 C.7.6.3.1.2: PALETTE COLOR samples are INDICES, and the colour
+    /// comes from the Red/Green/Blue Palette Color Lookup Table. The decoder
+    /// cannot apply the table (it reads pixel data, not the LUT), so it returns
+    /// the indices LABELLED as PALETTE COLOR and the transcode pipeline's
+    /// `apply_palette_color_lut` converts them. Labelling them MONOCHROME2 drew
+    /// the index number as luminance; refusing them blocked every palettised
+    /// image even though the consumer exists.
     #[test]
-    fn a_palette_color_codestream_is_refused() {
+    fn a_palette_color_codestream_returns_indices_labelled_for_the_lut() {
         let (w, h) = (4u32, 4u32);
         let plane = (w * h) as usize;
         let indices: Vec<u8> = (0..plane).map(|i| (i % 7) as u8).collect();
         let codestream = encode_j2k(&indices, w, h, 1, 8, false);
         let dicom = wrap_j2k("PALETTE COLOR", 1, &codestream);
-        let err = Jpeg2000NativeLosslessCodec.decode(&dicom).unwrap_err();
-        assert!(
-            matches!(err, CodecError::NonConformantCodestream(_)),
-            "got {err:?}"
+        let px = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect("a palettised codestream decodes to its indices");
+        assert_eq!(
+            px.photometric_interpretation, "PALETTE COLOR",
+            "the indices must be labelled PALETTE COLOR so the LUT consumer runs"
         );
-        assert!(
-            err.to_string().contains("PALETTE COLOR"),
-            "the refusal names the interpretation: {err}"
+        assert_eq!(px.samples_per_pixel, 1, "indices are one sample per pixel");
+        assert_eq!(
+            px.data, indices,
+            "the decoded samples are the stored indices, unchanged"
         );
     }
 

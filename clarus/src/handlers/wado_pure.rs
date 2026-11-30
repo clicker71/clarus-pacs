@@ -391,6 +391,17 @@ pub fn transcode_frame_to_evrle(
                 "Stored transfer syntax '{stored_ts}' is not conformant: {reason}"
             )))
         }
+        // A conformant image the server declines to decode for capacity is a
+        // 413, NOT a 406 and NOT a fallback. Falling back here would serve the
+        // very bytes the budget exists to keep out of the response, and calling
+        // it non-conformant would tell the operator to re-encode a file that is
+        // correct.
+        Err(clarus_adapters::codec::CodecError::ResourceLimit(reason)) => {
+            Err(WadoError::PayloadTooLarge(format!(
+                "Stored transfer syntax '{stored_ts}' exceeds this server's decode budget: \
+                 {reason}"
+            )))
+        }
         // Transient: the stored bytes remain a valid answer.
         Err(_) => Ok(None),
     }

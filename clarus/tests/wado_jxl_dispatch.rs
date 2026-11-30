@@ -111,6 +111,31 @@ fn explicit_element(buf: &mut Vec<u8>, group: u16, element: u16, vr: &[u8; 2], v
     buf.extend_from_slice(&padded);
 }
 
+/// True when the instance declares (7FE0,0010) with an undefined length.
+///
+/// PS3.5 A.4: encapsulated Pixel Data has no length field value - the Item
+/// structure delimits it - so the four bytes after the VR/reserved are
+/// FFFFFFFF. A defined length here is a non-conformant encapsulation even
+/// though several readers tolerate it.
+fn has_undefined_length_pixel_data(data: &[u8]) -> bool {
+    let needle = [0xE0u8, 0x7F, 0x10, 0x00];
+    data.windows(4)
+        .position(|w| w == needle)
+        .and_then(|at| data.get(at + 8..at + 12))
+        .is_some_and(|len| len == [0xFF, 0xFF, 0xFF, 0xFF])
+}
+
+/// True when the dataset carries an element with this tag.
+fn has_tag(data: &[u8], tag: (u16, u16)) -> bool {
+    let needle = [
+        tag.0 as u8,
+        (tag.0 >> 8) as u8,
+        tag.1 as u8,
+        (tag.1 >> 8) as u8,
+    ];
+    data.windows(4).any(|w| w == needle)
+}
+
 /// One single-frame JPEG XL instance in encapsulated Pixel Data.
 ///
 /// PS3.5 A.4.12 requires each frame to be one Fragment, so the codestream goes
@@ -120,11 +145,27 @@ fn jxl_instance(ts: &str, rows: u16, columns: u16, codestream: &[u8]) -> Vec<u8>
     d.extend_from_slice(&[0u8; 128]);
     d.extend_from_slice(b"DICM");
     // (0002,0000) File Meta Information Group Length, UL. PS3.10 7.1 makes it
-    // Type 1 and the reader uses it to bound the meta group; without it the
-    // walk cannot tell where the meta group ends and stops before the Data
-    // Set, so every required dataset attribute then reads as absent.
+    // Type 1 and the reader uses it to bound the meta group.
+    //
+    // PS3.10 Table 7.1-1 fixes the File Meta Information for a Part 10 file:
+    // (0002,0001) Version, (0002,0002) Media Storage SOP Class UID,
+    // (0002,0003) Media Storage SOP Instance UID and (0002,0010) Transfer
+    // Syntax UID are all Type 1. (0002,0016) is Source Application Entity
+    // Title (VR AE), NOT a class UID - writing the class UID there produced a
+    // header no conformant reader can interpret, even though this parser
+    // happened to accept it.
     let meta: Vec<u8> = {
         let mut m = Vec::new();
+        // (0002,0001) File Meta Information Version, OB, two bytes.
+        explicit_element(&mut m, 0x0002, 0x0001, b"OB", &[0x00, 0x01]);
+        explicit_element(
+            &mut m,
+            0x0002,
+            0x0002,
+            b"UI",
+            b"1.2.840.10008.5.1.4.1.1.2.1",
+        );
+        explicit_element(&mut m, 0x0002, 0x0003, b"UI", SOP.as_bytes());
         // UI values carry no explicit NUL here: `explicit_element` pads them.
         explicit_element(&mut m, 0x0002, 0x0010, b"UI", ts.as_bytes());
         explicit_element(
@@ -135,13 +176,6 @@ fn jxl_instance(ts: &str, rows: u16, columns: u16, codestream: &[u8]) -> Vec<u8>
             b"1.2.826.0.1.3680043.10.1234",
         );
         explicit_element(&mut m, 0x0002, 0x0013, b"SH", b"1");
-        explicit_element(
-            &mut m,
-            0x0002,
-            0x0016,
-            b"UI",
-            b"1.2.840.10008.5.1.4.1.1.2.1",
-        );
         m
     };
     explicit_element(
@@ -179,18 +213,13 @@ fn jxl_instance(ts: &str, rows: u16, columns: u16, codestream: &[u8]) -> Vec<u8>
     explicit_element(&mut d, 0x0028, 0x0102, b"US", &7u16.to_le_bytes());
     explicit_element(&mut d, 0x0028, 0x0103, b"US", &0u16.to_le_bytes());
 
-    // (7FE0,0010) OB, DEFINED length.
-    //
-    // Undefined length is what PS3.5 A.4 permits and is what the decoder path
-    // handles, but the STOW metadata walk has to step over the element to reach
-    // the tags after it, and a defined length is the shape every other
-    // compressed-syntax fixture in this tree uses. The point of this probe is
-    // the DISPATCH, not the encapsulation variant, so the simplest legal
-    // encoding is the right one here.
+    // (7FE0,0010) OB, UNDEFINED length (FFFFFFFF) - PS3.5 A.4 requires it for
+    // encapsulated Pixel Data. The Item structure is otherwise the same: an
+    // empty Basic Offset Table, one Item carrying the codestream, then the
+    // Sequence Delimitation Item.
     let mut items = Vec::new();
     // PS3.5 A.4: the Basic Offset Table is the FIRST Item and is an EMPTY one
-    // for a single fragment (length 0). Without it the Item stream has no
-    // table at all and the reader cannot tell where the frame data starts.
+    // for a single fragment (length 0).
     items.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0, 0x00, 0x00, 0x00, 0x00]);
     items.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
     let item_len = codestream.len() + usize::from(!codestream.len().is_multiple_of(2));
@@ -204,7 +233,9 @@ fn jxl_instance(ts: &str, rows: u16, columns: u16, codestream: &[u8]) -> Vec<u8>
     d.extend_from_slice(&0x0010u16.to_le_bytes());
     d.extend_from_slice(b"OB");
     d.extend_from_slice(&[0, 0]);
-    d.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    // PS3.5 A.4: encapsulated Pixel Data has UNDEFINED length; the Item
+    // structure, not a byte count, carries the framing.
+    d.extend_from_slice(&u32::MAX.to_le_bytes());
     d.extend_from_slice(&items);
     d
 }
@@ -213,6 +244,12 @@ fn jxl_instance(ts: &str, rows: u16, columns: u16, codestream: &[u8]) -> Vec<u8>
 
 struct TestServer {
     addr: SocketAddr,
+    /// Kept so `Drop` can signal the accept loop to stop.
+    shutdown: clarus_core::shutdown::Shutdown,
+    /// The serving thread, joined in `Drop` so a test cannot leave a listener
+    /// (and its temp directory) behind - including when an assertion fails,
+    /// because `Drop` runs on unwind too.
+    handle: Option<std::thread::JoinHandle<()>>,
     _temp: tempfile::TempDir,
 }
 
@@ -260,10 +297,18 @@ impl TestServer {
         let state = Arc::new(state);
         let shutdown = clarus_core::shutdown::Shutdown::new();
         let timeouts = Timeouts::from_secs(10, 30, 5, 60);
-        std::thread::spawn(move || {
-            clarus_server::serve::serve(listener, state, shutdown, timeouts, u32::MAX);
+        // A CLONE of the shutdown goes to the thread; the original stays here so
+        // Drop has something to signal.
+        let thread_shutdown = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            clarus_server::serve::serve(listener, state, thread_shutdown, timeouts, u32::MAX);
         });
-        Self { addr, _temp: temp }
+        Self {
+            addr,
+            shutdown,
+            handle: Some(handle),
+            _temp: temp,
+        }
     }
 
     fn store(&self, instance: &[u8]) {
@@ -432,6 +477,20 @@ fn decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        // Signal first, then join: the thread only exits once the accept loop
+        // observes the flag, and joining before signalling would block until
+        // the next connection (which never comes).
+        self.shutdown.request_stop();
+        if let Some(handle) = self.handle.take() {
+            // The temp directory is removed by `_temp`'s own Drop, which runs
+            // AFTER this one, so the server is not deleted underneath itself.
+            let _ = handle.join();
+        }
+    }
+}
+
 fn frame_path() -> String {
     format!("/dicomweb/studies/{STUDY}/series/{SERIES}/instances/{SOP}/frames/1")
 }
@@ -445,6 +504,25 @@ fn every_jxl_transfer_syntax_is_dispatched_to_frames_unchanged() {
     for (ts, name, codestream, rows, columns) in CODECS {
         let srv = TestServer::start();
         let instance = jxl_instance(ts, rows, columns, codestream);
+        // PS3.5 A.4: encapsulated Pixel Data has UNDEFINED length. Asserted on
+        // the fixture itself so a defined-length regression cannot make the rest
+        // of this test pass against a non-conformant encapsulation.
+        assert!(
+            has_undefined_length_pixel_data(&instance),
+            "{name}: the fixture must carry undefined-length (FFFFFFFF) Pixel Data"
+        );
+        // PS3.10 Table 7.1-1: (0002,0002) holds the Media Storage SOP Class UID,
+        // and (0002,0016) is Source Application Entity Title - not a class UID.
+        assert!(
+            !has_tag(&instance, (0x0002, 0x0016)),
+            "{name}: a Part 10 File Meta block must not carry a class UID at (0002,0016)"
+        );
+        assert!(
+            has_tag(&instance, (0x0002, 0x0001))
+                && has_tag(&instance, (0x0002, 0x0002))
+                && has_tag(&instance, (0x0002, 0x0003)),
+            "{name}: the File Meta block needs the (0002,0001/0002/0003) Type 1 set"
+        );
         // Parse the fixture with the SAME parser STOW uses, so a rejection
         // names the attribute rather than surfacing as an opaque 400.
         let parser = clarus_adapters::dicom_rs::DicomRsParser;

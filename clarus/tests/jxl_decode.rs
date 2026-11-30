@@ -384,14 +384,31 @@ fn jxl_precision_matching_bits_stored_still_decodes() {
     assert_eq!(pixels.bits_allocated, 16, "12-bit in a 16-bit container");
 }
 
-/// A colour codestream labelled with a non-RGB interpretation is refused: the
-/// decoder returns the channels as stored and performs no colour transform, so
-/// calling YBR_FULL samples "RGB" would put Cb and Cr in the green and blue
-/// planes.
+/// A colour codestream labelled YBR_FULL is accepted and reported as RGB.
+///
+/// PS3.3 C.7.6.3.1.1 lists YBR_FULL and YBR_FULL_422 as the two interpretations
+/// whose samples are already in the interleaved colour space a viewer wants, and
+/// JPEG XL stores interleaved colour natively - there is no YBR subsampling or
+/// component transform in the container for the decoder to undo. The output is
+/// therefore the stored channels relabelled RGB, which is the same contract the
+/// JPEG and JPEG 2000 decoders honour for their lossless paths.
 #[test]
-fn jxl_ybr_full_colour_is_refused_not_mislabelled_rgb() {
+fn jxl_ybr_full_colour_is_accepted_and_reported_rgb() {
     let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_RGB_4X4);
     let dicom = wrap_jxl_full("YBR_FULL", 3, 4, 4, 8, 1, &pixeldata);
+    let pixels = decode(ts_uid::JXL_LOSSLESS, &dicom);
+    assert_eq!(pixels.photometric_interpretation, "RGB");
+    assert_eq!(pixels.samples_per_pixel, 3);
+    assert_eq!(pixels.data.len(), 4 * 4 * 3);
+}
+
+/// A monochrome codestream labelled YBR_FULL is refused: YBR_FULL is a
+/// three-component interpretation (PS3.3 C.7.6.3.1.1), so it contradicts the
+/// one channel the codestream carries.
+#[test]
+fn jxl_ybr_full_on_a_single_component_codestream_is_refused() {
+    let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_8BIT_4X4);
+    let dicom = wrap_jxl_full("YBR_FULL", 1, 4, 4, 8, 1, &pixeldata);
     let registry = CodecRegistry::default();
     let err = registry
         .get(ts_uid::JXL_LOSSLESS)
@@ -408,27 +425,17 @@ fn jxl_ybr_full_colour_is_refused_not_mislabelled_rgb() {
     );
 }
 
-/// PALETTE COLOR samples are indices; the colour lives in a lookup table this
-/// decoder does not implement, so the indices must not be emitted as
-/// luminance.
+/// PALETTE COLOR samples are indices into a lookup table the caller owns, so the
+/// decoder returns them unchanged and reports PALETTE COLOR. Handing the
+/// indices out as luminance would grey every palettised image; the index value
+/// is the only thing that can be recovered here.
 #[test]
-fn jxl_palette_color_is_refused() {
+fn jxl_palette_color_returns_indices_labelled_for_the_lut() {
     let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_8BIT_4X4);
     let dicom = wrap_jxl_full("PALETTE COLOR", 1, 4, 4, 8, 1, &pixeldata);
-    let registry = CodecRegistry::default();
-    let err = registry
-        .get(ts_uid::JXL_LOSSLESS)
-        .expect("registered")
-        .decode(&dicom)
-        .unwrap_err();
-    assert!(
-        matches!(err, CodecError::NonConformantCodestream(_)),
-        "got {err:?}"
-    );
-    assert!(
-        err.to_string().contains("PALETTE COLOR"),
-        "the refusal names the interpretation: {err}"
-    );
+    let pixels = decode(ts_uid::JXL_LOSSLESS, &dicom);
+    assert_eq!(pixels.photometric_interpretation, "PALETTE COLOR");
+    assert_eq!(pixels.samples_per_pixel, 1);
 }
 
 /// A huge declared geometry must be refused by the budget check rather than

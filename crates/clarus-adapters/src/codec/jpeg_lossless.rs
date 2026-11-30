@@ -139,29 +139,54 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError>
     let rows = info.height;
     let columns = info.width;
     // PS3.3 C.7.6.3.1.1: the component count is a property of the COLOUR
-    // format, not of the bit depth. Deriving it from the pixel format alone put
-    // L16 in the same arm as L8, so the `bits == 16 && samples == 3` branch
-    // below was unreachable: `bits` is 16 only when the format is L16, and L16
-    // always yielded one sample. jpeg-decoder exposes no 16-bit colour format,
-    // so a 16-bit colour codestream cannot be produced here at all - which is
-    // what the code now says instead of carrying dead code that implies it can.
+    // format, not of the bit depth.
+    //
+    // CMYK32 is FOUR 8-bit channels. Matching it with `_ => 3` classified it as
+    // three samples and handed its interleaved CMYK bytes to a three-channel
+    // de-interleave: every pixel boundary after the first shifted by one
+    // sample and a quarter of the data was dropped, while the call returned
+    // success. DICOM has no CMYK photometric interpretation for JPEG Lossless,
+    // and no conversion from CMYK exists here, so the honest answer is to
+    // refuse it rather than mis-split it.
+    if info.pixel_format == jpeg_decoder::PixelFormat::CMYK32 {
+        return Err(CodecError::NonConformantCodestream(
+            "JPEG Lossless: four-component (CMYK) codestream has no DICOM photometric \
+             interpretation and no CMYK conversion exists in this decoder"
+                .into(),
+        ));
+    }
     let samples = match info.pixel_format {
         jpeg_decoder::PixelFormat::L8 | jpeg_decoder::PixelFormat::L16 => 1,
         _ => 3,
     };
-    let bits = if info.pixel_format == jpeg_decoder::PixelFormat::L16 {
-        16
-    } else {
-        8
+    // PS3.3 C.7.6.3.1.1 with the JPEG Lossless process: the decoder's reported
+    // output format fixes the sample width. Only L16 is 16-bit, and it is
+    // monochrome, so a three-component frame is necessarily 8-bit - the
+    // container width is derived from the FORMAT rather than assumed, and the
+    // pair is refused if a future crate version reports something this decoder
+    // cannot represent.
+    let bits = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L16 => 16u8,
+        jpeg_decoder::PixelFormat::L8 => 8,
+        // RGB24 and anything else the crate may add: 8 bits per component. A
+        // 16-bit colour output would be reported here as its own format, and
+        // the guard below refuses it instead of truncating to RGB24.
+        other => {
+            let per_component = other.pixel_bytes() / decoded_sample_count_per_pixel(other);
+            if per_component != 1 {
+                return Err(CodecError::DecodeFailed(format!(
+                    "JPEG Lossless: colour output {other:?} carries {per_component} byte(s) per \
+                     component, which this decoder cannot de-interleave"
+                )));
+            }
+            8
+        }
     };
-    debug_assert!(
-        !(bits == 16 && samples == 3),
-        "jpeg-decoder exposes no 16-bit colour format; this branch is unreachable"
-    );
 
     let planar = if samples == 3 {
         let pc = rows as usize * columns as usize;
-        // 8-bit only: see above. The former `if bits == 16` arm could not run.
+        // 8-bit only: the `bits` computation above refuses any colour format
+        // carrying more than one byte per component.
         interleaved_to_planar(&pixels, pc)
     } else {
         pixels

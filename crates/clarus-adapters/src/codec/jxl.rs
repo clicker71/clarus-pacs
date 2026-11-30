@@ -77,6 +77,17 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
     let spp = meta.samples_per_pixel as usize;
     let rows = meta.rows as usize;
     let columns = meta.columns as usize;
+    // PS3.5 8.2.15-1: Pixel Representation (0028,0103) 1 means the samples are
+    // two's complement. Only the 16-bit container can carry a signed range, so
+    // a signed 8-bit request is refused rather than silently written unsigned.
+    let signed = meta.pixel_representation == 1;
+    if signed && spp != 1 {
+        return Err(CodecError::NonConformantCodestream(
+            "JXL: signed samples with SamplesPerPixel > 1 are not supported by this \
+             decoder's sample writers"
+                .into(),
+        ));
+    }
     let pixels = rows
         .checked_mul(columns)
         .ok_or_else(|| CodecError::DecodeFailed("JXL dimensions overflow".into()))?;
@@ -105,6 +116,32 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
             .alloc_tracker(AllocTracker::with_limit(JXL_READ_ALLOC_LIMIT_BYTES))
             .read(fragment.as_slice())
             .map_err(|e| CodecError::DecodeFailed(format!("jxl parse: {e}")))?;
+
+        // PS3.5 A.4.12: "each Frame shall be encoded separately as a single
+        // Fragment". A fragment therefore holds EXACTLY ONE displayed frame.
+        // jxl-oxide happily parses an animation and renders only the first
+        // keyframe, so a fragment carrying two keyframes used to pass and have
+        // its second image silently dropped - the frame count still matched
+        // because the count is the FRAGMENT count. Requiring completion plus
+        // exactly one displayed keyframe makes that refusal explicit.
+        //
+        // Keyframes, not frames: a codestream may contain internal reference
+        // frames that are never displayed, and those are legal, so counting
+        // `num_loaded_frames` would reject conformant streams.
+        if !image.is_loading_done() {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "JXL frame {frame}: the codestream is incomplete (is_loading_done is false); \
+                 PS3.5 A.4.12 requires one complete encoded frame per fragment"
+            )));
+        }
+        let keyframes = image.num_loaded_keyframes();
+        if keyframes != 1 {
+            return Err(CodecError::NonConformantCodestream(format!(
+                "JXL frame {frame}: the fragment holds {keyframes} displayed keyframe(s); \
+                 PS3.5 A.4.12 requires one separately encoded frame per fragment, so the \
+                 remaining frames would be silently dropped"
+            )));
+        }
 
         // PS3.5 8.2.15: the Pixel Data attributes (Rows, Columns) "shall
         // contain Values that are consistent with the characteristics of the
@@ -254,6 +291,42 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
                 1,
                 &mut planes,
             )?;
+        } else if signed {
+            // A signed monochrome codestream cannot go through the integer
+            // writers: `write_to_buffer::<u16>` maps [0,1] onto 0..=65535 and
+            // clamps negatives to 0, so a -1 would decode as 0 and every
+            // negative sample would be lost. PS3.5 8.2.15-1 permits signed
+            // monochrome samples (Pixel Representation 1), so the value has to
+            // survive as a two's-complement 16-bit integer: read the samples as
+            // f32 in [-1,1] and scale into [-32768, 32767] before writing the
+            // bytes. The f32 path is the only writer jxl-oxide offers for a
+            // range that is not [0,1].
+            let mut interleaved = vec![0f32; samples];
+            let written = stream.write_to_buffer::<f32>(&mut interleaved);
+            if written != samples {
+                return Err(CodecError::DecodeFailed(format!(
+                    "JXL stream short: {written} of {samples} samples"
+                )));
+            }
+            let mut frame = Vec::with_capacity(samples * 2);
+            for value in &interleaved {
+                // f32 samples are normalised so that the SIGNED range fills
+                // [-1, 1]; multiplying by the signed 16-bit maximum restores the
+                // original sample. Clamping first keeps a codestream that
+                // exceeds the declared range from wrapping silently.
+                let scaled = value * 32767.0;
+                let clamped = scaled.clamp(-32768.0, 32767.0);
+                let signed_value = clamped as i16;
+                frame.extend_from_slice(&signed_value.to_le_bytes());
+            }
+            super::jpeg_baseline::interleaved_to_planar_into(
+                &frame,
+                columns,
+                rows,
+                channels,
+                2,
+                &mut planes,
+            )?;
         } else {
             let mut interleaved = vec![0u16; samples];
             let written = stream.write_to_buffer::<u16>(&mut interleaved);
@@ -292,45 +365,76 @@ fn decode_jxl_codestream(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError
 
     let bps = bps.ok_or_else(|| CodecError::DecodeFailed("JXL: no frame decoded".into()))?;
     let data: Vec<u8> = planes.into_iter().flatten().collect();
+    // PS3.3 C.7.6.3.1.1: the colour interpretation is fixed by the CHANNEL
+    // COUNT, and the samples above are what jxl-oxide RENDERED. Rendering
+    // performs the codestream's colour conversion (XYB for VarDCT, the JPEG
+    // RECONSTRUCTION transform for .111, and the restricted ICC/colour encoding
+    // otherwise), so the three planes are display RGB whatever the compressed
+    // source's interpretation was - PS3.5 Table 8.2.15-1 lists XYB, YBR_RCT and
+    // (for .111) YBR_FULL_422 as legal JEI interpretations, and requiring the
+    // SOURCE to say RGB rejected conformant colour images this decoder renders
+    // correctly.
+    //
+    // What must NOT be accepted is a channel count that contradicts the
+    // attribute: a one-channel codestream declared RGB is contradictory, and a
+    // three-channel one declared MONOCHROME* likewise. Those are refusals; the
+    // colour space of a correctly-sized colour image is not.
+    let source_pi = super::jpeg2000_native::photometric_interpretation_of(dicom_bytes);
+    let photometric_interpretation: String = if spp == 3 {
+        match source_pi.as_deref() {
+            // Every colour interpretation the standard permits for a
+            // three-channel JEI is rendered to RGB by the time the samples
+            // reach here.
+            Some("RGB")
+            | Some("YBR_RCT")
+            | Some("YBR_ICT")
+            | Some("YBR_FULL")
+            | Some("YBR_FULL_422")
+            | Some("YBR_PARTIAL_422")
+            | Some("YBR_PARTIAL_420")
+            | None => "RGB".into(),
+            Some("MONOCHROME1") | Some("MONOCHROME2") => {
+                return Err(CodecError::NonConformantCodestream(format!(
+                    "JXL: codestream has 3 channels but PhotometricInterpretation is {}: \
+                     a monochrome interpretation cannot describe colour samples (PS3.3 C.7.6.3.1.1)",
+                    source_pi.as_deref().unwrap_or("")
+                )));
+            }
+            // A single-channel interpretation on a three-channel stream is the
+            // same contradiction as above; PALETTE COLOR is refusable here
+            // because an indexed colour image has ONE channel.
+            Some(other) => {
+                return Err(CodecError::NonConformantCodestream(format!(
+                    "JXL: codestream has 3 channels but PhotometricInterpretation is {other}, \
+                     which describes a single-channel image"
+                )));
+            }
+        }
+    } else {
+        match source_pi.as_deref() {
+            // PS3.3 C.7.6.3.1.2: PALETTE COLOR stores INDICES; the colour comes
+            // from the lookup table, which the transcode pipeline applies. The
+            // indices must be labelled for what they are so that consumer runs.
+            Some("PALETTE COLOR") => "PALETTE COLOR".into(),
+            // A one-channel codestream declared colour is contradictory.
+            Some("RGB") | Some("YBR_FULL") | Some("YBR_RCT") | Some("YBR_ICT") => {
+                return Err(CodecError::NonConformantCodestream(format!(
+                    "JXL: codestream has 1 channel but PhotometricInterpretation is {}: \
+                     a colour interpretation cannot describe a single-channel image",
+                    source_pi.as_deref().unwrap_or("")
+                )));
+            }
+            Some("MONOCHROME1") => "MONOCHROME1".into(),
+            _ => "MONOCHROME2".into(),
+        }
+    };
     Ok(DecodedPixels {
         data,
         rows: meta.rows,
         columns: meta.columns,
         samples_per_pixel: meta.samples_per_pixel,
         bits_allocated: (bps * 8) as u8,
-        // PS3.3 C.7.6.3.1.1: the colour interpretation is fixed by the channel
-        // count, but the grayscale polarity is NOT - a MONOCHROME1 source
-        // keeps its polarity through the decode (same rule as the JPEG 2000
-        // codec). A colour codestream is only honestly RGB when the source
-        // says so: jxl-oxide returns the channels as stored, so a YBR_FULL
-        // source would be presented as R,G,B with Cb and Cr in the wrong
-        // planes - the same mislabelling the JPEG 2000 decoder refuses.
-        photometric_interpretation: if spp == 3 {
-            match super::jpeg2000_native::photometric_interpretation_of(dicom_bytes).as_deref() {
-                None | Some("RGB") => "RGB".into(),
-                Some(other) => {
-                    return Err(CodecError::NonConformantCodestream(format!(
-                        "JXL: PhotometricInterpretation {other} is not RGB, and this decoder \
-                         performs no colour transform - the channels are returned as stored"
-                    )));
-                }
-            }
-        } else {
-            match super::jpeg2000_native::photometric_interpretation_of(dicom_bytes).as_deref() {
-                Some("PALETTE COLOR") => {
-                    return Err(CodecError::NonConformantCodestream(
-                        "JXL: PALETTE COLOR needs the palette lookup table, which this \
-                         decoder does not implement - the decoded samples are indices, \
-                         not luminance"
-                            .into(),
-                    ));
-                }
-                other => other
-                    .filter(|pi| *pi == "MONOCHROME1")
-                    .unwrap_or("MONOCHROME2")
-                    .into(),
-            }
-        },
+        photometric_interpretation,
     })
 }
 

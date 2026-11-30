@@ -20,7 +20,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
+use clarus_adapters::codec::ts_uid;
 use clarus_core::http::conn::Timeouts;
+use clarus_core::http::status;
 use clarus_server::config::Config;
 use clarus_server::shadow::ShadowTier;
 use clarus_server::sse_fanout::DualEventSink;
@@ -29,6 +31,10 @@ use clarus_server::state::AppState;
 const STUDY: &str = "1.2.826.0.1.3680043.10.1234.9501";
 const SERIES: &str = "1.2.826.0.1.3680043.10.1234.9502";
 const SOP: &str = "1.2.826.0.1.3680043.10.1234.9503";
+
+/// Enhanced CT Image Storage SOP Class UID, from
+/// `standard/ps3.6/sop-class-uids.json`.
+const ENHANCED_CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2.1";
 
 /// The real codestreams already used by `jxl_decode.rs`, so the probe runs
 /// against bytes an independent encoder produced rather than a fabricated
@@ -39,27 +45,15 @@ const JXL_JBR: &[u8] = include_bytes!("fixtures/jxl/jbr_200x200.jxl");
 
 /// The three JPEG XL transfer syntaxes, each with its own fixture.
 const CODECS: [(&str, &str, &[u8], u16, u16); 3] = [
+    (ts_uid::JXL_LOSSLESS, "JPEG XL Lossless", JXL_LOSSLESS, 4, 4),
     (
-        "1.2.840.10008.1.2.4.110",
-        "JPEG XL Lossless",
-        JXL_LOSSLESS,
-        4,
-        4,
-    ),
-    (
-        "1.2.840.10008.1.2.4.111",
+        ts_uid::JXL_JPEG_RECOMPRESSION,
         "JPEG XL JPEG Recompression",
         JXL_JBR,
         200,
         200,
     ),
-    (
-        "1.2.840.10008.1.2.4.112",
-        "JPEG XL VarDCT",
-        JXL_VARDCT,
-        200,
-        200,
-    ),
+    (ts_uid::JXL, "JPEG XL VarDCT", JXL_VARDCT, 200, 200),
 ];
 
 /// Append one Explicit VR Little Endian element, padding the value to an even
@@ -163,7 +157,7 @@ fn jxl_instance(ts: &str, rows: u16, columns: u16, codestream: &[u8]) -> Vec<u8>
             0x0002,
             0x0002,
             b"UI",
-            b"1.2.840.10008.5.1.4.1.1.2.1",
+            ENHANCED_CT_IMAGE_STORAGE.as_bytes(),
         );
         explicit_element(&mut m, 0x0002, 0x0003, b"UI", SOP.as_bytes());
         // UI values carry no explicit NUL here: `explicit_element` pads them.
@@ -191,7 +185,7 @@ fn jxl_instance(ts: &str, rows: u16, columns: u16, codestream: &[u8]) -> Vec<u8>
         0x0008,
         0x0016,
         b"UI",
-        b"1.2.840.10008.5.1.4.1.1.2.1\0",
+        ENHANCED_CT_IMAGE_STORAGE.as_bytes(),
     );
     explicit_element(&mut d, 0x0008, 0x0018, b"UI", SOP.as_bytes());
     // PS3.5 7.1: the Data Set is ordered by ascending tag. An out-of-order
@@ -314,7 +308,7 @@ impl TestServer {
     fn store(&self, instance: &[u8]) {
         let r = self.post("/dicomweb/studies", "application/dicom", instance);
         assert!(
-            r.status == 200 || r.status == 202,
+            r.status == status::OK || r.status == status::ACCEPTED,
             "STOW must be accepted, got {}: {}",
             r.status,
             String::from_utf8_lossy(&r.body)
@@ -497,10 +491,10 @@ impl Drop for TestServer {
             // test - and it would do so during unwinding when the test is already
             // failing for another reason. `thread::panicking()` distinguishes the
             // two: report the join failure only when nothing else is unwinding.
-            if let Err(payload) = handle.join() {
-                if !std::thread::panicking() {
-                    panic!("the serving thread panicked: {payload:?}");
-                }
+            if let Err(payload) = handle.join()
+                && !std::thread::panicking()
+            {
+                panic!("the serving thread panicked: {payload:?}");
             }
         }
     }
@@ -510,7 +504,67 @@ fn frame_path() -> String {
     format!("/dicomweb/studies/{STUDY}/series/{SERIES}/instances/{SOP}/frames/1")
 }
 
+/// The value of one header field in a part, matched case-insensitively.
+fn part_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// Validate a frame part's Content-Type: media type `image/jxl` plus a
+/// `transfer-syntax=` parameter naming `ts`.
+///
+/// A part may carry any number of OTHER headers, and the earlier check searched
+/// the whole header block for the two substrings - so a part whose
+/// `Content-Type` was `application/octet-stream` with an `X-Debug:` line that
+/// happened to spell `image/jxl; transfer-syntax=...` passed both checks. The
+/// media type and its parameter must come from the Content-Type field itself.
+fn validate_jxl_part_content_type(head: &str, ts: &str) -> Result<(), String> {
+    let content_type = part_header(head, "content-type")
+        .ok_or_else(|| "the part has no Content-Type header".to_string())?;
+    let mut params = content_type.split(';');
+    let media_type = params.next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("image/jxl") {
+        return Err(format!(
+            "Content-Type media type is {media_type:?}, expected image/jxl"
+        ));
+    }
+    let has_transfer_syntax = params.any(|param| {
+        param.split_once('=').is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("transfer-syntax") && value.trim() == ts
+        })
+    });
+    if !has_transfer_syntax {
+        return Err(format!(
+            "Content-Type has no transfer-syntax={ts} parameter: {content_type:?}"
+        ));
+    }
+    Ok(())
+}
+
 // -- The probe -----------------------------------------------------------
+
+/// D3: the Content-Type check reads the Content-Type field, not every header.
+/// A lying part whose media type is octet-stream but whose X-Debug header
+/// spells the JXL tokens must be rejected.
+#[test]
+fn a_part_whose_media_type_is_not_image_jxl_is_rejected() {
+    let ts = ts_uid::JXL_LOSSLESS;
+    let lying = format!(
+        "Content-Type: application/octet-stream\r\nX-Debug: image/jxl; transfer-syntax={ts}\r\n"
+    );
+    assert!(
+        validate_jxl_part_content_type(&lying, ts).is_err(),
+        "a lying part must not pass"
+    );
+
+    let good = format!("Content-Type: image/jxl; transfer-syntax={ts}\r\n");
+    assert!(
+        validate_jxl_part_content_type(&good, ts).is_ok(),
+        "a correct part passes"
+    );
+}
 
 /// Each JPEG XL transfer syntax, stored once, is served at `/frames/1` as the
 /// UNCHANGED codestream with `image/jxl` and its own `transfer-syntax`.
@@ -559,7 +613,7 @@ fn every_jxl_transfer_syntax_is_dispatched_to_frames_unchanged() {
         let plain = srv.get(&frame_path(), &[]);
         assert_eq!(
             plain.status,
-            200,
+            status::OK,
             "{name}: /frames/1 with no Accept must serve the instance, got {}: {}",
             plain.status,
             String::from_utf8_lossy(&plain.body)
@@ -569,7 +623,7 @@ fn every_jxl_transfer_syntax_is_dispatched_to_frames_unchanged() {
         let r = srv.get(&frame_path(), &[("Accept", &accept)]);
         assert_eq!(
             r.status,
-            200,
+            status::OK,
             "{name}: /frames/1 must serve a stored JXL instance, got {}: {}",
             r.status,
             String::from_utf8_lossy(&r.body)
@@ -579,14 +633,8 @@ fn every_jxl_transfer_syntax_is_dispatched_to_frames_unchanged() {
         assert_eq!(parts.len(), 1, "{name}: one frame is one part");
         let (head, body) = &parts[0];
 
-        assert!(
-            head.to_ascii_lowercase().contains("image/jxl"),
-            "{name}: the part media type is image/jxl, got {head:?}"
-        );
-        assert!(
-            head.contains(&format!("transfer-syntax={ts}")),
-            "{name}: the part names its own syntax, got {head:?}"
-        );
+        validate_jxl_part_content_type(head, ts)
+            .unwrap_or_else(|e| panic!("{name}: {e}, got part headers {head:?}"));
         // "served as-is": the stored fragment must come back byte-for-byte. A
         // decode-and-reencode would also produce a decodable frame, so the
         // comparison is the only assertion that proves the pass-through.

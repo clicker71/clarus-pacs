@@ -687,7 +687,9 @@ fn build_encapsulated_pixeldata(fragments: &[Vec<u8>]) -> Vec<u8> {
 /// before the codestream was even looked at.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum BitWidthPolicy {
-    /// 8 or 16 only (JPEG-LS, JPEG XL).
+    /// 8 only (JPEG Baseline, whose Sequential DCT is 8-bit by construction).
+    Eight,
+    /// 8 or 16 only (JPEG-LS, JPEG XL, RLE).
     EightOrSixteen,
     /// 1, 8 or 16 (JPEG 2000, which can carry a bit-plane image).
     Jpeg2000,
@@ -728,9 +730,13 @@ pub(crate) fn parse_meta_with_policy(
     let bits_allocated: u8 = match find_tag_us_checked(data, TAG_BITS_ALLOCATED)? {
         None => 8,
         // PS3.5 8.1.1: Bits Allocated is 1 or a multiple of 8. Which of those a
-        // codec accepts is per syntax - see `BitWidthPolicy`.
+        // codec accepts is per syntax - see `BitWidthPolicy`. 16 is the 16-bit
+        // container of JPEG-LS / JPEG 2000 / JPEG XL / RLE; JPEG Baseline's
+        // Sequential DCT is 8-bit, so `Eight` refuses it rather than decoding
+        // a 16-bit value the syntax cannot carry.
         Some(1) if policy == BitWidthPolicy::Jpeg2000 => 1,
-        Some(v @ 8..=16) if v.is_multiple_of(8) => v as u8,
+        Some(8) => 8,
+        Some(16) if policy != BitWidthPolicy::Eight => 16,
         Some(other) => {
             return Err(CodecError::InvalidMetadata(format!(
                 "unsupported BitsAllocated {other} for this transfer syntax"
@@ -1708,13 +1714,6 @@ mod tests {
         );
     }
 
-    /// R-01: BitsStored (0028,0101) is what the codec reports, not
-    /// BitsAllocated (0028,0100) - a 12-bit-in-16 CT declares 16 there.
-    ///
-    /// PS3.5 8.1.1 makes BitsStored the count of bits that carry signal and
-    /// forbids it from exceeding BitsAllocated. Reading the container width
-    /// made the transcode write BitsStored=16 / HighBit=15 for a 12-bit
-    /// source, so a viewer rendered four uninitialised bits as signal.
     /// PS3.5 6.2 Table 6.2-1: NumberOfFrames is IS, a SIGNED 32-bit integer.
     /// "2147483648" is one past i32::MAX, so no conformant IS can hold it -
     /// parsing as u32 let it through and the frame loop was sized from a value
@@ -1791,10 +1790,13 @@ mod tests {
         );
     }
 
-    /// PS3.3 C.7.6.3.1.1: BitsStored is the count of bits that carry signal, not
-    /// the container width. Reading BitsAllocated here made the transcode write
-    /// BitsStored=16 / HighBit=15 for a 12-bit source, so a viewer rendered four
-    /// uninitialised bits as signal.
+    /// R-01: BitsStored (0028,0101) is what the codec reports, not
+    /// BitsAllocated (0028,0100) - a 12-bit-in-16 CT declares 16 there.
+    ///
+    /// PS3.5 8.1.1 makes BitsStored the count of bits that carry signal and
+    /// forbids it from exceeding BitsAllocated. Reading the container width
+    /// made the transcode write BitsStored=16 / HighBit=15 for a 12-bit
+    /// source, so a viewer rendered four uninitialised bits as signal.
     #[test]
     fn the_codec_reports_bits_stored_not_bits_allocated() {
         let mut out = Vec::new();

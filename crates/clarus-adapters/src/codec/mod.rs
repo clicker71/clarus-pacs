@@ -336,6 +336,13 @@ impl std::fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
+/// PS3.5 6.2 Table 6.2-1: the binary VRs, whose odd-length values pad with
+/// NUL (00H) rather than SPACE (20H).
+#[cfg(test)]
+fn is_binary_vr(vr: &str) -> bool {
+    matches!(vr, "OB" | "OD" | "OF" | "OL" | "OV" | "OW" | "UN")
+}
+
 /// Append one Explicit VR Little Endian element to `out`, with the VR taken
 /// from the data dictionary for `(group, element)`.
 ///
@@ -369,11 +376,17 @@ pub(crate) fn append_explicit_le_element(out: &mut Vec<u8>, tag: (u16, u16), val
     let vr_bytes: [u8; 2] = vr.as_bytes().try_into().unwrap_or(*b"UN");
     let mut value = value.to_vec();
     if !value.len().is_multiple_of(2) {
-        // PS3.5 6.2 Table 6.2-1: UI pads with NUL, every other character VR
-        // pads with SPACE. PN was in neither list before, so a person name was
-        // padded with a NUL - and the same NUL would then be read back as part
-        // of the name.
-        let pad = if vr == "UI" { 0x00 } else { b' ' };
+        // PS3.5 6.2 Table 6.2-1: character-string VRs pad with SPACE (20H)
+        // except UI, which pads with NUL (00H); the binary VRs
+        // (OB/OD/OF/OL/OV/OW/UN) are not character strings and pad with NUL.
+        // Padding every non-UI VR with SPACE wrote a SPACE into the middle of
+        // an OB value, which a reader that trusts the pad rule then treated as
+        // data.
+        let pad = if vr == "UI" || is_binary_vr(vr) {
+            0x00
+        } else {
+            b' '
+        };
         value.push(pad);
     }
     let long_form = is_long_form_vr(&vr_bytes);
@@ -1369,6 +1382,20 @@ mod tests {
             *out.last().expect("value written"),
             0x00,
             "UI pads with NUL"
+        );
+    }
+
+    /// PS3.5 6.2 Table 6.2-1: the binary VRs (OB/OD/OF/OL/OV/OW/UN) pad an
+    /// odd-length value with NUL, not SPACE - a SPACE pad would be read back
+    /// as part of the byte stream.
+    #[test]
+    fn a_binary_value_is_padded_with_nul() {
+        let mut out = Vec::new();
+        append_explicit_le_element(&mut out, (0x7FE0, 0x0010), b"\x01\x02\x03");
+        assert_eq!(
+            *out.last().expect("value written"),
+            0x00,
+            "OB pads with NUL"
         );
     }
 

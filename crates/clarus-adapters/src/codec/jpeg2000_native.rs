@@ -232,6 +232,38 @@ pub(crate) fn photometric_interpretation_of(data: &[u8]) -> Option<String> {
     }
 }
 
+/// The significant bit depth the j2k encoders must be told, validated against
+/// the container.
+///
+/// `J2kLosslessSamples::new` / `J2kLossySamples::new` take the SIGNIFICANT
+/// width (`bit_depth`), not the container width: `raw_pixel_bytes_per_sample`
+/// (j2k encode/samples.rs) sizes each sample from it. Feeding BitsAllocated
+/// wrote a 16-bit codestream for a 12-bit source, and the round-trip then
+/// disagreed with the declared BitsStored. DICOM's BitsStored (0028,0101) is
+/// exactly that quantity (PS3.5 8.1.1), so it is what the encoders receive -
+/// validated, because this is a public encoder and `meta.bits_stored` is
+/// caller-supplied.
+fn encoder_bit_depth(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<u8, CodecError> {
+    let bits_stored = meta.bits_stored;
+    if bits_stored == 0 || bits_stored > pixels.bits_allocated {
+        return Err(CodecError::EncodeFailed(format!(
+            "J2K: BitsStored {bits_stored} is outside 1..=BitsAllocated {} (PS3.5 8.1.1)",
+            pixels.bits_allocated
+        )));
+    }
+    // The interleaved buffer is laid out at the CONTAINER width, so the
+    // significant width must round to the same byte count or j2k's geometry
+    // check sees a buffer of the wrong length (a BitsStored=8 value in a
+    // 16-bit container is one byte per sample to j2k and two here).
+    if bits_stored.div_ceil(8) != pixels.bits_allocated.div_ceil(8) {
+        return Err(CodecError::EncodeFailed(format!(
+            "J2K: BitsStored {bits_stored} does not fill the {}-bit container byte width",
+            pixels.bits_allocated
+        )));
+    }
+    Ok(bits_stored)
+}
+
 fn encode_lossless(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
     let interleaved = encoder_samples(pixels, meta)?;
     let samples = J2kLosslessSamples::new(
@@ -239,7 +271,7 @@ fn encode_lossless(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, 
         pixels.columns as u32,
         pixels.rows as u32,
         pixels.samples_per_pixel as u16,
-        pixels.bits_allocated,
+        encoder_bit_depth(pixels, meta)?,
         // DICOM PixelRepresentation (0028,0103): 1 = signed two's
         // complement. Encoding PR=1 samples as unsigned shifts the
         // values (corpus-proven: 506/626 signed files failed the
@@ -261,7 +293,7 @@ fn encode_lossy(pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, Cod
         pixels.columns as u32,
         pixels.rows as u32,
         pixels.samples_per_pixel as u16,
-        pixels.bits_allocated,
+        encoder_bit_depth(pixels, meta)?,
         // Same PixelRepresentation rule as the lossless path above.
         meta.pixel_representation == 1,
     )
@@ -568,6 +600,21 @@ fn split_j2k_at_codestream_endings(
     Ok(out)
 }
 
+/// Whether the codestream's COD marker declares a multi-component transform
+/// (RCT or ICT).
+///
+/// j2k 0.10 reads the transform from COD (`tile.mct = cod.mct`) and applies
+/// its inverse during decode (`direct_plan.rs`), so a transformed codestream
+/// yields RGB samples whatever the DICOM PhotometricInterpretation says.
+/// `j2k_core::types::Colorspace` carries the Rct/Ict variants but the crate
+/// does not re-export the type, so the derived Debug form is the nameable
+/// signal: a 3-component codestream with no transform reports `Rgb`, a
+/// reversible one `Rct` and an irreversible one `Ict` (j2k parse/mod.rs
+/// `infer_colorspace`).
+fn codestream_applies_mct(colorspace: &impl core::fmt::Debug) -> bool {
+    matches!(format!("{colorspace:?}").as_str(), "Rct" | "Ict")
+}
+
 /// Decode an encapsulated DICOM object whose fragments are a JPEG 2000 or
 /// HTJ2K codestream. Both share the codestream syntax (ISO/IEC 15444-1 vs
 /// -15 differ only in the block coder named by the CAP marker), so one path
@@ -627,6 +674,7 @@ fn decode_j2k_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
     let spp = meta.samples_per_pixel as usize;
     let mut bps: Option<usize> = None;
     let mut bits: Option<u8> = None;
+    let mut mct: Option<bool> = None;
     // One plane per component. Monochrome writes its single plane directly;
     // colour collects a plane per channel per frame and assembles below, so
     // the buffer is frame-major per plane: all frames of R, then G, then B.
@@ -672,6 +720,22 @@ fn decode_j2k_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
             return Err(CodecError::NonConformantCodestream(format!(
                 "J2K codestream has {components} components but SamplesPerPixel={spp}: non-conformant DICOM"
             )));
+        }
+        // PS3.5 8.2.4: a codestream may carry a multi-component transform
+        // (RCT/ICT) in COD, and j2k applies its inverse during decode - so a
+        // YBR_FULL object whose codestream still declares a transform yields
+        // RGB bytes and must be labelled RGB. Tracked per frame for the label
+        // at the end; every frame must agree, as with precision.
+        let frame_mct = codestream_applies_mct(&info.colorspace);
+        match mct {
+            None => mct = Some(frame_mct),
+            Some(m) if m != frame_mct => {
+                return Err(CodecError::NonConformantCodestream(format!(
+                    "J2K frame {frame} changes the multi-component transform; one value for \
+                     the whole image is required (PS3.5 8.1.1)"
+                )));
+            }
+            Some(_) => {}
         }
         // PS3.5 8.1.1: one BitsStored for the whole image, so every frame must
         // carry the SAME precision. The container width (`frame_bps`) is not
@@ -819,13 +883,21 @@ fn decode_j2k_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
             // only, which no branch keyed on the interpretation alone can say.
             let raw = photometric_interpretation_of(dicom_bytes);
             let declared = raw.as_deref().unwrap_or("MONOCHROME2");
-            super::photometric::resolve_pi(
+            let resolved = super::photometric::resolve_pi(
                 super::photometric::CodecFamily::Jpeg2000,
                 uid,
                 declared,
                 meta.samples_per_pixel,
-            )?
-            .to_string()
+            )?;
+            // The codestream's own COD marker decides whether the samples came
+            // back RGB: j2k applies the inverse RCT/ICT during decode, so a
+            // YBR_FULL object whose codestream still declares a transform is
+            // RGB in the buffer and must not stay labelled YBR_FULL.
+            if mct == Some(true) && resolved == "YBR_FULL" {
+                "RGB".to_string()
+            } else {
+                resolved.to_string()
+            }
         },
     })
 }
@@ -1117,6 +1189,106 @@ mod tests {
                 codec.name()
             );
         }
+    }
+
+    /// B1: a YBR_FULL object whose codestream actually applies RCT/ICT yields
+    /// RGB after j2k's inverse transform, so it must be labelled RGB - not
+    /// YBR_FULL, which would put Cb in green and Cr in blue.
+    #[test]
+    fn a_ybr_full_codestream_with_a_transform_is_labelled_rgb() {
+        let (w, h) = (4u32, 4u32);
+        let plane = (w * h) as usize;
+        let mut rgb = Vec::with_capacity(plane * 3);
+        for _ in 0..plane {
+            rgb.push(10u8);
+            rgb.push(100u8);
+            rgb.push(200u8);
+        }
+        // `encode_j2k` uses the default Rct53 transform, so the codestream
+        // carries an RCT while the DICOM header says YBR_FULL (no transform).
+        let codestream = encode_j2k(&rgb, w, h, 3, 8, false);
+        let dicom = wrap_j2k("YBR_FULL", 3, &codestream);
+        let px = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect("YBR_FULL with a transform decodes to RGB");
+        assert_eq!(px.photometric_interpretation, "RGB");
+        assert_eq!(px.samples_per_pixel, 3);
+    }
+
+    /// A5: the encoder takes BitsStored as the significant width, not
+    /// BitsAllocated. A 12-bit source in a 16-bit container must encode a
+    /// 12-bit codestream whose decode round-trips - encoding at 16 significant
+    /// bits wrote a codestream that then disagreed with BitsStored=12.
+    #[test]
+    fn the_encoder_uses_bits_stored_as_the_significant_width() {
+        let (w, h) = (4u32, 4u32);
+        let vals: Vec<u16> = vec![
+            0, 1, 2, 3, 100, 1000, 2048, 4095, 8, 9, 10, 11, 12, 13, 14, 15,
+        ];
+        let data: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let pixels = DecodedPixels {
+            data,
+            rows: h as u16,
+            columns: w as u16,
+            samples_per_pixel: 1,
+            bits_allocated: 16,
+            photometric_interpretation: "MONOCHROME2".into(),
+        };
+        let meta = DicomMeta {
+            rows: h as u16,
+            columns: w as u16,
+            samples_per_pixel: 1,
+            bits_allocated: 16,
+            bits_stored: 12,
+            bits_stored_from_source: true,
+            photometric_interpretation: "MONOCHROME2".into(),
+            planar_configuration: None,
+            pixel_representation: 0,
+            frames: 1,
+        };
+        let codestream = encode_lossless(&pixels, &meta).expect("encode");
+        // Declare BitsStored=12 on the wrapped instance: the decode's precision
+        // check (PS3.5 8.1.1) refuses a codestream whose significant width
+        // disagrees with the attribute. The bug wrote 16 significant bits, so
+        // this decode would refuse; the fix writes 12 and it decodes.
+        let mut dicom = wrap_j2k("MONOCHROME2", 1, &codestream);
+        crate::codec::append_explicit_le_element(
+            &mut dicom,
+            (0x0028, 0x0100),
+            &16u16.to_le_bytes(),
+        );
+        crate::codec::append_explicit_le_element(
+            &mut dicom,
+            (0x0028, 0x0101),
+            &12u16.to_le_bytes(),
+        );
+        let back = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect("a 12-bit codestream under BitsStored=12 decodes");
+        assert_eq!(back.bits_allocated, 16, "container width");
+        assert_eq!(back.data, pixels.data, "12-bit values round-trip");
+
+        // 16/16 still round-trips too.
+        let meta16 = DicomMeta {
+            bits_stored: 16,
+            ..meta.clone()
+        };
+        let codestream = encode_lossless(&pixels, &meta16).expect("encode");
+        let mut dicom = wrap_j2k("MONOCHROME2", 1, &codestream);
+        crate::codec::append_explicit_le_element(
+            &mut dicom,
+            (0x0028, 0x0100),
+            &16u16.to_le_bytes(),
+        );
+        crate::codec::append_explicit_le_element(
+            &mut dicom,
+            (0x0028, 0x0101),
+            &16u16.to_le_bytes(),
+        );
+        let back = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect("a 16-bit codestream under BitsStored=16 decodes");
+        assert_eq!(back.data, pixels.data, "16-bit values round-trip");
     }
 
     /// PS3.5 Table 8.2.4-1 lists YBR_ICT for the LOSSY UIDs only (.91 / .203).

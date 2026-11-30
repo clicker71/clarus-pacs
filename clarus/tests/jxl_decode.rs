@@ -25,11 +25,18 @@ const JXL_8BIT_4X4: &[u8] = include_bytes!("fixtures/jxl/lossless_8x8_4x4.jxl");
 const JXL_RGB_4X4: &[u8] = include_bytes!("fixtures/jxl/lossless_rgb_4x4.jxl");
 const JXL_4BIT: &[u8] = include_bytes!("fixtures/jxl/lossless_4bit_4x4.jxl");
 
+/// The PS3.6 data-dictionary VR for a (0028,xxxx) element, so a fixture never
+/// spells a VR next to its tag by hand - a wrong VR turns the element into
+/// something a strict reader cannot interpret.
+fn vr_28(element: u16) -> &'static str {
+    clarus_adapters::codec::vr_dict::vr_for_tag(0x0028, element)
+}
+
 /// Append a (0028,xxxx) US element (SPP, Rows, Columns, BitsAllocated...).
 fn append_us_28(buf: &mut Vec<u8>, element: u16, value: u16) {
     buf.extend_from_slice(&0x0028u16.to_le_bytes());
     buf.extend_from_slice(&element.to_le_bytes());
-    buf.extend_from_slice(b"US");
+    buf.extend_from_slice(vr_28(element).as_bytes());
     buf.extend_from_slice(&2u16.to_le_bytes());
     buf.extend_from_slice(&value.to_le_bytes());
 }
@@ -56,26 +63,27 @@ fn wrap_jxl_full(
     // (0028,0004) CS - Photometric Interpretation
     buf.extend_from_slice(&0x0028u16.to_le_bytes());
     buf.extend_from_slice(&0x0004u16.to_le_bytes());
-    buf.extend_from_slice(b"CS");
+    buf.extend_from_slice(vr_28(0x0004).as_bytes());
     let mut pi_buf = pi.as_bytes().to_vec();
     if !pi_buf.len().is_multiple_of(2) {
         pi_buf.push(b' '); // DICOM even-length padding
     }
     buf.extend_from_slice(&(pi_buf.len() as u16).to_le_bytes());
     buf.extend_from_slice(&pi_buf);
-    append_us_28(&mut buf, 0x0010, rows);
-    append_us_28(&mut buf, 0x0011, cols);
-    append_us_28(&mut buf, 0x0100, bits_allocated);
-    // (0028,0008) IS - NumberOfFrames (decimal string, PS3.5 6.2)
+    // (0028,0008) IS - NumberOfFrames, between 0028,0004 and 0028,0010 so the
+    // dataset stays in ascending tag order (PS3.5 7.1).
     let mut frames_buf = frames.to_string().into_bytes();
     if !frames_buf.len().is_multiple_of(2) {
         frames_buf.push(b' '); // DICOM even-length padding
     }
     buf.extend_from_slice(&0x0028u16.to_le_bytes());
     buf.extend_from_slice(&0x0008u16.to_le_bytes());
-    buf.extend_from_slice(b"IS");
+    buf.extend_from_slice(vr_28(0x0008).as_bytes());
     buf.extend_from_slice(&(frames_buf.len() as u16).to_le_bytes());
     buf.extend_from_slice(&frames_buf);
+    append_us_28(&mut buf, 0x0010, rows);
+    append_us_28(&mut buf, 0x0011, cols);
+    append_us_28(&mut buf, 0x0100, bits_allocated);
     // (7FE0,0010) OB - encapsulated pixel data (caller-built)
     buf.extend_from_slice(pixeldata);
     buf
@@ -108,24 +116,24 @@ fn wrap_jxl_bits_stored(
     append_us_28(&mut buf, 0x0002, spp);
     buf.extend_from_slice(&0x0028u16.to_le_bytes());
     buf.extend_from_slice(&0x0004u16.to_le_bytes());
-    buf.extend_from_slice(b"CS");
+    buf.extend_from_slice(vr_28(0x0004).as_bytes());
     let mut pi_buf = pi.as_bytes().to_vec();
     if !pi_buf.len().is_multiple_of(2) {
         pi_buf.push(b' ');
     }
     buf.extend_from_slice(&(pi_buf.len() as u16).to_le_bytes());
     buf.extend_from_slice(&pi_buf);
+    // (0028,0008) IS - NumberOfFrames, one frame. PS3.5 6.2 fixes NR as IS, so
+    // it cannot go through the US helper above; it precedes Rows per PS3.5 7.1.
+    buf.extend_from_slice(&0x0028u16.to_le_bytes());
+    buf.extend_from_slice(&0x0008u16.to_le_bytes());
+    buf.extend_from_slice(vr_28(0x0008).as_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(b"1 ");
     append_us_28(&mut buf, 0x0010, rows);
     append_us_28(&mut buf, 0x0011, cols);
     append_us_28(&mut buf, 0x0100, bits_allocated);
     append_us_28(&mut buf, 0x0101, bits_stored);
-    // (0028,0008) IS - NumberOfFrames, one frame. PS3.5 6.2 fixes NR as IS, so
-    // it cannot go through the US helper above.
-    buf.extend_from_slice(&0x0028u16.to_le_bytes());
-    buf.extend_from_slice(&0x0008u16.to_le_bytes());
-    buf.extend_from_slice(b"IS");
-    buf.extend_from_slice(&2u16.to_le_bytes());
-    buf.extend_from_slice(b"1 ");
     buf.extend_from_slice(pixeldata);
     buf
 }
@@ -156,24 +164,25 @@ fn wrap_jxl_signed(
     append_us_28(&mut buf, 0x0002, 1);
     buf.extend_from_slice(&0x0028u16.to_le_bytes());
     buf.extend_from_slice(&0x0004u16.to_le_bytes());
-    buf.extend_from_slice(b"CS");
+    buf.extend_from_slice(vr_28(0x0004).as_bytes());
     let mut pi_buf = pi.as_bytes().to_vec();
     if !pi_buf.len().is_multiple_of(2) {
         pi_buf.push(b' ');
     }
     buf.extend_from_slice(&(pi_buf.len() as u16).to_le_bytes());
     buf.extend_from_slice(&pi_buf);
+    // (0028,0008) IS - NumberOfFrames, one frame; precedes Rows per PS3.5 7.1.
+    buf.extend_from_slice(&0x0028u16.to_le_bytes());
+    buf.extend_from_slice(&0x0008u16.to_le_bytes());
+    buf.extend_from_slice(vr_28(0x0008).as_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(b"1 ");
     append_us_28(&mut buf, 0x0010, rows);
     append_us_28(&mut buf, 0x0011, cols);
     append_us_28(&mut buf, 0x0100, 16);
     append_us_28(&mut buf, 0x0101, bits_stored);
     // PS3.5 7.1 ascending tag order: 0028,0103 follows 0028,0101.
     append_us_28(&mut buf, 0x0103, pixel_representation);
-    buf.extend_from_slice(&0x0028u16.to_le_bytes());
-    buf.extend_from_slice(&0x0008u16.to_le_bytes());
-    buf.extend_from_slice(b"IS");
-    buf.extend_from_slice(&2u16.to_le_bytes());
-    buf.extend_from_slice(b"1 ");
     buf.extend_from_slice(pixeldata);
     buf
 }
@@ -556,38 +565,41 @@ fn jxl_huge_declared_geometry_is_refused_by_the_budget() {
 /// `ResourceLimit` becomes 413 ("this server will not hold it"). A 513 x 1024 x
 /// 1024 study is legal DICOM, so calling it non-conformant tells the operator to
 /// re-encode a file that is fine.
+///
+/// The previous fixture declared 1000x1000 around a 4x4 codestream, so the
+/// dimension gate fired first and the budget arm was never reached - the test
+/// accepted either error and therefore proved nothing about the budget.
+///
+/// A conformant over-budget input is a multi-frame image whose frames are each
+/// a REAL 200x200 codestream: PS3.5 A.4.12 requires one fragment per frame, and
+/// 13,422 frames of 200x200x2 bytes exceed the 1 GiB output budget. The budget
+/// check runs after the dimension check but before any frame is rendered, so
+/// only the first fragment is parsed.
 #[test]
 fn jxl_an_over_budget_but_conformant_image_is_a_resource_limit() {
-    // A real 4x4 codestream under a geometry whose output exceeds 1 GiB. The
-    // codestream is deliberately decoded-at-4x4 only AFTER the dimensions
-    // agree, so the budget has to fire from the geometry alone - which is what
-    // a conformant oversized study looks like.
-    let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata(JXL_8BIT_4X4);
-    let dicom = wrap_jxl_full("MONOCHROME2", 1, 1000, 1000, 8, 1, &pixeldata);
+    // 200 * 200 * 1 * 2 = 80,000 bytes per frame; 13,422 * 80,000 > 1 GiB.
+    let frames = 13_422u32;
+    let fragments: Vec<Vec<u8>> = (0..frames).map(|_| JXL_VARDCT_200.to_vec()).collect();
+    let pixeldata = clarus_adapters::codec::build_encapsulated_pixeldata_multi(&fragments, 1)
+        .expect("multi-fragment pixel data");
+    let dicom = wrap_jxl_full("MONOCHROME2", 1, 200, 200, 8, frames, &pixeldata);
     let registry = CodecRegistry::default();
     let err = registry
         .get(ts_uid::JXL_LOSSLESS)
         .expect("registered")
         .decode(&dicom)
         .unwrap_err();
-    // Whatever the exact class here (this fixture's geometry disagrees with the
-    // codestream, so the dims gate fires first), the OUTPUT budget must never
-    // report NonConformantCodestream for a legal image. Pin the contract where
-    // it is reachable: `ResourceLimit` is never rendered as a conformance
-    // refusal.
-    match err {
-        CodecError::ResourceLimit(msg) => assert!(
-            msg.contains("decode budget"),
-            "the resource limit explains the budget: {msg}"
-        ),
-        CodecError::NonConformantCodestream(msg) => assert!(
-            // The dims mismatch is the only conformant-looking refusal this
-            // fixture can produce; the budget must not be the reason.
-            !msg.contains("decode budget"),
-            "an over-budget conformant image must not be a conformance refusal: {msg}"
-        ),
-        other => panic!("unexpected error class: {other:?}"),
-    }
+    // The dims agree (200x200) and the aggregate output genuinely exceeds the
+    // budget, so the decoder must answer with the capacity class - anything
+    // else (or a successful decode) means the budget arm is not what fired.
+    assert!(
+        matches!(err, CodecError::ResourceLimit(_)),
+        "a conformant over-budget image is a resource limit, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("decode budget"),
+        "the resource limit explains the budget: {err}"
+    );
 }
 
 /// PS3.5 8.2.15-1 with Pixel Representation 1: a signed-samples codestream must

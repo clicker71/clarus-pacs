@@ -339,6 +339,11 @@ fn outcome_for_untransformed(canonical: &'static str) -> &'static str {
         "YBR_FULL" => "YBR_FULL",
         "PALETTE COLOR" => "PALETTE COLOR",
         "MONOCHROME1" => "MONOCHROME1",
+        // MONOCHROME2 fell into the `_` arm and came back labelled RGB, so a
+        // one-channel JPEG Lossless / JPEG-LS object whose samples are
+        // grayscale was reported as three-channel colour. The polarity is a
+        // property of the attribute, not of the decode, and must survive it.
+        "MONOCHROME2" => "MONOCHROME2",
         // RGB is the only remaining term the untransformed codecs may declare
         // (the allowance check already refused everything else).
         _ => "RGB",
@@ -599,6 +604,18 @@ mod tests {
             resolve_pi_untransformed(CodecFamily::JpegLossless, ts_uid::JPEG_LOSSLESS, "RGB", 3)
                 .unwrap(),
             "RGB"
+        );
+        // MONOCHROME2 single-channel stays MONOCHROME2: the fall-through arm
+        // used to relabel a grayscale sample as three-channel RGB.
+        assert_eq!(
+            resolve_pi_untransformed(
+                CodecFamily::JpegLossless,
+                ts_uid::JPEG_LOSSLESS,
+                "MONOCHROME2",
+                1
+            )
+            .unwrap(),
+            "MONOCHROME2"
         );
         assert_eq!(
             resolve_pi_untransformed(CodecFamily::Jpegls, ts_uid::JPEGLS_LOSSLESS, "YBR_FULL", 3)

@@ -19,12 +19,8 @@
 
 #![forbid(unsafe_code)]
 
+use super::TAG_PIXEL_DATA;
 use super::{CodecError, DecodedPixels, DicomCodec, DicomMeta, ts_uid};
-use super::{
-    TAG_BITS_ALLOCATED, TAG_BITS_STORED, TAG_COLUMNS, TAG_NUMBER_OF_FRAMES,
-    TAG_PHOTOMETRIC_INTERPRETATION, TAG_PIXEL_DATA, TAG_PIXEL_REPRESENTATION,
-    TAG_PLANAR_CONFIGURATION, TAG_ROWS, TAG_SAMPLES_PER_PIXEL,
-};
 
 /// Codec for RLE Lossless (1.2.840.10008.1.2.5).
 pub struct RleCodec;
@@ -451,60 +447,15 @@ fn packbits_encode(data: &[u8]) -> Vec<u8> {
 // DICOM tag parsing helpers (self-contained)
 // ===========================================================================
 
+/// RLE metadata via the shared checked parser.
+///
+/// RLE accepts the 8- and 16-bit containers (PS3.5 Annex G), so the width
+/// policy is `EightOrSixteen`. This replaces a local reader that narrowed
+/// BitsStored with `as u8` (256 -> 0, so the flag went true on a value that
+/// cannot exist) and parsed NumberOfFrames as u32 (so a value past i32::MAX
+/// sized the frame loop from a number no IS can hold, PS3.5 6.2 Table 6.2-1).
 fn parse_rle_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
-    let rows = find_tag_u16(data, TAG_ROWS)
-        .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
-    let columns = find_tag_u16(data, TAG_COLUMNS)
-        .ok_or_else(|| CodecError::InvalidMetadata("Missing Columns (0028,0011)".into()))?;
-    let samples_per_pixel: u8 = find_tag_u16(data, TAG_SAMPLES_PER_PIXEL)
-        .map(|v| v as u8)
-        .unwrap_or(1);
-    let bits_allocated: u8 = find_tag_u16(data, TAG_BITS_ALLOCATED).unwrap_or(8) as u8;
-    let declared_bits_stored: Option<u16> = find_tag_u16(data, TAG_BITS_STORED);
-    let bits_stored: u8 = declared_bits_stored
-        .map(|v| v as u8)
-        .unwrap_or(bits_allocated);
-    let photometric_interpretation = find_tag_str(data, TAG_PHOTOMETRIC_INTERPRETATION)
-        .unwrap_or_else(|| "MONOCHROME2".to_string());
-    let planar_configuration = find_tag_u16(data, TAG_PLANAR_CONFIGURATION);
-    // NumberOfFrames (0028,0008) is IS - a decimal string, not a binary
-    // US value (field fact 01.09: "10" as bytes 0x31 0x30).
-    // PS3.3 C.7.6.3.1.4: NumberOfFrames is IS (a decimal string). Its ABSENCE
-    // means one frame, but a PRESENT value that will not parse is a malformed
-    // file, and turning that into "1" made the decoder return the first frame
-    // of a multi-frame instance as a successful single-frame decode.
-    let frames: u32 = match find_tag_str(data, TAG_NUMBER_OF_FRAMES) {
-        Some(text) => text.trim().parse().map_err(|_| {
-            CodecError::InvalidMetadata(format!(
-                "RLE: NumberOfFrames (0028,0008) is not a number: {text:?}"
-            ))
-        })?,
-        None => 1,
-    };
-    // PS3.3 C.7.6.3.1.4: a PRESENT NumberOfFrames states how many frames the
-    // value holds, and the standard's own minimum is 1. A present 0 therefore
-    // describes nothing and is a malformed file, not "one frame": the earlier
-    // `meta.frames.max(1)` promoted it and returned the first frame of a
-    // multi-frame instance as a successful single-frame decode. Absence still
-    // defaults to 1, which is the documented meaning of an absent attribute.
-    if frames == 0 {
-        return Err(CodecError::InvalidMetadata(
-            "RLE: NumberOfFrames (0028,0008) is present but 0".into(),
-        ));
-    }
-
-    Ok(DicomMeta {
-        rows,
-        columns,
-        samples_per_pixel,
-        bits_allocated,
-        bits_stored,
-        bits_stored_from_source: declared_bits_stored.is_some(),
-        photometric_interpretation,
-        planar_configuration,
-        pixel_representation: find_tag_u16(data, TAG_PIXEL_REPRESENTATION).unwrap_or(0),
-        frames,
-    })
+    super::jpegls::parse_meta_with_policy(data, super::jpegls::BitWidthPolicy::EightOrSixteen)
 }
 
 fn extract_pixel_data(data: &[u8]) -> Option<Vec<u8>> {
@@ -561,28 +512,6 @@ fn find_tag_bytes(data: &[u8], target: (u16, u16)) -> Option<Vec<u8>> {
         }
     }
     None
-}
-
-fn find_tag_u16(data: &[u8], tag: (u16, u16)) -> Option<u16> {
-    let bytes = find_tag_bytes(data, tag)?;
-    if bytes.len() >= 2 {
-        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-    } else if bytes.len() == 1 {
-        Some(bytes[0] as u16)
-    } else {
-        None
-    }
-}
-
-fn find_tag_str(data: &[u8], tag: (u16, u16)) -> Option<String> {
-    let bytes = find_tag_bytes(data, tag)?;
-    let s = String::from_utf8_lossy(&bytes);
-    let t = s.trim_end_matches([' ', '\0']);
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
-    }
 }
 
 fn dicom_start(data: &[u8]) -> Option<usize> {
@@ -986,6 +915,33 @@ mod tests {
     #[test]
     fn test_rle_codec_transfer_syntax() {
         assert_eq!(RleCodec.transfer_syntax_uid(), ts_uid::RLE_LOSSLESS);
+    }
+
+    /// A4: RLE metadata goes through the shared checked parser, so a BitsStored
+    /// outside 1..=BitsAllocated is refused rather than narrowed with `as u8`
+    /// (256 -> 0, flag still true) or defaulted with the flag still asserted.
+    #[test]
+    fn rle_metadata_refuses_an_impossible_bits_stored() {
+        for bits_stored in [0u16, 256] {
+            let mut out = Vec::new();
+            out.extend_from_slice(&[0u8; 128]);
+            out.extend_from_slice(b"DICM");
+            let us_tag = |out: &mut Vec<u8>, tag: (u16, u16), v: u16| {
+                out.extend_from_slice(&tag.0.to_le_bytes());
+                out.extend_from_slice(&tag.1.to_le_bytes());
+                out.extend_from_slice(b"US");
+                out.extend_from_slice(&2u16.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
+            };
+            us_tag(&mut out, (0x0028, 0x0010), 2);
+            us_tag(&mut out, (0x0028, 0x0011), 2);
+            us_tag(&mut out, (0x0028, 0x0002), 1);
+            us_tag(&mut out, (0x0028, 0x0100), 8);
+            us_tag(&mut out, (0x0028, 0x0101), bits_stored);
+
+            let err = parse_rle_meta(&out).expect_err("an impossible BitsStored is refused");
+            assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        }
     }
 
     #[test]
@@ -1427,7 +1383,7 @@ mod tests {
             .decode(&buf)
             .expect_err("a bad frame count is an error");
         assert!(
-            err.to_string().contains("not a number"),
+            err.to_string().contains("not an IS value"),
             "the invalid value is reported, got: {err}"
         );
     }
@@ -1471,7 +1427,7 @@ mod tests {
 
         let err = RleCodec.decode(&buf).expect_err("zero frames is malformed");
         assert!(
-            err.to_string().contains("present but 0"),
+            err.to_string().contains("must be positive"),
             "the reason names the zero, got: {err}"
         );
     }

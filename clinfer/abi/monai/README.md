@@ -71,7 +71,22 @@ daemon -> client   ERROR <reason>\n       one line; the client prints it to stde
   gives up on a task after 5 s of silence and at a failed send. `recv` alone
   would not do: on a half-open connection it reports the peer as alive until
   the OS gives up on the socket, and clinfer kills only the client's process
-  tree (`../README.md` 8).
+  tree (`../README.md` 8). The silence timer tracks the last byte RECEIVED,
+  and the keepalives a client queued during an inference are drained at the
+  post-inference checkpoint - so a healthy 90 s inference is not rejected
+  against a timestamp taken before it started.
+- **Byte order.** Samples are read LITTLE-ENDIAN, unconditionally. The fetch
+  contract asks the origin for Explicit VR Little Endian (PS3.5 7.1.2), and
+  the decoder converts with `u16::from_le_bytes`, so the host's own byte
+  order never enters the arithmetic. A big-endian transfer syntax (7.1.3) is
+  a different encoding the origin is not asked for; if one arrives, the
+  samples are wrong and no later stage can tell. The endianness is pinned by
+  a test that reads 1024 as `00 04` and 258 as `02 01`.
+- **Bit depth.** Bits Stored, not Bits Allocated, decides what a sample
+  means (PS3.5 Table 7.1-1). A 12-bit-signed, 16-bit-allocated instance
+  stores -1 as `0x0FFF`, and extending from bit 15 would read it as +4095;
+  the high bits above Bits Stored are also not guaranteed zero (PS3.5 8.1.1)
+  and are masked off before the sign extension.
 
 ## 4. One task at a time
 
@@ -92,10 +107,19 @@ and clinfer's own `timeout_secs` decides when waiting has gone on too long.
 
 - stops when any frame lacks one of them, naming the frame and the attribute;
 - stops when the frames do not share one orientation (gantry tilt, or a
-  second series landing in one work directory);
+  second series landing in one work directory). Direction cosines that are
+  not two UNIT, PERPENDICULAR vectors are refused as well: PS3.3 C.7.6.2.1.1
+  defines (0020,0037) as direction cosines, and a sheared pair such as
+  `[1,0,0, 0.5,1,0]` would shear the affine while still projecting cleanly
+  onto its own cross product;
+- stops when a `pixel_spacing` axis is zero or negative: PS3.3 C.7.6.3.1.1
+  makes it Type 1 with positive values, and a zero gap maps every voxel in
+  that axis onto one point;
 - orders the slices by position projected on the volume normal, because the
   manifest's order is series order and then instance order, which is not z
-  order;
+  order. ONE reference normal (the first slice's) is used for the ordering,
+  the step, the residual check and the affine, so a slowly rotating gantry
+  cannot make the measured step drift from the true one;
 - measures the slice step and stops if the steps are not uniform - resampling
   a stack whose steps differ would invent slices;
 - builds the affine from the row and column direction cosines scaled by their
@@ -215,6 +239,7 @@ of each fixture. Each gate is falsifiable on its own:
 | `build_fixtures.py` | writes the two fixture studies |
 | `make_golden.py` | runs the daemon's task path over `study_ok` and writes the golden |
 | `worker.conf` | optional; the socket address. Absent means the documented default |
+| `deploy/` | k8s Deployment, docker-compose service, systemd unit - section 13 |
 
 ## 11. What this demo does not do
 
@@ -223,8 +248,9 @@ of each fixture. Each gate is falsifiable on its own:
   most often gets wrong (`../README.md` 12.2).
 - No orientation change and no resampling to a common grid across series: a
   stack that needs either is refused, not reinterpreted.
-- No queue, no concurrency, no health endpoint. A daemon that has something
-  to say says it on stderr, where clinfer already forwards it.
+- No queue and no concurrency INSIDE the process: one task at a time, one
+  listener. Horizontal scale is one replica per GPU, which is what the
+  manifests in `deploy/` describe.
 - No first-class clinfer `attach` mode. It stays the "resident mode" that
   `../README.md` 11 records as a later step; this demo is what that step will
   be measured against.
@@ -268,3 +294,95 @@ Cancelling mid-inference would need either a thread with a cancellation
 flag the bundle honours, or a subprocess per task that can be killed -
 both are a redesign of the single-threaded serve loop, and neither is
 worth it before anything has asked for one.
+
+## 13. Operational contract (what an operator must know)
+
+This is the interface the daemon presents to a supervisor. Anything not
+written here is an implementation detail and may change.
+
+### 13.1 Foreground process, single instance
+
+The daemon runs in the FOREGROUND and never daemonizes: no `fork`, no
+double-fork, no pid file, no detach. It writes logs to **stderr** and
+nothing to stdout. The orchestrator owns the process - its lifetime, its
+restarts, its log capture - and the daemon owns only the model and the
+work it does with it.
+
+Log capture is therefore the operator's job, and stderr is a SEPARATE
+stream from clinfer's own: clinfer forwards what it captures, but a
+daemon started by k8s, compose or systemd logs to that supervisor
+(`journalctl -u monai-worker`, `docker logs`), not to clinfer.
+
+### 13.2 One task at a time
+
+The listener has a backlog of 1 and a connection is served to completion
+before the next is accepted. There is no queue inside the process and no
+concurrency: a second client waits in the kernel's backlog, and a third
+is refused. This is deliberate - the model holds the GPU, and two
+concurrent inferences on one device are slower than two serial ones.
+
+### 13.3 Watchdog and health endpoint
+
+Two shared values drive the endpoint:
+
+* `ready` - false until the model has loaded, then true;
+* `watchdog` - a monotonic timestamp the serve loop stamps at the TOP of
+  each iteration, i.e. only while it is actually accepting work.
+
+An inference that never returns means the loop never stamps again. The
+endpoint is a **separate thread**, because its entire purpose is to answer
+while the serve loop is blocked; a branch inside the loop could not.
+
+| Status | Meaning | What the supervisor should do |
+|---|---|---|
+| **503** | the model is still loading | hold traffic back; do NOT restart - a load takes minutes |
+| **200** | ready, and the watchdog is fresh | serve traffic |
+| **500** | the watchdog is stale (`WATCHDOG_STALE_SECS`, 300 s) | the loop is wedged: RESTART |
+
+The endpoint is plain HTTP/1.1 on `MONAI_HEALTH_PORT` (default: the
+listening port + 1), bound to loopback, answering `GET` on any path and
+closing the connection. It does no work beyond reading those two values,
+so it cannot itself become the bottleneck.
+
+### 13.4 Restart semantics: model reload only on a hang
+
+A restart costs a full model load - tens of seconds warm, minutes cold.
+So restarts are reserved for exactly one condition: a stale watchdog.
+
+* `ready == false` (503) is NOT a restart condition. It is the normal
+  state for the first minutes of the process's life.
+* A long inference is NOT a restart condition. The 300 s watchdog window
+  is the ceiling an operator would already call a hang; a bundle that
+  legitimately needs longer than that must raise `WATCHDOG_STALE_SECS`
+  rather than be killed mid-task.
+* A clean exit is NOT a restart condition.
+
+The three manifests encode this: k8s probes readiness (503) and liveness
+(500) separately with different thresholds, compose's healthcheck reports
+200-only as healthy with a 300 s start period, and the systemd unit uses
+`Restart=on-failure` so a SIGTERM from an operator is respected.
+
+### 13.5 The bundled stub is synthetic
+
+`monai_bundle_stub.py` is **not a production segmenter**. It paints a
+marker derived from each slice's mean value and has never seen a patient;
+it exists so the daemon's own half - ordering, the affine, mask packing,
+`result.json` - can be exercised without torch or weights.
+
+Running it requires an explicit acknowledgement: `MONAI_DEMO_SYNTHETIC=1`.
+Without that the daemon refuses to start rather than produce masks that
+look like inference. When the stub is in use, `result.json` says so:
+`producer.model` is `monai_bundle_stub` and `producer.model_version` is
+`0.0.0-synthetic`, so a downstream reader can tell synthetic output from a
+model's without knowing which machine produced it.
+
+A real deployment points `SEGMENTER_MODULE` at its own bundle adapter
+(always without `MONAI_DEMO_SYNTHETIC`), and the identity block then names
+that module and `MONAI_MODEL_VERSION`.
+
+### 13.6 The Windows transport is loopback-only and unauthenticated
+
+See 12.1. The daemon now REFUSES a non-loopback bind rather than
+honouring `worker.conf`, because the transport has no caller
+authentication and publishing it would expose an unauthenticated job
+runner.

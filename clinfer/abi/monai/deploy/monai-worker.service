@@ -1,0 +1,74 @@
+# Foreground service unit for the resident MONAI worker.
+#
+# IMPORTANT: this unit must NOT be `Type=forking` and the daemon must not
+# daemonize. systemd owns the process; it captures stderr as the journal,
+# sends SIGTERM on stop, and applies the restart policy below.
+[Unit]
+Description=MONAI worker daemon (resident segmentation service)
+Documentation=file:///opt/monai-worker/README.md
+After=network.target
+# One instance per machine: the model holds the GPU and the socket is a fixed
+# path, so a second start would be refused by the daemon anyway.
+Conflicts=monai-worker.service
+
+[Service]
+Type=simple
+User=monai
+Group=monai
+WorkingDirectory=/opt/monai-worker
+ExecStart=/usr/bin/python3 /opt/monai-worker/monai_worker.py
+Environment=SEGMENTER_MODULE=monai_bundle_stub
+Environment=MONAI_BUNDLE_ROOT=/opt/monai/models
+Environment=MONAI_DEVICE=cuda
+# The daemon writes its readiness and watchdog state to stderr, which the
+# journal captures; the operator reads it with `journalctl -u monai-worker`.
+StandardError=journal
+StandardOutput=journal
+
+# Restart ONLY on a real failure. A clean exit or an operator's SIGTERM is
+# not a crash, and restarting on those would reload the model for nothing.
+Restart=on-failure
+RestartSec=10s
+# A flapping daemon must not spin: five starts in five minutes and systemd
+# stops trying, which is the signal an operator needs.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Give a model load time to finish before systemd calls it a failure. The
+# daemon itself reports readiness on its health endpoint; this is the
+# process-level floor.
+TimeoutStartSec=600
+# SIGTERM lets `main`'s finally block run (the socket and port file are
+# removed); SIGKILL after the grace period is a wedge.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# No watchdog: systemd's `WatchdogSec` needs `sd_notify(WATCHDOG=1)` from the
+# service, and this daemon deliberately does not link libsystemd. A service
+# that never notifies would be killed by `WatchdogSec` on EVERY cycle.
+#
+# The equivalent guarantee comes from the health endpoint instead: an
+# external probe (k8s, compose, or a systemd timer) reads 500 when the serve
+# loop stops accepting work, and `Restart=on-failure` acts on it once the
+# process is actually gone. A systemd-only deployment that wants the
+# in-process watchdog should point a timer at the endpoint:
+#
+#   [Timer]
+#   OnUnitActiveSec=30s
+#   ExecStart=/usr/bin/curl -fs http://127.0.0.1:8758/healthz
+#
+# `curl -f` exits non-zero on 500, so a failing unit trips OnFailure= or an
+# operator alert. It does NOT itself restart the daemon: restarting on a
+# stale watchdog is right, but restarting on one failed probe is not, and
+# that decision needs the three-strike policy a timer gives.
+
+# Hardening: the daemon needs the GPU device and its work directories, not a
+# writable filesystem.
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+NoNewPrivileges=yes
+ReadWritePaths=/opt/monai-worker/work
+
+[Install]
+WantedBy=multi-user.target

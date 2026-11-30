@@ -511,28 +511,35 @@ and a **plane** is `ceil(rows * cols / 8)` bytes. A **frame** carries one
 plane per declared segment, one after the other, so its size is
 `segments * ceil(rows * cols / 8)` bytes.
 
-**Concatenation is not file concatenation.** A mask FILE may carry its own
-even-byte padding (the SEG object's Pixel Data must have even length, PS3.5
-7.1.1), but the SEG writer does not stack files: it appends each frame's
-BITS into one accumulator and pads ONCE, at the end of the whole stream.
-PS3.5 8.1.1 is explicit that a frame may start inside a byte, so a frame
-that is not a whole number of bytes is written where the previous frame
-left off rather than being pushed to the next boundary.
+**Concatenation is not file concatenation.** A mask FILE pads its own bits
+to a whole number of bytes, because a file is read a byte at a time. The
+SEG writer then takes only the SIGNIFICANT bits of each frame - `rows *
+cols` of them per segment - and appends them to one bit stream. PS3.5 8.1.1
+is explicit that a frame may start inside a byte, so a frame that is not a
+whole number of bytes is written where the previous frame left off rather
+than being pushed to the next boundary. The whole Value Field is padded
+ONCE, to an even byte count (PS3.5 8.1).
+
+That means the writer does **not** copy mask files verbatim: the trailing
+pad bits of each per-frame file are dropped, and the stream is repacked.
 
 The 3x3 two-frame example makes the difference visible. Each frame is 9
-bits, so `ceil(9/8) = 2` bytes per file, `3 * 2 = 6` bytes per frame at one
-segment, and the naive file concatenation would emit 12 bytes:
+bits, so `ceil(9/8) = 2` bytes per FILE, and file concatenation at one
+segment would emit 4 bytes:
 
-| frame | mask bits (row-major) | file bytes | stream bits   |
-|-------|-----------------------|------------|---------------|
-| 1     | `101 000 011`         | `0x85 0x01`| 0..8          |
-| 2     | `111 000 000`         | `0x07 0x00`| 9..17         |
+| frame | mask bits (row-major) | file bytes | stream bits |
+|-------|-----------------------|------------|-------------|
+| 1     | `101 000 011`         | `0x85 0x01`| 0..8        |
+| 2     | `111 000 000`         | `0x07 0x00`| 9..17       |
 
-The continuous stream is 18 bits, `ceil(18/8) = 3` bytes with no pad:
-`0x85, 0x0F, 0x00`. Frame 2 begins at bit 9 - the first bit of byte 1 -
-which is exactly what "a frame may start inside a byte" permits. Reading
-those nine bits back out of the stream yields `111 000 000` again; the
-file-concatenation reading would have decoded `000 000 101`.
+The 18 significant bits are `ceil(18/8) = 3` bytes, and the Value Field
+must be even, so one zero byte is appended: `0x85, 0x0F, 0x00, 0x00`. The
+three SIGNIFICANT bytes are `0x85, 0x0F, 0x00`; the fourth is the
+even-length pad and holds nothing. Frame 2 begins at bit 9 - the first bit
+of byte 1 - which is exactly what "a frame may start inside a byte"
+permits. Reading those nine bits back out of the stream yields
+`111 000 000` again; the file-concatenation reading would have decoded
+`000 000 000` from the wrong offset.
 
 The two readings only differ when the column count is not a multiple of
 8, and then they differ by a byte per row: a 100x100 1-bit frame is 1250

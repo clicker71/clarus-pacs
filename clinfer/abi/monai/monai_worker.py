@@ -44,9 +44,12 @@ on a line it is not on and the affine would drop the offset.
 
 Masks are bit-packed LSB-first over the WHOLE frame (PS3.5 8.1): the first
 pixel is the least significant bit, which is `numpy.packbits(...,
-bitorder="little")` on the flattened mask, and the only padding is at the end
-of the Value Field. clinfer copies the bytes into Pixel Data verbatim and
-never re-packs them.
+bitorder="little")` on the flattened mask. A mask file is padded to a whole
+number of bytes because it is read a byte at a time, but those pad bits are
+not pixels: clinfer takes only the `rows * cols` significant bits of each
+frame and repacks them into one continuous Pixel Data stream, padding ONCE
+to an even byte count (PS3.5 8.1, 8.1.1). Do not assume the file's bytes
+appear verbatim in the segmentation.
 
 Start the daemon (once, by the operator, outside any timed run):
 
@@ -72,6 +75,7 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
 import time
 
 # Address of the daemon. On Unix this is a filesystem socket with 0600
@@ -114,11 +118,162 @@ REQUEST_PHASE_SECS = 60.0
 # loop after its verdict.
 CLOSE_DRAIN_SECS = 2.0
 
+# Seconds a verdict WRITE may take. A peer that stops reading fills the send
+# buffer, and `sendall` then blocks until the peer's own timeout - which the
+# peer chooses. The daemon must not be bound by that: the verdict is a short
+# line, so anything slower than this is a peer that is not reading, and the
+# connection is closed with the verdict lost rather than holding the loop.
+SEND_DEADLINE_SECS = 5.0
+
+# ---------------------------------------------------------------------------
+# Supervisability
+# ---------------------------------------------------------------------------
+#
+# This process is a FOREGROUND service: it never daemonizes, never forks, and
+# never detaches. The orchestrator (k8s, Docker, systemd) owns the process
+# lifetime, the restart policy and the log capture; the daemon owns only the
+# model and the work it does with it.
+#
+# What the daemon owes the orchestrator is a way to TELL when it is wedged,
+# and that is the watchdog below. The serve loop stamps it at the top of every
+# iteration, i.e. only while it is actually accepting work. An inference that
+# never returns therefore stops the stamp; nothing else in the process needs
+# to know, because the health thread reads the same timestamp.
+
+# Seconds the serve loop may go without stamping before the health endpoint
+# reports the daemon as hung. The loop stamps once per accepted connection,
+# so this has to exceed the longest legitimate gap: one inference plus the
+# client's connect slack. A spleen bundle is 10-90 s on a warm GPU; five
+# minutes is the ceiling an operator would already call a hang.
+WATCHDOG_STALE_SECS = 300.0
+
+# Seconds between health-endpoint polls of the watchdog. The endpoint is a
+# THIN thread: it reads two shared values and writes one line, so it stays
+# answerable while the serve loop is blocked in a model call.
+HEALTH_POLL_SECS = 1.0
+
+# The `ready` flag and the watchdog timestamp, written by the serve loop and
+# read by the health thread. One lock covers both so a reader never sees a
+# ready daemon with a watchdog that was never stamped.
+_STATE = {
+    "ready": False,
+    "watchdog": 0.0,
+}
+_STATE_LOCK = threading.Lock()
+
+
+def stamp_watchdog():
+    """Record that the serve loop is alive and accepting work.
+
+    Called at the TOP of each loop iteration, before `accept()` blocks. An
+    inference that hangs means the loop never comes back here, so the stamp
+    goes stale and the health endpoint reports 500 - which is the signal the
+    orchestrator restarts on.
+    """
+    with _STATE_LOCK:
+        _STATE["watchdog"] = time.monotonic()
+
+
+def set_ready(ready):
+    """Mark the model loaded (or not). Until this is true the endpoint is 503."""
+    with _STATE_LOCK:
+        _STATE["ready"] = ready
+        if ready:
+            _STATE["watchdog"] = time.monotonic()
+
+
+def health_verdict():
+    """Return `(status_code, reason)` for the health endpoint.
+
+    503 while the model is still loading, so a readiness probe holds traffic
+    back rather than restarting a daemon that is doing exactly what it should.
+    500 when the watchdog is stale: the process is alive enough to answer, but
+    it is not accepting work, which is a HANG and the only condition worth a
+    restart. 200 otherwise.
+    """
+    with _STATE_LOCK:
+        ready = _STATE["ready"]
+        stamped = _STATE["watchdog"]
+    if not ready:
+        return 503, "loading: the segmenter is not ready yet"
+    age = time.monotonic() - stamped
+    if age > WATCHDOG_STALE_SECS:
+        return 500, f"hung: the serve loop has not accepted work for {age:.1f}s"
+    return 200, f"ok: ready, last accepted work {age:.3f}s ago"
+
+
+def serve_health(port):
+    """Answer health probes on loopback until the process ends.
+
+    A separate THREAD, not a branch in the serve loop: the whole point is to
+    answer while the loop is blocked inside a model call, and a loop that is
+    blocked cannot answer anything. It binds its own loopback socket and does
+    no work beyond reading the two shared values.
+
+    The protocol is a single HTTP/1.1 exchange: read the request line, answer
+    with the status, and close. A probe does not reuse connections, and not
+    keeping one alive is what makes this fit in a few dozen lines.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        listener.bind((TCP_HOST, port))
+    except OSError as error:
+        print(f"monai_worker: health endpoint cannot bind {TCP_HOST}:{port}: {error}", file=sys.stderr)
+        listener.close()
+        return
+    listener.listen(8)
+    print(f"monai_worker: health endpoint on {TCP_HOST}:{port}", file=sys.stderr)
+    while True:
+        try:
+            sock, _ = listener.accept()
+        except OSError:
+            return
+        try:
+            sock.settimeout(HEALTH_POLL_SECS)
+            # The request is read only to unblock the peer's write; its
+            # contents (method, path, headers) do not change the answer,
+            # because there is one endpoint.
+            try:
+                sock.recv(4096)
+            except OSError:
+                pass
+            status, reason = health_verdict()
+            body = (reason + "\n").encode("utf-8")
+            head = (
+                "HTTP/1.1 {status} {phrase}\r\n"
+                "Content-Type: text/plain; charset=utf-8\r\n"
+                "Content-Length: {length}\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).format(
+                status=status,
+                phrase={200: "OK", 500: "Internal Server Error", 503: "Service Unavailable"}.get(
+                    status, "OK"
+                ),
+                length=len(body),
+            )
+            sock.sendall(head.encode("ascii") + body)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
 # Bound on the connection's unread buffer. It holds whole protocol lines, so a
 # peer that never terminates a line is refused once this much has queued rather
 # than growing the buffer for the life of the connection. Several KEEPALIVE
 # lines may sit in it at once, which is why it is a multiple of the line bound.
 MAX_BUFFERED_BYTES = MAX_REQUEST_BYTES * 4
+
+# The bundled stand-in's module name, and the default when SEGMENTER_MODULE
+# names nothing. Both mean "synthetic": the stub has never seen a patient, so
+# using it is a deliberate opt-in (`MONAI_DEMO_SYNTHETIC=1`) rather than a
+# silent fallback.
+STUB_MODULE = "monai_bundle_stub"
+DEFAULT_MODULE = STUB_MODULE
 
 # The segment this producer declares. The category is "Anatomical Structure"
 # (CID 7150, UID 1.2.840.10008.6.1.496) and the type is Spleen (CID 4030
@@ -232,6 +387,76 @@ def unit(vector):
     return [component / length for component in vector]
 
 
+# How far a direction cosine may stray from unit length or perpendicularity
+# before the pair is not an orientation. PS3.3 C.7.6.2.1.1 defines the Image
+# Orientation Patient values as "the direction cosines of the first row and
+# the first column", and a direction cosine is by definition a component of a
+# UNIT vector. 1e-4 is the same bound the orientation comparison uses: it
+# covers DS rounding to six decimals (an error of ~5e-7 per component, so
+# ~1e-6 on a length) with two orders to spare, and it is far below the 0.5
+# of a genuinely sheared pair.
+ORTHOGONALITY_TOLERANCE = 1e-4
+
+
+def check_orientation(orientation, where):
+    """Refuse direction cosines that are not two unit, perpendicular vectors.
+
+    PS3.3 C.7.6.2.1.1: (0020,0037) carries "the direction cosines of the first
+    row and the first column". A direction cosine is a component of a unit
+    vector, and the row and column are orthogonal because they are in-plane
+    axes of one image. A pair that violates either property is not an
+    orientation - [1,0,0, 0.5,1,0] shears the affine, placing voxels where no
+    pixel was acquired, and the shear is invisible in the residual check
+    because a sheared basis still projects cleanly onto its own cross product.
+
+    The check is on the COSINES, before the cross product: `normal()` would
+    happily return a direction for the sheared pair, and normalising it hides
+    the very defect (a normal is always unit after normalisation).
+    """
+    row = orientation[0:3]
+    column = orientation[3:6]
+    row_length = sum(component * component for component in row) ** 0.5
+    column_length = sum(component * component for component in column) ** 0.5
+    if abs(row_length - 1.0) > ORTHOGONALITY_TOLERANCE:
+        raise TaskError(
+            f"{where}: the row direction cosines {row} are not a unit vector "
+            f"(length {row_length:.6f}, expected 1.0). PS3.3 C.7.6.2.1.1 defines "
+            "them as direction cosines, so a non-unit pair is not an orientation"
+        )
+    if abs(column_length - 1.0) > ORTHOGONALITY_TOLERANCE:
+        raise TaskError(
+            f"{where}: the column direction cosines {column} are not a unit vector "
+            f"(length {column_length:.6f}, expected 1.0). PS3.3 C.7.6.2.1.1 defines "
+            "them as direction cosines, so a non-unit pair is not an orientation"
+        )
+    dot = sum(a * b for a, b in zip(row, column))
+    if abs(dot) > ORTHOGONALITY_TOLERANCE:
+        raise TaskError(
+            f"{where}: the row and column direction cosines are not perpendicular "
+            f"(dot product {dot:.6f}). A sheared pair is not an image plane, and "
+            "building the affine from it would place voxels where no pixel was "
+            "acquired"
+        )
+
+
+def check_pixel_spacing(spacing, where):
+    """Refuse a spacing that collapses an axis.
+
+    PS3.3 C.7.6.3.1.1 makes Pixel Spacing Type 1 with positive values: a zero
+    row or column spacing scales that axis to nothing, and every voxel in it
+    maps to the same point. Zero is valid only for a SINGLETON dimension, and
+    a volume this builder accepts is never one - the whole stack needs the
+    in-plane extent, and `rows * columns` samples imply both gaps are real.
+    """
+    for axis, value in zip(("row", "column"), spacing):
+        if value <= 0.0:
+            raise TaskError(
+                f"{where}: pixel_spacing {spacing} has a non-positive {axis} gap. "
+                "Zero is only valid for a singleton dimension, and a volume's "
+                "in-plane axes both span more than one sample"
+            )
+
+
 def plan_volume(frames):
     """Order the frames along the slice normal.
 
@@ -255,6 +480,8 @@ def plan_volume(frames):
     reference_axis = None
     for index, frame in enumerate(frames, start=1):
         spacing, position, orientation = frame_geometry(frame, index)
+        check_pixel_spacing(spacing, f"frame {index}")
+        check_orientation(orientation, f"frame {index}")
         if reference is None:
             reference = (spacing, orientation)
             # ONE axis for the whole stack. `same_orientation` admits
@@ -285,11 +512,44 @@ def plan_volume(frames):
     steps = [b[0] - a[0] for a, b in zip(planned, planned[1:])]
     spacing_z = sum(steps) / len(steps)
     if spacing_z <= 1e-9:
-        raise TaskError("the slices do not advance along the volume normal")
+        raise TaskError(
+            "the slices do not advance along the volume normal (every position "
+            "projects to the same point); one task covers one series, and a stack "
+            "whose slices overlap along the normal is not one"
+        )
+    # Two series interleaved along z produce a stack whose steps alternate
+    # between two very different values: the uniformity check below catches it
+    # as non-uniform, and this message says WHY. A series that shares a
+    # position with another is the degenerate case above, so the two checks
+    # together cover "this is not one volume" without needing a series UID the
+    # manifest does not carry.
+    if len(planned) > 2:
+        repeats = sum(1 for step in steps if step <= 1e-9)
+        if repeats:
+            raise TaskError(
+                f"{repeats} pair(s) of frames sit at the same position along the "
+                "volume normal; two series interleaved in one task cannot be "
+                "separated by geometry alone, so they are refused rather than "
+                "meshed as one stack"
+            )
     # Non-uniform spacing is refused because resampling a stack whose steps
     # differ would invent slices: the bundle expects a regular grid, and a
     # mask built on a made-up grid cannot be laid back over the source.
-    if any(abs(step - spacing_z) > 1e-3 * spacing_z for step in steps):
+    #
+    # The bound has TWO parts, because a uniform stack can still differ from
+    # its own mean. Positions are DS decimals: a 0.3125 mm acquisition written
+    # to three decimals is z = 0, 0.313, 0.625, 0.938, 1.25, whose steps are
+    # 0.313 and 0.312 against a mean of 0.3125 - a relative deviation of
+    # 1.6e-3 that is rounding, not non-uniformity. Half a unit in the last
+    # written decimal is the most DS rounding can cost, so that absolute
+    # allowance is compared in ADDITION to the relative one; a stack whose
+    # steps genuinely differ (1, 1, 7, 1 mm against a mean of 2.5) misses
+    # both by two orders of magnitude.
+    source_rounding_mm = 1e-3
+    if any(
+        abs(step - spacing_z) > max(1e-3 * spacing_z, source_rounding_mm)
+        for step in steps
+    ):
         raise TaskError(
             f"the slice spacing is not uniform ({min(steps):.4f}..{max(steps):.4f} mm); "
             "a resampled grid would move every voxel off its own slice"
@@ -447,10 +707,21 @@ def modality_lut(frame, name):
         )
     slope = frame.get("rescale_slope")
     intercept = frame.get("rescale_intercept")
-    if slope is None or intercept is None:
-        # Half a pair is a truncated source, not a partial transform: applying
-        # the intercept alone adds an offset the slope was meant to scale.
+    if slope is None and intercept is None:
+        # BOTH absent is the identity transformation (C.11 C.11-1 note).
         return None
+    if slope is None or intercept is None:
+        # Half a pair is a truncated source, not an identity: Table C.11-1b
+        # makes Rescale Slope 1C "Required if Rescale Intercept is present",
+        # and an intercept with no slope cannot be applied either. Falling
+        # back to the identity would hand the bundle stored samples while the
+        # manifest says a LUT exists - the confusion the keys exist to avoid.
+        missing = "rescale_slope" if slope is None else "rescale_intercept"
+        raise TaskError(
+            f"{name} declares only half of its Modality LUT ({missing} is absent); "
+            "the linear form needs both Rescale Slope and Rescale Intercept, and "
+            "treating it as the identity would pass stored samples off as modality units"
+        )
     return float(slope), float(intercept)
 
 
@@ -508,7 +779,11 @@ def build_volume(workdir, manifest, numpy):
     first_index, first_file, first_position, first_orientation, first_spacing = ordered[0]
     del first_file, first_index
     affine = volume_affine(first_position, first_orientation, first_spacing, spacing_z, axis)
-    return numpy.stack(planes, axis=0), affine
+    # The manifest indices in z order, so `run_task` does not sort a second
+    # time. The mask array is indexed by z RANK and the manifest by SOURCE
+    # frame; one list is the mapping between them.
+    ordered_indices = [index for index, _file, _position, _orientation, _spacing in ordered]
+    return numpy.stack(planes, axis=0), affine, ordered_indices
 
 
 
@@ -569,12 +844,7 @@ def result_document(frame_indices):
     """
     return {
         "protocol": {"name": "clinfer-abi", "version": 1},
-        "producer": {
-            "script": "monai_worker.py",
-            "script_version": "1.0.0",
-            "model": "spleen_ct_segmentation",
-            "model_version": "0.1.0",
-        },
+        "producer": producer_identity(),
         "seg": {
             "segments": [SPLEEN_SEGMENT],
             "files": [
@@ -600,14 +870,55 @@ def segmenter():
     edits this function and drops the stub: the daemon's own half - frame
     ordering, the affine, mask packing, the result document - is identical
     either way, and that is what the fixture and the roundtrip gate cover.
+
+    The stub is a SYNTHETIC demo model, not a production segmenter: it paints
+    a marker from the slice's mean value and has never seen a patient. Using
+    it has to be a deliberate choice, so `MONAI_DEMO_SYNTHETIC=1` is required
+    when the module resolves to the stub. Without that the daemon refuses to
+    start rather than quietly labelling synthetic masks as inference.
     """
     global _SEGMENTER
     if _SEGMENTER is None:
         module_name = os.environ.get("SEGMENTER_MODULE", "monai_bundle_stub")
+        if module_name in (STUB_MODULE, DEFAULT_MODULE) and not demo_opt_in():
+            raise TaskError(
+                f"the configured segmenter is the bundled stub ({module_name}), which "
+                "produces SYNTHETIC masks and is not a production model. Set "
+                "MONAI_DEMO_SYNTHETIC=1 to acknowledge that, or point "
+                "SEGMENTER_MODULE at a real bundle adapter"
+            )
         module = importlib.import_module(module_name)
 
         _SEGMENTER = module.Segmenter.shared()
     return _SEGMENTER
+
+
+def demo_opt_in():
+    """Whether the operator acknowledged that the stub is synthetic."""
+    return os.environ.get("MONAI_DEMO_SYNTHETIC", "").strip() not in ("", "0")
+
+
+def producer_identity():
+    """The `producer` block for `result.json`.
+
+    A real adapter names its own model and version; the stub says so plainly,
+    so a downstream reader can tell a synthetic mask from an inference without
+    guessing from the producer script's name.
+    """
+    module_name = os.environ.get("SEGMENTER_MODULE", DEFAULT_MODULE)
+    if module_name in (STUB_MODULE, DEFAULT_MODULE):
+        return {
+            "script": "monai_worker.py",
+            "script_version": "1.0.0",
+            "model": "monai_bundle_stub",
+            "model_version": "0.0.0-synthetic",
+        }
+    return {
+        "script": "monai_worker.py",
+        "script_version": "1.0.0",
+        "model": module_name,
+        "model_version": os.environ.get("MONAI_MODEL_VERSION", "unversioned"),
+    }
 
 
 _SEGMENTER = None
@@ -646,21 +957,30 @@ def run_task(workdir, checkpoint):
     import numpy  # noqa: PLC0415 - site artifact; the daemon's dependency, not the client's
 
     manifest = read_manifest(workdir)
-    volume, affine = build_volume(workdir, manifest, numpy)
+    # ONE sort, one mapping. `build_volume` returns the ordered manifest
+    # indices it stacked by z rank, and the mask writer reuses them: sorting
+    # twice risked the two agreeing only by luck, and the mapping is exactly
+    # what attaches each mask to its source frame.
+    volume, affine, ordered_indices = build_volume(workdir, manifest, numpy)
     checkpoint()
 
     mask = segmenter().segment(volume, affine)
+    # The model ran, so the wall clock has moved: check that the client is
+    # still there BEFORE consuming the masks, so a task whose peer died during
+    # the inference does not overwrite a previous result.
     checkpoint()
 
     frames = manifest["frames"]
     reject_mask_shape(mask, volume.shape, len(frames))
     # The mask array is indexed by z RANK, the manifest by SOURCE frame: the
-    # mask for z-rank k belongs to `ordered[k]`'s manifest frame, and writing
-    # `mask-{k}.raw` with `frame: k` attached every mask to the wrong image
-    # whenever the manifest order was not already z order.
-    ordered, _, _ = plan_volume(frames)
-    for rank, (index, _file, _position, _orientation, _spacing) in enumerate(ordered):
+    # mask for z-rank k belongs to `ordered_indices[k]`'s manifest frame, and
+    # writing `mask-{k}.raw` with `frame: k` attached every mask to the wrong
+    # image whenever the manifest order was not already z order.
+    for rank, index in enumerate(ordered_indices):
         (workdir / f"mask-{index - 1:04d}.raw").write_bytes(pack_mask(mask[rank], numpy))
+    # `result.json` is written LAST and only on the success path: it is the
+    # completion marker, and a run that fails before this line leaves the
+    # previous document untouched rather than half-overwritten.
     write_result(workdir, result_document(range(1, len(frames) + 1)))
 
 
@@ -696,7 +1016,19 @@ class Client(object):
         self.pending = b""
 
     def send(self, line):
-        self.sock.sendall(line.encode("utf-8") + b"\n")
+        """Write one protocol line under a send deadline.
+
+        `sendall` on a peer that has stopped reading blocks until the peer's
+        own receive window drains - a duration the PEER chooses, not this
+        process. The verdict is a short line, so a write that cannot finish in
+        `SEND_DEADLINE_SECS` is a peer that is not reading, and the connection
+        is abandoned instead of holding the single serve loop.
+        """
+        try:
+            self.sock.settimeout(SEND_DEADLINE_SECS)
+            self.sock.sendall(line.encode("utf-8") + b"\n")
+        finally:
+            self.sock.settimeout(None)
 
     def read_line(self, phase_deadline=None):
         """Return the next protocol line, reading only when the buffer is dry.
@@ -728,12 +1060,22 @@ class Client(object):
         while b"\n" not in self.pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                raise TaskError(request_timeout_error(phase_deadline is not None))
+                # Report the bound that ACTUALLY ended the wait. A phase
+                # deadline that arrived first is not the 30 s line limit, and
+                # saying "no complete request within 30s" for a 60 s phase
+                # sends the operator looking at the wrong number.
+                phase_ended = (
+                    phase_deadline is not None and phase_deadline <= deadline + 1e-9
+                )
+                raise TaskError(request_timeout_error(phase_ended))
             try:
                 self.sock.settimeout(remaining)
                 chunk = self.sock.recv(1024)
             except socket.timeout:
-                raise TaskError(request_timeout_error(phase_deadline is not None)) from None
+                phase_ended = (
+                    phase_deadline is not None and phase_deadline <= deadline + 1e-9
+                )
+                raise TaskError(request_timeout_error(phase_ended)) from None
             except OSError as error:
                 raise TaskError(f"the client is not reachable: {error}") from None
             finally:
@@ -741,10 +1083,19 @@ class Client(object):
             if not chunk:
                 raise TaskError("the client closed the connection")
             self.pending += chunk
-            if len(self.pending) > MAX_BUFFERED_BYTES:
+            # The bound is per LINE, not per aggregate buffer: a peer that
+            # sends MAX_BUFFERED_BYTES of newline-free bytes would otherwise
+            # pass on the aggregate check and then fail in `partition`.
+            unterminated = len(self.pending) - self.pending.rfind(b"\n") - 1
+            if unterminated > MAX_REQUEST_BYTES:
                 raise TaskError("the client sent a line longer than the protocol allows")
+            # The SILENCE timer tracks the last byte this process received,
+            # not the last time it looked: a keepalive the peer queued early
+            # in an inference is still a byte that arrived, and counting it
+            # when `checkpoint` drains the buffer would make a peer that died
+            # mid-inference look alive.
+            self.last_seen = time.monotonic()
         line, _, self.pending = self.pending.partition(b"\n")
-        self.last_seen = time.monotonic()
         return line.decode("utf-8", "replace")
 
     def checkpoint(self):
@@ -756,11 +1107,23 @@ class Client(object):
                     chunk = self.sock.recv(1024)
                     if not chunk:
                         raise TaskError("the client closed the connection")
+                    # A byte ARRIVED, so it counts - that is exactly what
+                    # `last_seen` means. Keepalives the peer queued during the
+                    # inference are processed here, which is what keeps a
+                    # healthy 90 s inference from being rejected against a
+                    # timestamp taken before it started.
+                    self.pending += chunk
                     self.last_seen = time.monotonic()
             except BlockingIOError:
                 pass
         finally:
             self.sock.setblocking(True)
+        # Consume the KEEPALIVE lines that arrived; anything else is a
+        # protocol error the serve loop will report when it next reads.
+        while b"\n" in self.pending:
+            line, _, self.pending = self.pending.partition(b"\n")
+            if line.strip() and line.strip() != b"KEEPALIVE":
+                raise TaskError(f"unexpected request {line.decode('utf-8', 'replace')!r} during a task")
         silent = time.monotonic() - self.last_seen
         if silent > HEARTBEAT_SECS:
             raise TaskError(f"the client has been silent for {silent:.1f}s; aborting the task")
@@ -824,27 +1187,32 @@ def close_gracefully(sock):
     with nothing left unread. The shutdown is best-effort: a peer that already
     reset the connection has nothing to half-close, and that is not an error.
     """
+    # The close is in `finally` around the shutdown as well: a socket whose
+    # shutdown failed still has to be CLOSED, and returning early left the
+    # file descriptor open for the life of the process - one leak per peer
+    # that vanished mid-handshake.
     try:
-        sock.shutdown(socket.SHUT_WR)
-    except OSError:
-        return
-    try:
-        # ONE deadline for the whole drain, not one per `recv`. A peer that
-        # sends a byte every CLOSE_DRAIN_SECS/2 resets a per-call timeout
-        # forever, and because the serve loop is single-threaded that peer
-        # holds the daemon - no other client is accepted while it drips. The
-        # remaining budget is computed on each pass so the total stays
-        # CLOSE_DRAIN_SECS whatever the peer's cadence.
-        deadline = time.monotonic() + CLOSE_DRAIN_SECS
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                break
-            sock.settimeout(remaining)
-            if not sock.recv(1024):
-                break
-    except OSError:
-        pass
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        try:
+            # ONE deadline for the whole drain, not one per `recv`. A peer
+            # that sends a byte every CLOSE_DRAIN_SECS/2 resets a per-call
+            # timeout forever, and because the serve loop is single-threaded
+            # that peer holds the daemon - no other client is accepted while
+            # it drips. The remaining budget is computed on each pass so the
+            # total stays CLOSE_DRAIN_SECS whatever the peer's cadence.
+            deadline = time.monotonic() + CLOSE_DRAIN_SECS
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                sock.settimeout(remaining)
+                if not sock.recv(1024):
+                    break
+        except OSError:
+            pass
     finally:
         try:
             sock.close()
@@ -919,6 +1287,16 @@ def listen():
     """
     if os.name == "nt":
         host, port = load_config()
+        # Loopback ONLY. The Windows transport has no caller authentication -
+        # every local process may connect - so binding anything wider would
+        # publish an unauthenticated job runner to the network. `worker.conf`
+        # could name 0.0.0.0, and a daemon that honoured it would be reachable
+        # from every host that can route to this one.
+        if host not in ("127.0.0.1", "localhost"):
+            raise SystemExit(
+                f"monai_worker: refusing to bind {host!r}; this daemon serves an "
+                "unauthenticated job protocol and may only listen on 127.0.0.1"
+            )
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind((host, port))
         listener.listen(1)
@@ -931,13 +1309,21 @@ def listen():
         print(f"monai_worker: listening on {host}:{bound}", file=sys.stderr)
         return listener
     if SOCKET_PATH.exists():
-        # A stale socket from a killed daemon would refuse every new client.
-        # Whether anyone is listening is what tells the two apart.
+        # Refuse to REPLACE a socket this process did not create. `unlink()`
+        # was previously taken as "the old one is dead", but the file may be
+        # a live daemon's socket - its owner could not have known a second
+        # process was about to take its name - and a stale one is the
+        # operator's to remove. The probe below only decides the MESSAGE;
+        # neither branch deletes anything.
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             probe.connect(str(SOCKET_PATH))
         except OSError:
-            SOCKET_PATH.unlink()
+            raise SystemExit(
+                f"monai_worker: {SOCKET_PATH} exists but nothing is listening on it. "
+                "Refusing to unlink a socket this process did not create; remove "
+                "the stale file yourself once you are sure no daemon owns it."
+            ) from None
         else:
             raise SystemExit(f"monai_worker: another daemon is listening on {SOCKET_PATH}")
         finally:
@@ -966,8 +1352,37 @@ def main():
     listener = listen()
     if os.name != "nt":
         print(f"monai_worker: listening on {SOCKET_PATH}", file=sys.stderr)
+    # The model is loaded HERE, on the serve thread, before the first accept:
+    # a request that arrives while torch is still importing would otherwise
+    # pay the load inside its own task. `set_ready` is what turns the health
+    # endpoint from 503 into 200, so a readiness probe holds traffic back
+    # until the load actually finished.
+    try:
+        segmenter()
+    except Exception as error:  # noqa: BLE001 - a failed load is reported, not swallowed
+        print(f"monai_worker: the segmenter did not load: {type(error).__name__}: {error}", file=sys.stderr)
+        listener.close()
+        raise SystemExit(1) from None
+    set_ready(True)
+    if os.name == "nt":
+        host, _port = load_config()
+        # The health port is the listening port plus one, or the explicit
+        # MONAI_HEALTH_PORT. It is a separate loopback socket because it has
+        # to answer while the serve loop is blocked inside a model call.
+        try:
+            bound = int(pathlib.Path(__file__).with_name("monai_worker.port").read_text().strip())
+        except (OSError, ValueError):
+            bound = _port
+        health_port = int(os.environ.get("MONAI_HEALTH_PORT", bound + 1))
+        del host
+        threading.Thread(target=serve_health, args=(health_port,), daemon=True).start()
     try:
         while True:
+            # The watchdog is stamped BEFORE `accept` blocks, i.e. only while
+            # this loop is genuinely ready to take work. A hung inference
+            # never reaches here again, so the stamp goes stale and the health
+            # endpoint reports 500 - the one signal an orchestrator restarts on.
+            stamp_watchdog()
             sock, _ = listener.accept()
             serve_connection(Client(sock))
     except KeyboardInterrupt:
@@ -980,6 +1395,8 @@ def main():
             except OSError:
                 pass
         if os.name != "nt":
+            # This process created the socket, so it is the owner that may
+            # remove it - and the only one that may.
             try:
                 SOCKET_PATH.unlink()
             except OSError:

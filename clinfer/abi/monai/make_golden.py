@@ -15,27 +15,42 @@ derived from bytes the fixture already carries.
 """
 
 import json
+import os
 import pathlib
 import shutil
 import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+# The golden is regenerated from the BUNDLED STUB, always. The daemon refuses
+# the stub without an explicit opt-in, and an ambient SEGMENTER_MODULE on the
+# developer's machine must not quietly point this script at a torch adapter
+# whose output would then be committed as the reference document.
+os.environ["SEGMENTER_MODULE"] = "monai_bundle_stub"
+os.environ["MONAI_DEMO_SYNTHETIC"] = "1"
 
 import monai_worker  # noqa: E402 - the module path is set up just above
 
 
 def run(fixture):
-    """Run one task over `fixture` in a scratch copy and return its result."""
-    scratch = HERE / "fixtures" / f".build-{fixture.name}"
-    if scratch.exists():
-        shutil.rmtree(scratch)
-    shutil.copytree(fixture, scratch)
-    try:
+    """Run one task over `fixture` in a TemporaryDirectory and return its result.
+
+    A per-run temporary directory rather than a name derived from the fixture:
+    two invocations at once (a developer running this while a gate is running)
+    would otherwise share `.build-<name>`, and the second `shutil.rmtree` of
+    the first invocation's tree would delete a directory still in use. The
+    tempfile module also removes the tree if the run fails, so a failed
+    `copytree` cannot leave a partial one behind.
+    """
+    with tempfile.TemporaryDirectory(prefix=f"golden-{fixture.name}-") as directory:
+        scratch = pathlib.Path(directory)
+        # `dirs_exist_ok` is not used: the directory is fresh, and a copytree
+        # that finds it non-empty should fail loudly rather than merge.
+        shutil.copytree(fixture, scratch, dirs_exist_ok=True)
         monai_worker.run_task(scratch, lambda: None)
         return json.loads((scratch / "result.json").read_text(encoding="utf-8"))
-    finally:
-        shutil.rmtree(scratch)
 
 
 def assert_bit_order(numpy):
@@ -98,19 +113,10 @@ def main():
 
     assert_bit_order(numpy)
     assert_continuity(numpy)
-    ok = run(HERE / "fixtures" / "study_ok")
-    golden = HERE / "fixtures" / "result.seg.json"
-    # `open()` rather than `Path.write_text(newline=...)`: `newline` is a 3.10
-    # parameter, and this script runs on the same interpreter as the daemon.
-    # The explicit "\n" keeps the committed golden LF on every platform.
-    with open(golden, "w", encoding="utf-8", newline="\n") as out:
-        out.write(json.dumps(ok, indent=2) + "\n")
-    print(f"wrote {golden}")
-    frames = len(ok["seg"]["files"])
-    print(f"{frames} mask file(s) declared for {frames} frame(s)")
 
-    # The geometry fixture is the fail-fast half: the same task must refuse
-    # it. A daemon that produced a result here would have invented spacing.
+    # The NEGATIVE check runs FIRST, before anything is written. A gate that
+    # fails halfway used to leave the checked-in golden rewritten from an
+    # unverified run, so a broken guard looked like a successful regeneration.
     try:
         run(HERE / "fixtures" / "study_no_geometry")
     except monai_worker.TaskError as error:
@@ -118,6 +124,23 @@ def main():
     else:
         print("study_no_geometry was ACCEPTED - the geometry guard is not working")
         return 1
+
+    ok = run(HERE / "fixtures" / "study_ok")
+    golden = HERE / "fixtures" / "result.seg.json"
+    # Written to a temporary name and renamed into place: an interrupted write
+    # must not leave a truncated document where a reader expects the golden.
+    temporary = golden.with_name(golden.name + ".tmp")
+    # `open()` rather than `Path.write_text(newline=...)`: `newline` is a 3.10
+    # parameter, and this script runs on the same interpreter as the daemon.
+    # The explicit "\n" keeps the committed golden LF on every platform.
+    with open(temporary, "w", encoding="utf-8", newline="\n") as out:
+        out.write(json.dumps(ok, indent=2) + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(temporary, golden)
+    print(f"wrote {golden}")
+    frames = len(ok["seg"]["files"])
+    print(f"{frames} mask file(s) declared for {frames} frame(s)")
     return 0
 
 

@@ -307,8 +307,15 @@ pub fn frame_bytes(geometry: &Geometry, segments: usize) -> usize {
 struct StreamPacker<'a> {
     out: &'a mut Vec<u8>,
     /// Bits that did not fill a byte yet, loaded LSB-first.
-    carry: u8,
-    /// How many of `carry`'s low bits are live (0..8).
+    ///
+    /// WIDER than a byte on purpose. A frame whose bit count is not a
+    /// multiple of 8 leaves up to 7 bits carried, and the next frame's tail
+    /// adds up to 7 more before anything is flushed: 14 bits live at once.
+    /// Holding them in a `u8` discards the top six, and the `carried == 8`
+    /// flush never fires for a combined count of 12 - a 2x3 study of two
+    /// `0x3F` masks came out `[0xFF, 0x00]` instead of `[0xFF, 0x0F]`.
+    carry: u16,
+    /// How many of `carry`'s low bits are live (0..=14).
     carried: u32,
     /// The declared Value Field length, including the even-length pad byte.
     budget: usize,
@@ -334,31 +341,26 @@ impl<'a> StreamPacker<'a> {
             if remaining == 0 {
                 break;
             }
-            if remaining >= 8 {
-                if self.carried == 0 {
-                    self.push(byte);
-                } else {
-                    // The carried low bits are already in place; the plane's
-                    // byte supplies the high ones. `carried` is 1..=7 here,
-                    // so the shift never reaches 8.
-                    let joined = self.carry | (byte << self.carried);
-                    self.push(joined);
-                    self.carry = byte >> (8 - self.carried);
-                }
-                remaining -= 8;
-                continue;
+            // Take as many bits as this byte still has, at most filling the
+            // current byte. Everything is drained through one path so a
+            // partial tail followed by another partial tail cannot leave the
+            // count above 8.
+            let take = remaining.min(8);
+            let head = if take == 8 {
+                byte
+            } else {
+                byte & ((1u8 << take) - 1)
+            };
+            self.carry |= u16::from(head) << self.carried;
+            self.carried += take as u32;
+            remaining -= take;
+            // `carried` is at most 7 + 8 = 15 here, so this flushes at most
+            // once per iteration and always retains the bits that remain.
+            if self.carried >= 8 {
+                self.push((self.carry & 0xFF) as u8);
+                self.carry >>= 8;
+                self.carried -= 8;
             }
-            // A partial tail: take its low `remaining` bits into the carry.
-            let head = byte & ((1u8 << remaining) - 1);
-            self.carry |= head << self.carried;
-            self.carried += remaining as u32;
-            if self.carried == 8 {
-                let carry = self.carry;
-                self.carry = 0;
-                self.carried = 0;
-                self.push(carry);
-            }
-            remaining = 0;
         }
     }
 
@@ -380,7 +382,7 @@ impl<'a> StreamPacker<'a> {
         let out = self.out;
         let mut written = self.written;
         if self.carried > 0 {
-            out.push(self.carry);
+            out.push((self.carry & 0xFF) as u8);
             written += 1;
         }
         // Zero-fill: the pad is "not part of the image and shall not be
@@ -1735,6 +1737,41 @@ mod tests {
             [0xAA, 0xAA, 0x55, 0x55],
             "byte-aligned frames are still verbatim"
         );
+    }
+
+    #[test]
+    fn a_frame_boundary_inside_a_byte_retains_the_overflow_bits() {
+        // A 2x3 frame is six bits, so the SECOND frame starts at bit 6 and
+        // the two frames together are twelve bits: one whole byte plus four
+        // bits of the next. An accumulator no wider than a byte drops those
+        // four - the combined carried count reaches 12, which never satisfies
+        // an `== 8` flush - and the stream comes out [0xFF, 0x00]. The four
+        // significant bits below must survive.
+        let mut two_by_three = geometry();
+        two_by_three.rows = 2;
+        two_by_three.cols = 3;
+        assert_eq!(plane_bytes(&two_by_three), 1, "six bits is one file byte");
+
+        let frames = vec![vec![0x3F], vec![0x3F]];
+        let document = SegIdentity {
+            source_geometry: two_by_three,
+            ..identity(frames, 2)
+        };
+        let bytes = serialize(&document);
+        let at = find(&bytes, 0x7FE0, 0x0010).expect("(7FE0,0010)");
+        let length =
+            u32::from_le_bytes([bytes[at + 8], bytes[at + 9], bytes[at + 10], bytes[at + 11]]);
+        let payload = &bytes[at + 12..at + 12 + length as usize];
+        assert_eq!(
+            payload,
+            &[0xFF, 0x0F],
+            "twelve bits: frame 1 in bits 0..6, frame 2 in bits 6..12, then \
+             the even-length pad byte"
+        );
+        // And each frame reads back out of the stream.
+        assert_eq!(payload[0] & 0x3F, 0x3F, "frame 1 is bits 0..6");
+        let second = (u16::from(payload[0]) >> 6 | u16::from(payload[1]) << 2) & 0x3F;
+        assert_eq!(second, 0x3F, "frame 2 is bits 6..12, spanning both bytes");
     }
 
     #[test]

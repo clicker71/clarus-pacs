@@ -133,27 +133,57 @@ impl<'a> Pixels<'a> {
     /// stages from branching on the width: the window and the float
     /// conversion both work on `i32`, and the sign extension happens once,
     /// here, where the width is known.
+    ///
+    /// The extension is from BITS STORED, not from the allocated word. PS3.5
+    /// Table 7.1-1 makes Bits Stored the number of bits that are significant
+    /// ("the number of bits stored for each pixel sample") and Bits Allocated
+    /// the field width; the two differ for a 12-bit acquisition carried in a
+    /// 16-bit word, and the unused high bits are not part of the value. A
+    /// 12-bit signed sample of -1 is stored as 0x0FFF, and extending from
+    /// bit 15 reads it as +4095: the whole range collapses to positive, which
+    /// on a CT is the difference between air and dense bone. Unused high bits
+    /// are also not guaranteed zero (PS3.5 8.1.1 says they are "not
+    /// considered significant"), so they are masked off before extending.
     #[must_use]
     pub fn sample(&self, index: usize) -> Option<i32> {
         match self.width {
             SampleWidth::U8 => {
                 let byte = *self.bytes.get(index)?;
-                Some(if self.signed {
-                    i32::from(byte as i8)
-                } else {
-                    i32::from(byte)
-                })
+                Some(self.extend(i32::from(byte)))
             }
             SampleWidth::U16 => {
                 let low = *self.bytes.get(index * 2)?;
                 let high = *self.bytes.get(index * 2 + 1)?;
                 let raw = u16::from_le_bytes([low, high]);
-                Some(if self.signed {
-                    i32::from(raw as i16)
-                } else {
-                    i32::from(raw)
-                })
+                Some(self.extend(i32::from(raw)))
             }
+        }
+    }
+
+    /// Mask a raw sample to its stored width, then sign-extend it if signed.
+    ///
+    /// `stored` is clamped to the word width so a malformed Bits Stored
+    /// larger than Bits Allocated cannot shift out of range; the geometry
+    /// reader already refuses the impossible pair, and this is the belt to
+    /// that braces.
+    fn extend(&self, raw: i32) -> i32 {
+        let width = self.width.bytes() * 8;
+        let stored = usize::from(self.bits_stored).clamp(1, width);
+        if stored == width {
+            return if self.signed && width == 16 {
+                i32::from(raw as u16 as i16)
+            } else if self.signed {
+                i32::from(raw as u8 as i8)
+            } else {
+                raw
+            };
+        }
+        let mask = (1i32 << stored) - 1;
+        let value = raw & mask;
+        if self.signed && (value >> (stored - 1)) & 1 == 1 {
+            value - (1i32 << stored)
+        } else {
+            value
         }
     }
 
@@ -457,12 +487,12 @@ pub struct Rescale {
 /// add `b` to samples the slope was meant to scale.
 #[must_use]
 pub fn rescale(data: &[u8]) -> Option<Rescale> {
-    let slope = ds_value(data, TAG_RESCALE_SLOPE)?;
-    let intercept = ds_value(data, TAG_RESCALE_INTERCEPT)?;
+    let slope = top_level_ds_value(data, TAG_RESCALE_SLOPE)?;
+    let intercept = top_level_ds_value(data, TAG_RESCALE_INTERCEPT)?;
     Some(Rescale {
         slope,
         intercept,
-        units: text(data, TAG_RESCALE_TYPE),
+        units: top_level_text(data, TAG_RESCALE_TYPE),
     })
 }
 
@@ -473,16 +503,41 @@ pub fn rescale(data: &[u8]) -> Option<Rescale> {
 /// that only implements `m*SV + b` must report it rather than approximate
 /// it. Presence is all this asks: decoding the entries would be work
 /// nothing here reads.
+///
+/// TOP LEVEL only. An instance that was updated carries the attributes it
+/// REPLACED inside (0400,0561) Original Attributes Sequence (PS3.3 A.4), so
+/// a history item may hold a Modality LUT Sequence the instance no longer
+/// has. Reporting that as current makes every consumer refuse an image
+/// whose live values are perfectly readable.
 #[must_use]
 pub fn has_modality_lut_sequence(data: &[u8]) -> bool {
-    find_tag(data, TAG_MODALITY_LUT_SEQUENCE).is_some()
+    find_top_level_tag(data, TAG_MODALITY_LUT_SEQUENCE).is_some()
 }
 
-/// A single DS value read by tag and parsed, when present and finite.
-fn ds_value(data: &[u8], tag: (u16, u16)) -> Option<f64> {
-    // `text` already trims, and a value that does not parse is treated as
-    // absent rather than as zero, for the same reason `pixel_spacing` does.
-    let value = text(data, tag)?.trim().parse::<f64>().ok()?;
+/// A text value read from the TOP LEVEL of the dataset.
+fn top_level_text(data: &[u8], tag: (u16, u16)) -> Option<String> {
+    let offset = find_top_level_tag(data, tag)?;
+    let (_, value_offset, length) = element_header(data, offset)?;
+    let Length::Defined(length) = length else {
+        return None;
+    };
+    let bytes = data.get(value_offset..value_offset.checked_add(length)?)?;
+    // Every textual VR pads with SPACE; trimming it back off is what makes
+    // the value comparable, and an all-pad value is an absent one.
+    let trimmed = String::from_utf8_lossy(bytes);
+    let trimmed = trimmed.trim_matches([' ', '\0']);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// A single DS value read from the TOP LEVEL and parsed.
+fn top_level_ds_value(data: &[u8], tag: (u16, u16)) -> Option<f64> {
+    // A value that does not parse is treated as absent rather than as zero,
+    // for the same reason `pixel_spacing` does.
+    let value = top_level_text(data, tag)?.parse::<f64>().ok()?;
     if value.is_finite() { Some(value) } else { None }
 }
 
@@ -646,6 +701,169 @@ fn uid_text(data: &[u8], tag: (u16, u16)) -> Option<String> {
     } else {
         Some(String::from_utf8_lossy(trimmed).to_string())
     }
+}
+
+/// The byte offset of a TOP-LEVEL element's header, or `None`.
+///
+/// `find_tag` deliberately walks INTO an undefined-length sequence so that
+/// the attributes after it stay reachable: an item stream has no length to
+/// skip by, and stopping at its header would hide everything below it.
+///
+/// That is wrong for anything read from a nested dataset. When an instance
+/// is updated, PS3.3 A.4 makes the replaced attributes part of the
+/// (0400,0561) Original Attributes Sequence, and those items carry the OLD
+/// Modality LUT SEQUENCE and the OLD Rescale pair. Reading the history as
+/// if it were current reports a LUT the instance no longer has - and a
+/// `modality_lut_sequence: true` flag raised by a sequence a vendor REMOVED
+/// would make every consumer refuse an image whose current values are fine.
+///
+/// This walk therefore skips every sequence wholesale, defined or not: an
+/// undefined one is bounded by its own (FFFE,E0DD) delimiter, which is what
+/// the item-aware walk below tracks. Nothing outside a dataset's top level
+/// is reported.
+fn find_top_level_tag(data: &[u8], tag: (u16, u16)) -> Option<usize> {
+    let mut offset = 132; // past the preamble and the "DICM" magic
+    while offset + 8 <= data.len() {
+        let group = u16::from_le_bytes([data[offset], data[offset + 1]]);
+        let element = u16::from_le_bytes([data[offset + 2], data[offset + 3]]);
+        if group == 0xFFFE {
+            // A delimiter at this level ends a structure that started
+            // above it; the caller that entered already skipped past.
+            offset += 8;
+            continue;
+        }
+        let (_, value_offset, length) = element_header(data, offset)?;
+        if (group, element) == tag {
+            return Some(offset);
+        }
+        let advance = match length {
+            Length::Defined(bytes) => value_offset + bytes - offset,
+            // Undefined length: jump to the matching sequence delimiter. The
+            // nesting counter is what keeps a NESTED (FFFE,E0DD) - one that
+            // closes an item inside an item - from ending the outer walk
+            // early and leaving the rest of the dataset unread.
+            Length::Undefined => skip_undefined_sequence(data, value_offset)? - offset,
+        };
+        if advance == 0 {
+            return None;
+        }
+        offset += advance;
+    }
+    None
+}
+
+/// The offset just past the (FFFE,E0DD) closing an undefined-length sequence.
+///
+/// An undefined-length sequence's value is a flat run of ITEMS: each begins
+/// with (FFFE,E000) and its length is either declared - skip by it - or
+/// undefined, in which case the item runs to its own (FFFE,E00D) and may
+/// itself contain further sequences. The run ends at the sequence's
+/// (FFFE,E0DD).
+///
+/// Depth is therefore not a counter over one flat stream: an undefined item
+/// is consumed by recursing into it and returning past ITS terminator, so
+/// the only delimiters this loop sees at its own level are item starts and
+/// the sequence end. A nested (FFFE,E00D) never reaches here.
+fn skip_undefined_sequence(data: &[u8], mut offset: usize) -> Option<usize> {
+    while offset + 8 <= data.len() {
+        let group = u16::from_le_bytes([data[offset], data[offset + 1]]);
+        let element = u16::from_le_bytes([data[offset + 2], data[offset + 3]]);
+        if group != 0xFFFE {
+            // An attribute directly inside the sequence (not wrapped in an
+            // item) is malformed, but skipping it by its declared length is
+            // still the only recovery that keeps the walk aligned.
+            let (_, value_offset, length) = element_header(data, offset)?;
+            let advance = match length {
+                Length::Defined(bytes) => value_offset + bytes - offset,
+                Length::Undefined => skip_undefined_item(data, value_offset)? - offset,
+            };
+            if advance == 0 {
+                return None;
+            }
+            offset += advance;
+            continue;
+        }
+        match element {
+            // (FFFE,E000) item start.
+            0xE000 => {
+                let length = u32::from_le_bytes([
+                    data[offset + 4],
+                    data[offset + 5],
+                    data[offset + 6],
+                    data[offset + 7],
+                ]);
+                let length = usize::try_from(length).ok()?;
+                if length == Length::SENTINEL {
+                    // Undefined item: it runs to its own (FFFE,E00D), which
+                    // the recursive walk consumes and reports past.
+                    offset = skip_undefined_item(data, offset + 8)?;
+                } else {
+                    offset += 8 + length;
+                }
+                continue;
+            }
+            // (FFFE,E0DD) sequence delimiter: the sequence ends here.
+            0xE0DD => return Some(offset + 8),
+            // A stray item or sequence delimiter at this level: consume the
+            // header and keep looking for the sequence's own terminator.
+            _ => {
+                offset += 8;
+                continue;
+            }
+        }
+    }
+    None
+}
+
+/// The offset just past the (FFFE,E00D) closing an undefined-length item.
+///
+/// The item's contents are ordinary attributes, so an undefined-length
+/// sequence INSIDE it is skipped by the same walk that skips one at the top
+/// level, and the item's own terminator is the (FFFE,E00D) seen at THIS
+/// level - one that a nested item has already consumed.
+fn skip_undefined_item(data: &[u8], mut offset: usize) -> Option<usize> {
+    while offset + 8 <= data.len() {
+        let group = u16::from_le_bytes([data[offset], data[offset + 1]]);
+        let element = u16::from_le_bytes([data[offset + 2], data[offset + 3]]);
+        if group == 0xFFFE {
+            match element {
+                // A nested item inside this one: skip it in place.
+                0xE000 => {
+                    let length = u32::from_le_bytes([
+                        data[offset + 4],
+                        data[offset + 5],
+                        data[offset + 6],
+                        data[offset + 7],
+                    ]);
+                    let length = usize::try_from(length).ok()?;
+                    if length == Length::SENTINEL {
+                        offset = skip_undefined_item(data, offset + 8)?;
+                    } else {
+                        offset += 8 + length;
+                    }
+                    continue;
+                }
+                // This item's own terminator.
+                0xE00D => return Some(offset + 8),
+                // A sequence delimiter seen here closes a sequence that
+                // started inside this item and was already skipped.
+                _ => {
+                    offset += 8;
+                    continue;
+                }
+            }
+        }
+        let (_, value_offset, length) = element_header(data, offset)?;
+        let advance = match length {
+            Length::Defined(bytes) => value_offset + bytes - offset,
+            Length::Undefined => skip_undefined_sequence(data, value_offset)? - offset,
+        };
+        if advance == 0 {
+            return None;
+        }
+        offset += advance;
+    }
+    None
 }
 
 /// The byte offset of an element's header, or `None`.
@@ -1245,7 +1463,14 @@ mod tests {
 
     #[test]
     fn a_signed_instance_sign_extends() {
-        let samples: Vec<u8> = [-1i16, -32768, 0, 32767]
+        // Bits Stored 12 in a 16-bit word (the fixture's default): the
+        // significant range is -2048..2047, and the extension is from bit 11.
+        // Extending from bit 15 instead would read a stored -1 as +4095, so
+        // every negative sample would arrive positive.
+        //
+        // The samples are written the way a 12-bit source writes them: -1 is
+        // 0x0FFF, not 0xFFFF. The high nibble is unused and left clear.
+        let samples: Vec<u8> = [0x0FFFu16, 0x0800, 0x0000, 0x07FF]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
@@ -1254,10 +1479,64 @@ mod tests {
         let data = instance(&attrs, Some(&samples));
         let g = geometry(&data).expect("geometry");
         assert!(g.signed);
+        assert_eq!(g.bits_stored, 12, "the fixture's word carries 12 bits");
         let pixels = frame(&data, &g).expect("pixels");
-        assert_eq!(pixels.gray(0, 0), Some(-1));
-        assert_eq!(pixels.gray(0, 1), Some(-32768));
-        assert_eq!(pixels.gray(1, 1), Some(32767));
+        assert_eq!(
+            pixels.gray(0, 0),
+            Some(-1),
+            "0x0FFF is -1 at 12 bits stored, not +4095"
+        );
+        assert_eq!(pixels.gray(0, 1), Some(-2048));
+        assert_eq!(pixels.gray(1, 1), Some(2047));
+    }
+
+    #[test]
+    fn the_unused_high_bits_of_a_narrow_word_are_not_significant() {
+        // PS3.5 8.1.1 says the bits above Bits Stored are "not considered
+        // significant", so a writer may leave anything there. A 12-bit
+        // unsigned sample of 100 is 0x0064, but a dirty writer may put
+        // 0xF064 in the word; reading the whole word reports 61540 instead of
+        // 100. The mask is what keeps Bits Allocated from fabricating value.
+        let mut attrs = geometry_attrs(2, 2, 16);
+        for value in [0xF064u16, 0x0064] {
+            attrs.retain(|(_, g, e, _)| (*g, *e) != (0x7FE0, 0x0010));
+            let mut samples = Vec::new();
+            for _ in 0..4 {
+                samples.extend_from_slice(&value.to_le_bytes());
+            }
+            let data = instance(&attrs, Some(&samples));
+            let g = geometry(&data).expect("geometry");
+            let pixels = frame(&data, &g).expect("pixels");
+            assert_eq!(
+                pixels.gray(0, 0),
+                Some(100),
+                "12 significant bits of {value:#06x} are 100, not the whole word"
+            );
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_samples_are_read_little_endian() {
+        // The byte order is little-endian because PS3.5 7.1.2 (Explicit VR
+        // Little Endian) and 7.1.3 (Explicit VR Big Endian) are separate
+        // transfer syntaxes, and the fetch contract asks the origin for
+        // explicit VR LITTLE endian. The fixture writes 1024 as 00 04 and
+        // 258 as 02 01: a big-endian reader reports 4 and 258-flipped.
+        //
+        // Nothing in the reader consults the host's own byte order, so this
+        // holds on every architecture; the test is what stops a `to_ne_bytes`
+        // from creeping in.
+        let samples: Vec<u8> = [1024u16, 258, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let attrs = geometry_attrs(1, 3, 16);
+        let data = instance(&attrs, Some(&samples));
+        let g = geometry(&data).expect("geometry");
+        let pixels = frame(&data, &g).expect("pixels");
+        assert_eq!(pixels.gray(0, 0), Some(1024), "00 04 is 1024, not 4");
+        assert_eq!(pixels.gray(0, 1), Some(258), "02 01 is 258, not 513");
+        assert_eq!(pixels.gray(0, 2), Some(1), "01 00 is 1, not 256");
     }
 
     #[test]
@@ -1470,5 +1749,103 @@ mod tests {
         );
         assert!(has_modality_lut_sequence(&data));
         assert_eq!(rescale(&data), None);
+    }
+
+    #[test]
+    fn a_removed_modality_lut_in_the_history_is_not_current() {
+        // An updated instance records what it REPLACED inside (0400,0561)
+        // Original Attributes Sequence (PS3.3 A.4). Here the history holds a
+        // Modality LUT Sequence the instance no longer has, while the CURRENT
+        // values are a plain linear pair. A lookup that walks into the
+        // undefined-length history item reports the sequence as current and
+        // every consumer then refuses an image it could read perfectly.
+        let mut history = Vec::new();
+        // (0400,0561) SQ, undefined length.
+        history.extend_from_slice(&0x0400u16.to_le_bytes());
+        history.extend_from_slice(&0x0561u16.to_le_bytes());
+        history.extend_from_slice(b"SQ");
+        history.extend_from_slice(&[0, 0]);
+        history.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (FFFE,E000) item, undefined length, carrying the OLD LUT.
+        history.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        history.extend_from_slice(&0xE000u16.to_le_bytes());
+        history.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        history.extend_from_slice(&0x0028u16.to_le_bytes());
+        history.extend_from_slice(&0x3000u16.to_le_bytes());
+        history.extend_from_slice(b"SQ");
+        history.extend_from_slice(&[0, 0]);
+        history.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        for tag in [0xE00Du16, 0xE0DDu16] {
+            history.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            history.extend_from_slice(&tag.to_le_bytes());
+            history.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        let mut data = instance(
+            &[
+                ("DS", 0x0028, 0x1052, b"-1024 ".to_vec()),
+                ("DS", 0x0028, 0x1053, b"1 ".to_vec()),
+                ("LO", 0x0028, 0x1054, b"HU".to_vec()),
+            ],
+            None,
+        );
+        data.extend_from_slice(&history);
+
+        assert!(
+            !has_modality_lut_sequence(&data),
+            "the sequence lives in the replaced-attributes history, not at the \
+             top level, so the instance does not currently declare one"
+        );
+        let rescale = rescale(&data).expect("the current linear pair");
+        assert_eq!(rescale.slope, 1.0);
+        assert_eq!(rescale.intercept, -1024.0);
+    }
+
+    #[test]
+    fn a_nested_sequence_does_not_hide_the_current_pair() {
+        // A top-level undefined-length sequence BEFORE the rescale attributes
+        // must be skipped wholesale, not walked into: the walk has to land
+        // past its (FFFE,E0DD) and keep reading. The item contains a nested
+        // item delimiter, so a depth-unaware skip would stop early.
+        let mut data = instance(&[], None);
+        data.extend_from_slice(&0x0008u16.to_le_bytes());
+        data.extend_from_slice(&0x2112u16.to_le_bytes());
+        data.extend_from_slice(b"SQ");
+        data.extend_from_slice(&[0, 0]);
+        data.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        data.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        data.extend_from_slice(&0xE000u16.to_le_bytes());
+        data.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // A nested sequence inside the item, closed by its own delimiters.
+        data.extend_from_slice(&0x0040u16.to_le_bytes());
+        data.extend_from_slice(&0xA730u16.to_le_bytes());
+        data.extend_from_slice(b"SQ");
+        data.extend_from_slice(&[0, 0]);
+        data.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        for tag in [0xE00Du16, 0xE0DDu16] {
+            data.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+        }
+        // Close the outer item, then the outer sequence.
+        for tag in [0xE00Du16, 0xE0DDu16] {
+            data.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+        }
+        for (vr, group, element, value) in [
+            ("DS", 0x0028u16, 0x1052u16, b"-1024 ".to_vec()),
+            ("DS", 0x0028, 0x1053, b"1 ".to_vec()),
+        ] {
+            data.extend_from_slice(&group.to_le_bytes());
+            data.extend_from_slice(&element.to_le_bytes());
+            data.extend_from_slice(vr.as_bytes());
+            data.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            data.extend_from_slice(&value);
+        }
+
+        let rescale = rescale(&data).expect("the pair after the sequence");
+        assert_eq!(rescale.slope, 1.0);
+        assert_eq!(rescale.intercept, -1024.0);
     }
 }

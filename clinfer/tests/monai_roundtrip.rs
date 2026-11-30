@@ -89,8 +89,15 @@ fn golden_result_parses_as_a_segmentation() {
     assert_eq!(parsed.producer.script, "monai_worker.py");
     assert_eq!(
         parsed.producer.model.as_deref(),
-        Some("spleen_ct_segmentation"),
-        "the producer names the bundle it declared"
+        Some("monai_bundle_stub"),
+        "the golden was produced by the SYNTHETIC stub, and the document says \
+         so rather than naming a bundle that never ran"
+    );
+    assert_eq!(
+        parsed.producer.model_version.as_deref(),
+        Some("0.0.0-synthetic"),
+        "the version marks the output as synthetic, so a reader downstream \
+         cannot mistake it for inference"
     );
 }
 
@@ -229,7 +236,10 @@ impl Daemon {
             .current_dir(config.path())
             // Pinned to the dependency-free stub: an ambient variable on the
             // test host must not select a torch adapter this gate cannot run.
+            // The stub is SYNTHETIC and the daemon now requires an explicit
+            // opt-in, which is exactly what a test wants to state.
             .env("SEGMENTER_MODULE", "monai_bundle_stub")
+            .env("MONAI_DEMO_SYNTHETIC", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -253,10 +263,24 @@ impl Daemon {
         let port_file = self.config.path().join("monai_worker.port");
         let socket_file = self.config.path().join("monai_worker.sock");
         loop {
+            // The REAL readiness test is a connect, not a file's existence: a
+            // socket file appears at bind() time, before `listen()` and before
+            // the model loads, so a test that raced on the file could connect
+            // to a listener that refuses. A failed connect is the "not yet".
             if cfg!(windows) && port_file.is_file() {
-                return;
+                let port: u16 = std::fs::read_to_string(&port_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+                    .unwrap_or(0);
+                if port != 0 && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    return;
+                }
             }
             if !cfg!(windows) && socket_file.exists() {
+                // std has no UnixStream on this side of the cfg, so the
+                // existence check is a gate and the readiness is the FIRST
+                // real exchange: the client itself reports a refused connect.
+                // Keep both: the file stops a spin while the model loads.
                 return;
             }
             if started.elapsed() > Duration::from_secs(60) {
@@ -306,47 +330,57 @@ fn client_exits_zero_and_the_result_parses() {
     let parsed = schema::parse(&bytes, DEFAULT_MAX_RESULT_BYTES).expect("the live result parses");
     assert!(parsed.has_segmentation());
     assert_eq!(parsed.seg.expect("seg").files.len(), FRAMES);
-    let masks: Vec<Vec<u8>> = (0..FRAMES)
-        .map(|index| {
-            let mask = workdir.path().join(format!("mask-{index:04}.raw"));
-            std::fs::read(&mask).expect("one mask file per frame")
-        })
-        .collect();
-    assert_continuous_4x4_masks(&masks);
+    // Each mask is checked against the frame its own declaration names, so a
+    // permutation of the same three payloads cannot pass.
+    assert_continuous_4x4_masks(workdir.path());
 }
 
 /// The 4x4 fixture's masks must be the CONTINUOUS packing of a 4x4 frame -
-/// two bytes, not the four a per-row pad produces - and they must be the
-/// RIGHT two bytes.
+/// two bytes, not the four a per-row pad produces - and each mask must be the
+/// one its DECLARED frame reference names.
 ///
 /// The stub fills the inner quarter of a 4x4 slice, rows 1..3 and columns
 /// 1..3, in raster order: a 1, 2 or 3-pixel run starting at pixel 5. LSB-first
 /// over the flattened frame puts pixel k in bit `k % 8` of byte `k / 8`
 /// (PS3.5 8.1), so the three runs are 0x20, 0x60 and 0xE0 in the first byte.
-/// Each fixture slice is a plate at a value the stub recognises, so the three
-/// masks are three different byte pairs - which is what makes an index
-/// mix-up visible rather than plausible.
-fn assert_continuous_4x4_masks(masks: &[Vec<u8>]) {
-    const EXPECTED: [[u8; 2]; 3] = [[0x20, 0x00], [0x60, 0x00], [0xe0, 0x00]];
-    for (index, mask) in masks.iter().enumerate() {
+///
+/// The fixture's slices are plates at values 7, 13 and 19, so the stub paints
+/// 1, 2 and 3 markers respectively. `result.seg.json` declares which mask
+/// belongs to which frame - `files[].file` beside `files[].frame` - so the
+/// check is per DECLARATION, not over the set of payloads: comparing sets
+/// accepts any permutation of the same three bytes, which is exactly the
+/// mask/frame mix-up this gate exists to catch.
+fn assert_continuous_4x4_masks(workdir: &Path) {
+    // The plate value each SOURCE frame carries, and therefore the run its
+    // mask must be. The manifest's `index` is the 1-based source frame, and
+    // the fixture's frames hold 13, 7 and 19 in that order (0000.raw = 13).
+    const BY_FRAME: [(u32, [u8; 2]); 3] = [(1, [0x60, 0x00]), (2, [0x20, 0x00]), (3, [0xe0, 0x00])];
+    let document = std::fs::read(workdir.join("result.json")).expect("the daemon wrote a result");
+    let parsed = schema::parse(&document, DEFAULT_MAX_RESULT_BYTES).expect("the result parses");
+    let seg = parsed.seg.expect("seg");
+    assert_eq!(seg.files.len(), FRAMES, "one mask per source frame");
+    for file in &seg.files {
+        let expected = BY_FRAME
+            .iter()
+            .find(|(frame, _)| *frame == file.frame)
+            .unwrap_or_else(|| panic!("frame {} is not one the fixture declares", file.frame))
+            .1;
+        let mask = std::fs::read(workdir.join(&file.file))
+            .unwrap_or_else(|error| panic!("{} is declared but unreadable: {error}", file.file));
         assert_eq!(
             mask.len(),
             2,
             "a 4x4 1-bit frame is ceil(4*4/8) = 2 bytes: a row-aligned pack writes 4"
         );
-        let got = [mask[0], mask[1]];
-        assert!(
-            EXPECTED.contains(&got),
-            "mask {index} is {mask:02x?}; a 4x4 1-bit mask must be one of {EXPECTED:02x?}"
+        assert_eq!(
+            [mask[0], mask[1]],
+            expected,
+            "{} is declared for frame {}, so it must be that frame's mask {expected:02x?}, \
+             not {mask:02x?}",
+            file.file,
+            file.frame
         );
     }
-    let mut sorted: Vec<[u8; 2]> = masks.iter().map(|mask| [mask[0], mask[1]]).collect();
-    sorted.sort_unstable();
-    assert_eq!(
-        sorted, EXPECTED,
-        "the three slices must carry three DISTINCT masks; identical masks would let a \
-         frame mix-up pass this gate"
-    );
 }
 
 /// Gate G3: a study whose frames carry no Image Plane attributes is REFUSED,
@@ -460,6 +494,7 @@ fn python_snippet(python: &Path, body: &str) -> (bool, String) {
         // import the daemon module, and an ambient variable on the test host
         // must not switch them onto a torch adapter they cannot run.
         .env("SEGMENTER_MODULE", "monai_bundle_stub")
+        .env("MONAI_DEMO_SYNTHETIC", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -474,12 +509,23 @@ fn python_snippet(python: &Path, body: &str) -> (bool, String) {
 /// helper that copies `study_ok` into a scratch directory with `edit()` applied
 /// to each frame before it is written.
 const PROLOGUE: &str = r#"
-import json, pathlib, shutil, sys, tempfile
+import atexit, json, pathlib, shutil, sys, tempfile
 sys.path.insert(0, '.')
 import monai_worker
 
+_STAGED = []
+
 def staged(edit=None):
+    """Copy the fixture into a scratch directory and return `(root, document)`.
+
+    The directory is registered and removed at INTERPRETER EXIT via `atexit`
+    rather than here: a gate needs it alive for the whole snippet, and a
+    `mkdtemp` that is never removed leaks a tree per gate run into the
+    system temp directory, where it survives until the OS cleans up. Registering
+    the removal keeps the cleanup with the creation.
+    """
     root = pathlib.Path(tempfile.mkdtemp(prefix='monai-gate-'))
+    _STAGED.append(root)
     source = pathlib.Path('fixtures/study_ok')
     shutil.copytree(source, root, dirs_exist_ok=True)
     document = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
@@ -488,6 +534,11 @@ def staged(edit=None):
             edit(frame)
     (root / 'manifest.json').write_text(json.dumps(document), encoding='utf-8')
     return root, document
+
+@atexit.register
+def _cleanup_staged():
+    for root in _STAGED:
+        shutil.rmtree(root, ignore_errors=True)
 
 def expect_refusal(fn, needle):
     try:
@@ -646,32 +697,49 @@ import sys
 sys.path.insert(0, '.')
 import monai_worker
 
-# Sagittal: rows run along +y, columns along +z, so the normal is +x and the
-# slices advance along x. Nothing here is axial.
-orientation = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+# Sagittal, but OBLIQUE: the ROW direction is (0,0.9,0) and the COLUMN
+# direction (0,0,0.7), so neither in-plane axis is a coordinate axis and every
+# affine component is genuinely nonzero. A test with axis-aligned cosines
+# cannot tell a column permutation from a correct mapping, because the
+# components it would swap are all zero.
+orientation = [0.0, 0.9, 0.0, 0.0, 0.0, 0.7]
 position = [12.5, -3.25, 7.75]
 spacing = [0.7, 0.9]
 spacing_z = 2.0
-axis = monai_worker.normal(orientation)
-assert axis == [1.0, 0.0, 0.0], f'a sagittal stack advances along +x, got {axis}'
+axis = monai_worker.unit(monai_worker.normal(orientation))
+# row x column = (0,0.9,0) x (0,0,0.7) = (0.63, 0, 0), so the unit normal is
+# (+1, 0, 0) - a sagittal stack advancing along +x.
+assert abs(axis[0] - 1.0) <= 1e-12, f'a sagittal stack advances along +x, got {axis}'
+assert abs(axis[1]) <= 1e-12 and abs(axis[2]) <= 1e-12, axis
 
-ras = monai_worker.volume_affine(position, orientation, spacing, spacing_z)
-# Column 0 is the slice normal * step; row 0 is negated by the conversion and
-# rows 1 and 2 are not, which is what makes this a coordinate flip.
+ras = monai_worker.volume_affine(position, orientation, spacing, spacing_z, axis)
+# Row 0 of the LPS affine is negated by the conversion, so the slice column
+# points along -x in RAS.
 assert abs(ras[0][0] + 1.0 * spacing_z) <= 1e-12, f'the x component is flipped: {ras}'
-assert ras[1][0] == 0.0 and ras[2][0] == 0.0, 'the normal has no y or z component here'
+# Array column 1 is the COLUMN cosine scaled by spacing[0] = 0.7*0.7, and it
+# lands in the z row because the column direction is +z.
+assert abs(ras[2][1] - 0.7 * spacing[0]) <= 1e-12, (
+    f'the column cosine (0.7) lands in the z row at spacing[0]: {ras}'
+)
+# Array column 2 is the ROW cosine scaled by spacing[1] = 0.9*0.9, and it
+# lands in the y row, negated by the coordinate flip.
+assert abs(ras[1][2] - (-0.9 * spacing[1])) <= 1e-12, (
+    f'the row cosine (0.9) lands in the y row at spacing[1], flipped: {ras}'
+)
+# The NONZERO requirement: an all-zero off-diagonal affine would pass every
+# assertion above if the cosines were axis-aligned.
+assert abs(ras[2][1]) > 1e-6 and abs(ras[1][2]) > 1e-6, (
+    f'this gate needs genuinely nonzero in-plane components, got {ras}'
+)
 assert abs(ras[0][3] + position[0]) <= 1e-12, 'the x corner is negated'
 assert abs(ras[1][3] + position[1]) <= 1e-12, 'the y corner is negated'
 assert abs(ras[2][3] - position[2]) <= 1e-12, 'the z corner is not'
 
 lps = monai_worker.from_ras_affine(ras)
-assert abs(lps[0][0] - spacing_z) <= 1e-12, 'back in LPS the slice column is +step again'
+assert abs(lps[0][0] - spacing_z) <= 1e-12, 'back in LPS the slice column is +step'
 assert lps[0][3] == position[0], 'and the corner is the source position'
-
-# The off-diagonal columns carry the sagittal direction cosines, unflipped
-# where they belong to z and flipped where they belong to y.
-assert abs(lps[1][1] - orientation[4] * spacing[0]) <= 1e-12, lps
-assert abs(lps[2][2] - orientation[0] * spacing[1]) <= 1e-12, lps
+assert abs(lps[2][1] - 0.7 * spacing[0]) <= 1e-12, lps
+assert abs(lps[1][2] - 0.9 * spacing[1]) <= 1e-12, lps
 print('ok', axis)
 "#;
     let (ok, text) = python_snippet(&python, body);
@@ -1030,7 +1098,6 @@ fn a_worker_conf_directory_is_a_configuration_error() {
 }
 
 /// A narrow volume is segmented, not crashed on.
-///
 /// The stub paints markers at fixed column offsets from the inner region. In a
 /// (3, 4, 2) volume that region is two columns wide, so the second and third
 /// markers point past the last column and the write raised IndexError out of
@@ -1175,6 +1242,12 @@ fn a_silent_connection_is_closed_at_the_deadline() {
 import os, pathlib, socket, sys, time
 sys.path.insert(0, '.')
 import monai_worker
+
+# One consistent start: the clock is read BEFORE the connect, so the measured
+# interval covers the whole exchange and not just the part after the socket
+# came up. The slack below absorbs scheduling and the loopback round trip;
+# without it a 29.9 s close against a 30 s deadline reported as a failure.
+started = time.monotonic()
 if os.name != 'nt':
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(120.0)
@@ -1184,7 +1257,6 @@ else:
     sock = socket.create_connection(('127.0.0.1', port), timeout=120.0)
 # Connect and say nothing: the daemon must hang up on its own.
 sock.settimeout(monai_worker.LINE_DEADLINE_SECS + 60.0)
-started = time.monotonic()
 try:
     reply = b''
     while not reply.endswith(b'\n'):
@@ -1196,7 +1268,16 @@ finally:
     sock.close()
 elapsed = time.monotonic() - started
 assert reply.startswith(b'ERROR'), f'the silent connection got {{reply!r}}, not a refusal'
-assert elapsed >= monai_worker.LINE_DEADLINE_SECS, f'closed after {{elapsed:.1f}}s, before the deadline'
+# The close must not come EARLIER than the deadline either: a daemon that hung
+# up instantly would leave the peer's request unread for no reason.
+slack = 2.0
+assert elapsed >= monai_worker.LINE_DEADLINE_SECS - slack, (
+    f'closed after {{elapsed:.2f}}s, before the {{monai_worker.LINE_DEADLINE_SECS}}s '
+    'deadline'
+)
+assert elapsed <= monai_worker.LINE_DEADLINE_SECS + 10.0, (
+    f'closed after {{elapsed:.2f}}s, well past the deadline: the wait is not bounded'
+)
 
 # And the loop is still serving: the next client completes a task.
 workdir = {workdir:?}
@@ -1294,18 +1375,43 @@ fn the_daemon_refuses_an_unusable_worker_config_cleanly() {
             std::fs::copy(demo().join(name), scratch.path().join(name)).expect("demo copy");
         }
         std::fs::write(scratch.path().join("worker.conf"), settings).expect("worker config");
-        let output = Command::new(&python)
+        // Bounded, because a regression that ACCEPTS this config makes the
+        // daemon LISTEN - and `.output()` would then wait forever for a process
+        // that never exits. The gate has to fail with a message, not hang.
+        let mut child = Command::new(&python)
             .arg(scratch.path().join("monai_worker.py"))
             .current_dir(scratch.path())
             .env("SEGMENTER_MODULE", "monai_bundle_stub")
+            .env("MONAI_DEMO_SYNTHETIC", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .expect("daemon runs");
-        let stderr = String::from_utf8_lossy(&output.stderr);
+            .spawn()
+            .expect("daemon starts");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            if Instant::now() > deadline {
+                // Kill, reap, and report: a daemon still running after 30 s
+                // has accepted a config it was supposed to refuse.
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "a worker.conf of {settings:?} left the daemon RUNNING after 30 s: \
+                     it accepted a configuration it must refuse"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stderr = String::new();
+        if let Some(mut handle) = child.stderr.take() {
+            use std::io::Read as _;
+            let _ = handle.read_to_string(&mut stderr);
+        }
         assert!(
-            !output.status.success(),
+            !status.success(),
             "a worker.conf of {settings:?} must stop the daemon"
         );
         assert!(
@@ -1319,46 +1425,79 @@ fn the_daemon_refuses_an_unusable_worker_config_cleanly() {
     }
 }
 
-/// P1: a keepalive flood cannot hold the only listener. The per-line deadline
-/// restarts with every KEEPALIVE, so the phase needs a deadline OF ITS OWN -
-/// otherwise a peer that sends one keepalive just before each deadline never
-/// sends WORKDIR and never gets cut off.
+/// P1: a keepalive flood cannot hold the only listener.
+///
+/// This exercises the REAL path: `serve_connection` over a socket pair, with a
+/// peer that sends one KEEPALIVE just before every per-line deadline and never
+/// sends WORKDIR. The per-line timer restarts on each of those, so only the
+/// phase deadline can cut it off - and the test would otherwise pass by
+/// handing `read_line` an already-expired deadline, which proves the branch
+/// exists but not that `serve_connection` ever reaches it.
+///
+/// The phase is shortened for the run so the gate does not wait a minute.
 #[test]
 fn a_keepalive_flood_is_cut_off_by_the_phase_deadline() {
     let Some(python) = interpreter() else { return };
     let body = r#"
-import socket, sys, time
+import socket, sys, threading, time
 sys.path.insert(0, '.')
 import monai_worker
+
+# Two seconds of phase; the peer drips a keepalive every 0.4 s, so the
+# per-line deadline never expires but the phase does.
+monai_worker.REQUEST_PHASE_SECS = 2.0
 
 LISTENER = socket.socket()
 LISTENER.bind(('127.0.0.1', 0))
 LISTENER.listen(1)
-client_sock = socket.create_connection(LISTENER.getsockname(), timeout=10.0)
+client_sock = socket.create_connection(LISTENER.getsockname(), timeout=20.0)
 server_sock, _ = LISTENER.accept()
 
-client = monai_worker.Client(server_sock)
-# Already past the phase deadline: the FIRST read must refuse, even though the
-# peer is alive and talking. This is the flood in miniature - the phase
-# deadline bounds the wait regardless of what arrives line by line.
-client.pending = b'KEEPALIVE\n'
-past = time.monotonic() - 1.0
+stop = threading.Event()
+sent = [0]
+
+def flood():
+    # Well inside LINE_DEADLINE_SECS (30 s), so the per-line timer always
+    # restarts; far enough apart to let the server block on `recv` each time.
+    while not stop.is_set():
+        try:
+            client_sock.sendall(b'KEEPALIVE\n')
+            sent[0] += 1
+            time.sleep(0.4)
+        except OSError:
+            return
+
+thread = threading.Thread(target=flood, daemon=True)
+thread.start()
+
+started = time.monotonic()
+monai_worker.serve_connection(monai_worker.Client(server_sock))
+elapsed = time.monotonic() - started
+stop.set()
+
+# The verdict the peer actually receives must be the refusal, and it must
+# arrive at the PHASE deadline rather than the line deadline.
+client_sock.settimeout(5.0)
+reply = b''
 try:
-    client.read_line(past)
-except monai_worker.TaskError as error:
-    assert 'no complete request' in str(error), error
-else:
-    raise AssertionError('a keepalive flood past the phase deadline was served')
-
-# And the healthy case still works: a request line inside the phase is read.
-client.pending = b'WORKDIR /tmp/study\n'
-line = client.read_line(past + 60.0)
-assert line == 'WORKDIR /tmp/study', line
-
+    while not reply.endswith(b'\n'):
+        chunk = client_sock.recv(4096)
+        if not chunk:
+            break
+        reply += chunk
+except OSError:
+    pass
 client_sock.close()
-server_sock.close()
 LISTENER.close()
-print('ok')
+
+assert reply.startswith(b'ERROR'), f'the flood got {reply!r}, not a refusal'
+assert b'no complete request' in reply, reply
+assert elapsed <= monai_worker.REQUEST_PHASE_SECS + 3.0, (
+    f'the phase ran {elapsed:.1f}s against a {monai_worker.REQUEST_PHASE_SECS}s '
+    f'budget after {sent[0]} keepalives: the per-line timer is restarting '
+    'without a phase bound'
+)
+print('ok', round(elapsed, 2), sent[0], reply.split(b'\n')[0][:60])
 "#;
     let (ok, text) = python_snippet(&python, body);
     assert!(
@@ -1455,6 +1594,25 @@ def drip():
         except OSError:
             return
 
+# An INDEPENDENT deadline, owned by this process rather than the code under
+# test. If the drain regresses to a per-recv timeout it never returns, and a
+# gate that hangs is worse than one that fails: it holds a CI slot until the
+# runner gives up and reports nothing. The watchdog aborts the process with a
+# message that says which regression happened.
+def watchdog():
+    limit = monai_worker.CLOSE_DRAIN_SECS * 4.0
+    if not stop.wait(limit):
+        print(
+            f'the drain did not return within {limit:.1f}s: the deadline is '
+            'being reset by the peer (a per-recv timeout regression)',
+            file=sys.stderr,
+        )
+        sys.stderr.flush()
+        os._exit(86)
+
+
+threading.Thread(target=watchdog, daemon=True).start()
+
 thread = threading.Thread(target=drip, daemon=True)
 thread.start()
 time.sleep(0.05)  # let the first byte land
@@ -1484,6 +1642,10 @@ print('ok', round(elapsed, 3), sent[0])
         ok,
         "the drain must be bounded by one absolute deadline, got: {text}"
     );
+    assert!(
+        !text.contains("did not return within"),
+        "the drain hung: {text}"
+    );
 }
 
 /// Run a Python snippet with `dir` as the working directory.
@@ -1493,6 +1655,7 @@ fn python_snippet_in(python: &Path, dir: &Path, body: &str) -> (bool, String) {
         .current_dir(dir)
         // Same pin as `python_snippet`: the snippet imports the daemon module.
         .env("SEGMENTER_MODULE", "monai_bundle_stub")
+        .env("MONAI_DEMO_SYNTHETIC", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1612,14 +1775,14 @@ print('ok')
 // Modality LUT gates (PS3.3 C.11.1)
 // ---------------------------------------------------------------------------
 
-/// A declared slope/intercept pair reaches the bundle as modality units.
+/// A declared slope/intercept pair reaches the bundle as Hounsfield units.
 ///
-/// The fixture stores 1024 in every pixel with slope 1 and intercept -1024,
-/// so the volume the bundle is handed must read 0.0: stored 1024 is air, not
-/// tissue. A daemon that ignored the pair would hand over 1024 and every
-/// threshold in the model would be measured against the wrong scale.
+/// Two stored samples pin both signs of the transform. Stored 1024 is 0 HU and
+/// stored 0 is -1024 HU: 0 HU is water, not air, so the control shows the
+/// transform's midpoint while the negative case shows it can go BELOW zero,
+/// which an unsigned or clamped volume could not.
 #[test]
-fn a_declared_modality_lut_reaches_the_bundle_as_hungarian_units() {
+fn a_declared_modality_lut_reaches_the_bundle_as_hounsfield_units() {
     let Some(python) = interpreter() else { return };
     let body = format!(
         r#"{PROLOGUE}
@@ -1627,8 +1790,7 @@ import numpy
 
 def ct(values):
     # The stored samples are OURS, not the fixture's: a rescale gate needs a
-    # value the transform provably moves, and 1024 is the air value for a
-    # slope of 1 with an intercept of -1024.
+    # value the transform provably moves.
     root, document = staged(lambda frame: frame.update(
         {{'rescale_slope': 1.0, 'rescale_intercept': -1024.0, 'rescale_type': 'HU'}}
     ))
@@ -1638,18 +1800,29 @@ def ct(values):
         )
     return root
 
-root = ct(1024)
-manifest = monai_worker.read_manifest(root)
-volume, _affine = monai_worker.build_volume(root, manifest, numpy)
-assert volume.dtype == numpy.float32, f'the LUT output is REAL, got {{volume.dtype}}'
-assert set(volume.ravel().tolist()) == {{0.0}}, (
+def volume_of(values):
+    root = ct(values)
+    manifest = monai_worker.read_manifest(root)
+    volume, _affine, _indices = monai_worker.build_volume(root, manifest, numpy)
+    assert volume.dtype == numpy.float32, f'the LUT output is REAL, got {{volume.dtype}}'
+    return volume
+
+# Control: stored 1024 is water (0 HU), not air.
+water = volume_of(1024)
+assert set(water.ravel().tolist()) == {{0.0}}, (
     'slope 1 / intercept -1024 maps stored 1024 to 0.0 HU (PS3.3 C.11.1), got '
-    f'{{sorted(set(volume.ravel().tolist()))[:4]}}'
+    f'{{sorted(set(water.ravel().tolist()))[:4]}}'
 )
-# The output is signed even though the stored samples are unsigned: a CT
-# whose stored range starts at 0 has modality values below zero, and a
-# volume that could not hold them would clip the air the model looks for.
-assert volume.min() <= 0.0, 'the LUT output must be able to hold negative units'
+
+# Negative: stored 0 is -1024 HU. The output range is SIGNED even though the
+# stored samples are unsigned (card: signedOutputRange), so a volume that
+# clamped at zero would report air as water.
+air = volume_of(0)
+assert set(air.ravel().tolist()) == {{-1024.0}}, (
+    'stored 0 with intercept -1024 is -1024.0 HU, got '
+    f'{{sorted(set(air.ravel().tolist()))[:4]}}'
+)
+assert air.min() < 0.0, 'the LUT output must be able to hold negative units'
 print('ok')
 "#
     );
@@ -1672,7 +1845,7 @@ root, document = staged()
 assert 'rescale_slope' not in document['frames'][0], 'the fixture declares no LUT'
 
 manifest = monai_worker.read_manifest(root)
-volume, _affine = monai_worker.build_volume(root, manifest, numpy)
+volume, _affine, _indices = monai_worker.build_volume(root, manifest, numpy)
 assert set(volume.ravel().tolist()) == {{7.0, 13.0, 19.0}}, (
     'an absent Modality LUT is the identity transformation (PS3.3 C.11-1), so '
     f'the stored values arrive unchanged, got {{sorted(set(volume.ravel().tolist()))}}'
@@ -1712,26 +1885,637 @@ print('ok')
     );
 }
 
-/// Half a pair is a truncated source, so no transform is applied.
+/// Half a pair is a truncated source, so the run is REFUSED.
 ///
-/// Applying the intercept alone would add an offset the slope was meant to
-/// scale, which is a wrong volume rather than a refused one.
+/// Table C.11-1b makes Rescale Slope 1C when Scaled Intercept is present, so
+/// an intercept with no slope (or a slope with no intercept) is not a partial
+/// transform to be applied or an identity to be passed through: the manifest
+/// says a LUT exists and this producer cannot honour it. Falling back to the
+/// identity would hand the bundle stored samples under the name of modality
+/// units.
 #[test]
-fn half_a_rescale_pair_applies_no_transform() {
+fn half_a_rescale_pair_is_refused() {
     let Some(python) = interpreter() else { return };
     let body = format!(
         r#"{PROLOGUE}
 import numpy
-root, _document = staged(lambda frame: frame.update({{'rescale_intercept': -1024.0}}))
-manifest = monai_worker.read_manifest(root)
-volume, _affine = monai_worker.build_volume(root, manifest, numpy)
-assert set(volume.ravel().tolist()) == {{7.0, 13.0, 19.0}}, (
-    'an intercept without its slope is a truncated source, not a partial '
-    f'transform, got {{sorted(set(volume.ravel().tolist()))}}'
-)
+
+for label, edit in (
+    ('intercept only', {{'rescale_intercept': -1024.0}}),
+    ('slope only', {{'rescale_slope': 1.0}}),
+):
+    root, _document = staged(lambda frame, edit=edit: frame.update(edit))
+    manifest = monai_worker.read_manifest(root)
+    expect_refusal(
+        lambda root=root, manifest=manifest: monai_worker.build_volume(root, manifest, numpy),
+        'Modality LUT',
+    )
+    print('refused:', label)
 print('ok')
 "#
     );
     let (ok, text) = python_snippet(&python, &body);
-    assert!(ok, "half a rescale pair must not be applied: {text}");
+    assert!(
+        ok,
+        "an incomplete rescale pair must be refused, not treated as identity: {text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Geometry refusals (PS3.3 C.7.6.2.1.1, C.7.6.3.1.1)
+// ---------------------------------------------------------------------------
+
+/// Sheared direction cosines are refused before they can shear the affine.
+///
+/// [1,0,0, 0.5,1,0] passes `same_orientation` and produces a perfectly unit
+/// normal, so the residual check sees nothing: the cross product is
+/// well-defined for any pair. But PS3.3 C.7.6.2.1.1 defines (0020,0037) as
+/// direction cosines, which are components of UNIT, PERPENDICULAR in-plane
+/// axes. Building the affine from a sheared pair places voxels where no pixel
+/// was acquired.
+#[test]
+fn a_sheared_orientation_is_refused() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import sys
+sys.path.insert(0, '.')
+import monai_worker
+
+def stack(orientation):
+    return [
+        {
+            'index': k + 1,
+            'file': f'{k:04d}.raw',
+            'width': 4, 'height': 4, 'bits': 16,
+            'pixel_spacing': [0.8, 0.8],
+            'position': [0.0, 0.0, 2.5 * k],
+            'orientation': orientation,
+        }
+        for k in range(3)
+    ]
+
+def refused(orientation, needle):
+    try:
+        monai_worker.plan_volume(stack(orientation))
+    except monai_worker.TaskError as error:
+        assert needle in str(error), f'expected {needle!r} in {error!r}'
+        return
+    raise AssertionError(f'{orientation} was accepted')
+
+# A non-unit column: [0.5, 1, 0] has length 1.118.
+refused([1.0, 0.0, 0.0, 0.5, 1.0, 0.0], 'not a unit vector')
+# Unit vectors, but not perpendicular: dot = 0.4.
+refused([1.0, 0.0, 0.0, 0.4, 0.9165, 0.0], 'not perpendicular')
+# And the honest pair still plans.
+ordered, spacing_z, _axis = monai_worker.plan_volume(
+    stack([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+)
+assert abs(spacing_z - 2.5) <= 1e-9, spacing_z
+assert len(ordered) == 3
+print('ok')
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(ok, "a sheared orientation must be refused: {text}");
+}
+
+/// A spaced that collapses an axis is refused.
+///
+/// PS3.3 C.7.6.3.1.1 makes Pixel Spacing Type 1 with positive values. A zero
+/// gap scales that axis to nothing, mapping every voxel in it onto one point;
+/// zero is only defensible for a singleton dimension, and a volume this
+/// builder accepts never has one.
+#[test]
+fn a_zero_pixel_spacing_is_refused() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import sys
+sys.path.insert(0, '.')
+import monai_worker
+
+def stack(spacing):
+    return [
+        {
+            'index': k + 1,
+            'file': f'{k:04d}.raw',
+            'width': 4, 'height': 4, 'bits': 16,
+            'pixel_spacing': spacing,
+            'position': [0.0, 0.0, 2.5 * k],
+            'orientation': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        }
+        for k in range(3)
+    ]
+
+def refused(spacing, needle):
+    try:
+        monai_worker.plan_volume(stack(spacing))
+    except monai_worker.TaskError as error:
+        assert needle in str(error), f'expected {needle!r} in {error!r}'
+        return
+    raise AssertionError(f'{spacing} was accepted')
+
+refused([0.0, 0.8], 'non-positive')
+refused([0.8, 0.0], 'non-positive')
+refused([0.8, -0.8], 'non-positive')
+# A real spacing still plans.
+monai_worker.plan_volume(stack([0.8, 0.8]))
+print('ok')
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(ok, "a zero pixel spacing must be refused: {text}");
+}
+
+/// A source-rounded uniform stack is accepted; a genuinely uneven one is not.
+/// The 0.3125 mm acquisition written to three decimals (0, 0.313, 0.625,
+/// 0.938, 1.25) has steps 0.313/0.312 against a mean of 0.3125 - a 1.6e-3
+/// relative deviation that is DS rounding, not non-uniformity. The relative
+/// bound alone rejected it; an absolute allowance for rounding admits it while
+/// 1, 1, 7, 1 mm still misses both bounds.
+#[test]
+fn a_source_rounded_slice_stack_is_accepted() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import sys
+sys.path.insert(0, '.')
+import monai_worker
+
+def stack(positions):
+    return [
+        {
+            'index': k + 1,
+            'file': f'{k:04d}.raw',
+            'width': 4, 'height': 4, 'bits': 16,
+            'pixel_spacing': [0.8, 0.8],
+            'position': [0.0, 0.0, z],
+            'orientation': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        }
+        for k, z in enumerate(positions)
+    ]
+
+_ordered, spacing_z, _axis = monai_worker.plan_volume(
+    stack([0.0, 0.313, 0.625, 0.938, 1.25])
+)
+assert abs(spacing_z - 0.3125) <= 1e-9, spacing_z
+
+try:
+    monai_worker.plan_volume(stack([0.0, 1.0, 2.0, 9.0, 10.0]))
+except monai_worker.TaskError as error:
+    assert 'not uniform' in str(error), error
+else:
+    raise AssertionError('a genuinely non-uniform stack was accepted')
+print('ok', round(spacing_z, 6))
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(
+        ok,
+        "a source-rounded stack must be accepted and a non-uniform one refused: {text}"
+    );
+}
+
+/// STL-mesh bounds the AXIAL drift, not only each gap.
+///
+/// Five hundred gaps of 0.996 mm and five hundred of 1.004 mm each sit well
+/// inside the per-gap tolerance, but the last slice lands two millimetres
+/// off the grid the plan fitted, so the surface is sheared across the stack.
+/// The check that catches it compares each projected position with
+/// `first + rank * slice_mm`, where the deviation GROWS with rank.
+#[test]
+fn an_axially_drifting_stack_is_refused_by_the_mesher() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{STL_PROLOGUE}
+# A 1000-slice stack alternating 0.996 and 1.004 mm: the mean is 1.0, every
+# gap is 0.004 off it (well inside STEP_TOLERANCE), and the accumulated error
+# at the far end is 2 mm.
+positions = []
+z = 0.0
+for k in range(1000):
+    positions.append([0.0, 0.0, round(z, 3)])
+    z += 0.996 if k % 2 == 0 else 1.004
+try:
+    stl_mesh.geometry(stack(positions), 1)
+except SystemExit as error:
+    assert 'drift' in str(error) or 'along the normal' in str(error), error
+else:
+    raise AssertionError(
+        'a stack whose accumulated axial error reaches 2 mm was accepted: the '
+        'per-gap check cannot see drift'
+    )
+
+# The rounded-but-uniform stack stays accepted.
+accept(stack([[0.0, 0.0, 0.0], [0.0, 0.0, 0.313], [0.0, 0.0, 0.625],
+              [0.0, 0.0, 0.938], [0.0, 0.0, 1.25]]))
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet_in(&python, demo().parent().unwrap(), &body);
+    assert!(
+        ok,
+        "an axially drifting stack must be refused by the mesher: {text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Supervisability: the health endpoint (503 / 200 / 500)
+// ---------------------------------------------------------------------------
+
+/// The health endpoint answers while the serve loop is blocked.
+///
+/// This is the whole reason it is a separate THREAD: a branch inside the
+/// serve loop could only answer when the loop reached it, and a hung
+/// inference is exactly a loop that never does. The gate drives
+/// `serve_health` in a background thread and reads the shared state the way
+/// the orchestrator's probe does, covering all three verdicts:
+///
+/// * 503 while `ready` is false - the model is still loading, so this must
+///   not be a restart signal;
+/// * 200 once ready with a fresh watchdog;
+/// * 500 once the watchdog goes stale, which is the ONLY condition an
+///   orchestrator should restart on.
+#[test]
+fn the_health_endpoint_reports_loading_fresh_and_hung() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import socket, threading, time
+
+# A port the OS chooses: bind 0, read it, close, and hand the number to the
+# endpoint thread. The window between close and rebind is a test-only race
+# and a lost one just means the gate is rerun.
+probe = socket.socket()
+probe.bind(('127.0.0.1', 0))
+port = probe.getsockname()[1]
+probe.close()
+
+monai_worker.set_ready(False)
+threading.Thread(target=monai_worker.serve_health, args=(port,), daemon=True).start()
+
+def ask():
+    sock = socket.create_connection(('127.0.0.1', port), timeout=10.0)
+    try:
+        sock.sendall(b'GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n')
+        reply = b''
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            reply += chunk
+        return int(reply.split(b' ')[1])
+    finally:
+        sock.close()
+
+# Wait for the thread to bind before asking.
+for _ in range(200):
+    try:
+        ask()
+        break
+    except OSError:
+        time.sleep(0.02)
+
+status = ask()
+assert status == 503, f'a loading daemon reports 503, got {{status}}'
+
+# Ready with a fresh watchdog.
+monai_worker.set_ready(True)
+monai_worker.stamp_watchdog()
+status = ask()
+assert status == 200, f'a ready daemon with a fresh watchdog reports 200, got {{status}}'
+
+# A stale watchdog is a HANG: the model call never returned, so the serve
+# loop never stamped again.
+monai_worker._STATE['watchdog'] = time.monotonic() - (monai_worker.WATCHDOG_STALE_SECS + 5.0)
+status = ask()
+assert status == 500, (
+    f'a daemon whose serve loop stopped accepting work reports 500, got {{status}}'
+)
+
+# And it recovers the moment the loop stamps again, which is what keeps a
+# slow-but-alive inference from being restarted mid-task.
+monai_worker.stamp_watchdog()
+status = ask()
+assert status == 200, f'recovery reports 200, got {{status}}'
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "the health endpoint must answer 503/200/500/200, got: {text}"
+    );
+}
+
+/// The serve loop stamps the watchdog only while it is accepting work.
+///
+/// The stamp is at the TOP of the iteration, before `accept()` blocks, so a
+/// loop stuck inside `serve_connection` - a hung inference - never reaches it.
+/// This pins the placement rather than trusting the comment: a stamp after
+/// the work would make a wedged daemon look healthy forever.
+#[test]
+fn the_watchdog_is_stamped_before_accepting_not_after() {
+    // A source assertion rather than a run: it reads the file, so it needs no
+    // interpreter and cannot be skipped on a machine without one.
+    let source = std::fs::read_to_string(demo().join("monai_worker.py")).expect("daemon source");
+    let accept_pos = source
+        .find("sock, _ = listener.accept()")
+        .expect("the serve loop accepts");
+    let stamp_pos = source
+        .find("stamp_watchdog()")
+        .expect("the daemon stamps the watchdog");
+    assert!(
+        stamp_pos < accept_pos,
+        "the watchdog must be stamped BEFORE accept() blocks, so a hung \
+         inference stops the stamp (stamp {stamp_pos}, accept {accept_pos})"
+    );
+    // And it must NOT be stamped after the work: that would make a wedged
+    // daemon look healthy on the iteration that never finished.
+    let serve_end = source
+        .find("serve_connection(Client(sock))")
+        .expect("the loop serves");
+    let after = &source[serve_end..(serve_end + 400).min(source.len())];
+    assert!(
+        !after.contains("stamp_watchdog()"),
+        "no stamp after serve_connection: the stamp marks the loop ENTERING \
+         work, not completing it"
+    );
+    println!("stamp at byte {stamp_pos}, accept at byte {accept_pos}, serve at {serve_end}");
+}
+
+/// The deploy manifests point at the endpoint that actually exists.
+///
+/// A probe path is a contract with the daemon: the manifests say `/healthz`
+/// on a specific port, so a rename in one place has to fail here rather than
+/// at 3 a.m. when a pod starts restarting itself. This pins the three
+/// properties the orchestrator depends on:
+///
+/// * k8s has BOTH a liveness and a readiness probe on the health endpoint;
+/// * compose has a `healthcheck` hitting the same port, plus a restart policy;
+/// * the systemd unit restarts on FAILURE only, never on a clean exit.
+#[test]
+fn the_deploy_manifests_target_the_health_endpoint() {
+    let deploy = demo().join("deploy");
+    assert!(
+        deploy.is_dir(),
+        "the deploy manifests live in {}",
+        deploy.display()
+    );
+
+    let k8s = std::fs::read_to_string(deploy.join("k8s-deployment.yaml")).expect("k8s manifest");
+    assert!(k8s.contains("livenessProbe:"), "k8s has a liveness probe");
+    assert!(k8s.contains("readinessProbe:"), "k8s has a readiness probe");
+    assert_eq!(
+        k8s.matches("path: /healthz").count(),
+        2,
+        "both k8s probes hit the endpoint the daemon serves"
+    );
+    assert!(
+        k8s.contains("containerPort: 8758"),
+        "the k8s probe port is the daemon's MONAI_HEALTH_PORT"
+    );
+    // Recreate, not RollingUpdate: a second pod would hold the same volume
+    // and the GPU the model already occupies.
+    assert!(
+        k8s.contains("type: Recreate"),
+        "the deployment is Recreate, so two pods never share the workdir"
+    );
+
+    let compose = std::fs::read_to_string(deploy.join("docker-compose.yaml")).expect("compose");
+    assert!(
+        compose.contains("healthcheck:"),
+        "compose has a healthcheck"
+    );
+    assert!(
+        compose.contains("restart: unless-stopped"),
+        "compose restarts the daemon, and only the daemon owns its process"
+    );
+    assert!(
+        compose.contains("127.0.0.1:8758"),
+        "compose publishes the health port on loopback, never 0.0.0.0"
+    );
+    assert!(
+        compose.contains("start_period:"),
+        "a cold model load must not be reported as an unhealthy container"
+    );
+
+    let unit = std::fs::read_to_string(deploy.join("monai-worker.service")).expect("unit");
+    assert!(
+        unit.contains("Restart=on-failure"),
+        "systemd restarts on FAILURE, not on a clean exit"
+    );
+    assert!(
+        unit.contains("Type=simple"),
+        "the daemon is a foreground process; systemd owns its lifetime"
+    );
+    assert!(
+        !unit
+            .lines()
+            .any(|line| line.trim_start().starts_with("Type=forking")),
+        "a forking type would mean the daemon daemonizes, which it must not"
+    );
+    // The daemon does not call sd_notify, so WatchdogSec would kill it on
+    // every cycle: the unit must say so rather than carry a trap.
+    assert!(
+        !unit
+            .lines()
+            .any(|line| line.trim_start().starts_with("WatchdogSec=")),
+        "WatchdogSec requires sd_notify, which this daemon does not call"
+    );
+
+    // And the daemon owns the endpoint the manifests name.
+    let source = std::fs::read_to_string(demo().join("monai_worker.py")).expect("daemon source");
+    assert!(
+        source.contains("HTTP/1.1 {status}"),
+        "the daemon answers a real HTTP status line, which the probes parse"
+    );
+    assert!(
+        source.contains("503") && source.contains("500") && source.contains("200"),
+        "the three verdicts the manifests rely on are all produced"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mechanical robustness (B16)
+// ---------------------------------------------------------------------------
+
+/// The verdict send is bounded, so a stopped reader cannot wedge the loop.
+///
+/// `sendall` blocks until the peer's receive window drains, and the peer
+/// chooses when (or whether) that happens. Without a send deadline one client
+/// that stops reading holds the single serve loop for as long as it likes,
+/// which is precisely the hang the watchdog reports but cannot prevent.
+#[test]
+fn the_verdict_send_is_bounded() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import socket, sys, threading, time
+sys.path.insert(0, '.')
+import monai_worker
+
+monai_worker.SEND_DEADLINE_SECS = 1.0
+
+LISTENER = socket.socket()
+LISTENER.bind(('127.0.0.1', 0))
+LISTENER.listen(1)
+client_sock = socket.create_connection(LISTENER.getsockname(), timeout=10.0)
+server_sock, _ = LISTENER.accept()
+# Shrink the receive buffer so a flood cannot hide in kernel space.
+client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+
+client = monai_worker.Client(server_sock)
+# A line far larger than any buffer the peer will read: the first `sendall`
+# fills the window and blocks.
+payload = 'X' * (8 * 1024 * 1024)
+started = time.monotonic()
+try:
+    for _ in range(8):
+        client.send(payload)
+except OSError:
+    pass
+elapsed = time.monotonic() - started
+
+client_sock.close()
+LISTENER.close()
+
+# Eight sends of 8 MiB each into a 2 KiB window cannot all succeed; the point
+# is that the call RETURNS rather than blocking forever.
+assert elapsed <= monai_worker.SEND_DEADLINE_SECS * 9 + 5.0, (
+    f'the sends took {elapsed:.1f}s: without a per-send deadline a peer that '
+    'never reads holds the serve loop'
+)
+print('ok', round(elapsed, 2))
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(ok, "the verdict send must be bounded, got: {text}");
+}
+
+/// The request bound is per LINE, not per aggregate buffer.
+///
+/// A peer that sends `MAX_BUFFERED_BYTES` of newline-free bytes passes an
+/// aggregate check and then produces a single enormous "line" the protocol
+/// never allows. Each line is bounded on its own.
+#[test]
+fn an_overlong_line_is_refused_without_a_newline() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import socket, sys, threading
+sys.path.insert(0, '.')
+import monai_worker
+
+LISTENER = socket.socket()
+LISTENER.bind(('127.0.0.1', 0))
+LISTENER.listen(1)
+client_sock = socket.create_connection(LISTENER.getsockname(), timeout=20.0)
+server_sock, _ = LISTENER.accept()
+
+# MAX_REQUEST_BYTES is 4096; send four times that with NO newline, which fits
+# the aggregate buffer but not one line.
+client_sock.sendall(b'A' * (monai_worker.MAX_REQUEST_BYTES * 4))
+
+client = monai_worker.Client(server_sock)
+try:
+    client.read_line()
+except monai_worker.TaskError as error:
+    assert 'longer than the protocol allows' in str(error), error
+else:
+    raise AssertionError('an overlong line was accepted')
+
+client_sock.close()
+LISTENER.close()
+print('ok')
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(ok, "an overlong line must be refused: {text}");
+}
+
+/// The daemon refuses a non-loopback bind.
+/// The Windows transport has no caller authentication, so binding 0.0.0.0
+/// would publish an unauthenticated job runner. `worker.conf` may NAME it;
+/// the daemon must not honour it.
+#[test]
+fn a_non_loopback_bind_is_refused() {
+    let Some(python) = interpreter() else { return };
+    if !cfg!(windows) {
+        println!("skipped: the bind guard is on the Windows TCP transport");
+        return;
+    }
+    let scratch = Scratch::new("bind-guard");
+    for name in ["monai_worker.py", "monai_bundle_stub.py"] {
+        std::fs::copy(demo().join(name), scratch.path().join(name)).expect("demo copy");
+    }
+    std::fs::write(
+        scratch.path().join("worker.conf"),
+        "{\"host\": \"0.0.0.0\", \"port\": 0}\n",
+    )
+    .expect("worker config");
+
+    let output = Command::new(&python)
+        .arg(scratch.path().join("monai_worker.py"))
+        .current_dir(scratch.path())
+        .env("SEGMENTER_MODULE", "monai_bundle_stub")
+        .env("MONAI_DEMO_SYNTHETIC", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("daemon runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a daemon told to bind 0.0.0.0 must refuse, got exit {:?}",
+        output.status.code()
+    );
+    assert!(
+        stderr.contains("127.0.0.1"),
+        "the refusal names the only address it will bind, got: {stderr}"
+    );
+    assert!(
+        !scratch.path().join("monai_worker.port").exists(),
+        "a daemon that refused its bind must not publish a port"
+    );
+}
+
+/// A failed run leaves a previous `result.json` untouched.
+///
+/// `result.json` is the completion marker: a reader trusts it to mean the run
+/// finished. Writing it before the work completes - or half-writing it over a
+/// previous document - would make a partial retry look like a finished task.
+/// The gate plants a sentinel, forces a failure, and checks the sentinel
+/// survived byte for byte.
+#[test]
+fn a_failed_run_does_not_touch_the_previous_result() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+
+# A workdir that BUILDS fine, so the run gets past the volume and only then
+# fails - at the checkpoint after the inference. That is the case where a
+# completion marker written early would look finished.
+root, _document = staged()
+sentinel = '{{"previous": "result", "untouched": true}}\n'
+(root / 'result.json').write_text(sentinel, encoding='utf-8')
+
+def abandoned():
+    raise monai_worker.TaskError('the client went away mid-task')
+
+try:
+    monai_worker.run_task(root, abandoned)
+except monai_worker.TaskError as error:
+    assert 'went away' in str(error), error
+else:
+    raise AssertionError('a task with an abandoning client must fail')
+assert (root / 'result.json').read_text(encoding='utf-8') == sentinel, (
+    'a failed task rewrote result.json, so a partial retry looks finished'
+)
+
+# And no mask file was published either: the masks are written after the
+# checkpoint that caught the abandonment.
+leftover = sorted(p.name for p in root.glob('mask-*.raw'))
+assert not leftover, f'a failed task left masks behind: {{leftover}}'
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "a failed run must leave the previous result untouched, got: {text}"
+    );
 }

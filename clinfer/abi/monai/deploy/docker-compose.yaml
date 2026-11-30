@@ -1,0 +1,43 @@
+# A single-resident daemon with a warm GPU model.
+#
+# `restart: unless-stopped` is the compose equivalent of the orchestrator
+# owning the process: the daemon never daemonizes, compose restarts it if it
+# dies, and the container stops it with a signal.
+services:
+  monai-worker:
+    image: registry.example.invalid/monai-worker:0.3.4
+    command: ["python", "monai_worker.py"]
+    restart: unless-stopped
+    env:
+      - SEGMENTER_MODULE=monai_bundle_stub
+      - MONAI_BUNDLE_ROOT=/models
+      - MONAI_DEVICE=cuda
+      - MONAI_HEALTH_PORT=8758
+    volumes:
+      - monai-models:/models:ro
+      - monai-work:/work
+    ports:
+      # LOOPBACK ONLY. The daemon has no caller authentication, so publishing
+      # the port on 0.0.0.0 would expose an unauthenticated job runner. The
+      # daemon itself also refuses a non-loopback bind (monai_worker.listen).
+      - "127.0.0.1:8758:8758"
+    # The health thread binds loopback inside the container, so the probe must
+    # run from inside it: `curl` talks to 127.0.0.1:8758 there.
+    #
+    # 200 -> healthy. 503 -> still loading, so the container is NOT restarted
+    # (healthcheck failures do not restart under `unless-stopped`; they mark
+    # the container unhealthy and let whatever watches it decide).
+    # 500 -> the watchdog is stale, which is a hung inference; the
+    # orchestrator restarts on that, and only on that.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.create_connection(('127.0.0.1',8758),5); s.sendall(b'GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n'); sys.exit(0 if s.recv(64).split(b' ')[1] == b'200' else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # A cold model load is minutes, not seconds; the probe must not report
+      # a loading daemon as broken.
+      start_period: 300s
+
+volumes:
+  monai-models:
+  monai-work:

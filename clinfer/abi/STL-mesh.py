@@ -84,6 +84,18 @@ ORIENTATION_TOLERANCE_MM = 1e-4
 # A genuine sideways shift is nowhere near: 0.5 mm is 500x this tolerance.
 LINE_TOLERANCE_MM = 1e-3
 
+# Largest AXIAL distance, in millimetres, a slice centre may sit from the grid
+# position `rank * slice_mm` the plan fit. The per-gap uniformity check bounds
+# each step; this bounds the accumulated result, which is what a slow drift
+# breaks: 0.996/1.004 mm gaps pass per-gap but leave the last of 1000 slices
+# two millimetres off the grid.
+#
+# 2e-3 mm is twice the DS rounding of one coordinate (half a unit of the third
+# decimal) because a position carries three rounded components and its
+# projection onto the normal sums all three; it is still three orders below
+# the two millimetres a drift produces.
+AXIAL_TOLERANCE_MM = 2e-3
+
 # Largest relative difference tolerated between the in-plane spacing of a
 # sampled frame and the first frame's. The manifest reports what each instance
 # declared, and one volume has one in-plane spacing (abi/README.md 3.1.1):
@@ -239,6 +251,24 @@ def geometry(manifest, step):
             position = np.array(frame["position"], dtype=np.float64)
             expected = origin + rank * slice_mm * normal
             offset = position - expected
+            # The AXIAL displacement, measured before the perpendicular part
+            # is dropped. Per-gap uniformity cannot see cumulative drift: five
+            # hundred gaps of 0.996 mm and five hundred of 1.004 mm each pass
+            # the step check, yet the last slice lands at 498 mm against a
+            # 500 mm grid and the surface is sheared by two millimetres over
+            # the stack. Comparing each position with `rank * slice_mm`
+            # catches that, because the deviation grows with the rank instead
+            # of staying inside one gap. AXIAL_TOLERANCE_MM admits the DS
+            # rounding of a single coordinate (half a unit of the last written
+            # decimal) and nothing that accumulates.
+            axial = float(np.dot(offset, normal))
+            if abs(axial) > AXIAL_TOLERANCE_MM:
+                raise SystemExit(
+                    f"frame {frame.get('index', '?')} sits {axial:+.4f} mm off the "
+                    f"grid position {rank * slice_mm:.4f} mm along the normal; the "
+                    "stack drifts instead of sampling a regular grid, and meshing "
+                    "it would place the surface off the anatomy it came from."
+                )
             offset -= float(np.dot(offset, normal)) * normal
             residual = float(np.abs(offset).max())
             if residual > LINE_TOLERANCE_MM:

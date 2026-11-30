@@ -6,8 +6,8 @@
   "producer": {
     "script": "monai_worker.py",
     "script_version": "1.0.0",
-    "model": "spleen_ct_segmentation",
-    "model_version": "0.1.0"
+    "model": "monai_bundle_stub",
+    "model_version": "0.0.0-synthetic"
   },
   "seg": {
     "segments": [

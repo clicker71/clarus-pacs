@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: monai-worker
+  labels:
+    app: monai-worker
+spec:
+  # ONE replica, no autoscaling inside the pod. The daemon serves one task at
+  # a time and holds a warm GPU model: a second replica needs its own GPU, and
+  # a second CONTAINER would share the model's VRAM for no throughput.
+  replicas: 1
+  # Recreate, not RollingUpdate: two instances would both register on the
+  # same volume for the work directories, and the old one holds the GPU.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: monai-worker
+  template:
+    metadata:
+      labels:
+        app: monai-worker
+    spec:
+      containers:
+        - name: monai-worker
+          image: registry.example.invalid/monai-worker:0.3.4
+          # FOREGROUND process. The daemon never daemonizes; k8s owns its
+          # lifetime, its logs and its restarts.
+          command: ["python", "monai_worker.py"]
+          env:
+            - name: SEGMENTER_MODULE
+              value: monai_bundle_stub
+            - name: MONAI_BUNDLE_ROOT
+              value: /models
+            - name: MONAI_DEVICE
+              value: cuda
+            # The health thread binds its own loopback port; the listening
+            # port is published to monai_worker.port, so the probe port is
+            # pinned here rather than derived.
+            - name: MONAI_HEALTH_PORT
+              value: "8758"
+          ports:
+            - name: health
+              containerPort: 8758
+          # LIVENESS: 500 means the serve loop stopped accepting work, which
+          # is a HANG - the inference never returned, so the watchdog went
+          # stale. This is the ONLY condition that restarts the pod, and the
+          # model reload that follows is the price of recovering from a hang.
+          # It is deliberately slower than READINESS: a long inference must
+          # not be killed for being long. A pod gets 3 x 30 s of failure
+          # before a restart, on top of the 300 s watchdog window the endpoint
+          # itself enforces.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+            initialDelaySeconds: 120
+          # READINESS: 503 while the model is still loading, so traffic is
+          # held back rather than restarted. 500 also fails readiness, but
+          # the liveness probe is what acts on it.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+            initialDelaySeconds: 10
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: work
+              mountPath: /work
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: monai-models
+        - name: work
+          persistentVolumeClaim:
+            claimName: monai-work

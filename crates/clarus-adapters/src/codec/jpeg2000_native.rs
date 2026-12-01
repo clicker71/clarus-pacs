@@ -137,6 +137,7 @@ pub(crate) fn extract_codestream(data: &[u8]) -> Result<Vec<u8>, CodecError> {
 /// A walk that adds `12 + 0xFFFFFFFF` for the sentinel leaves the buffer and
 /// finds nothing, which reads as "PixelData not found" for a file whose
 /// PixelData is a few hundred bytes further on.
+#[cfg(test)]
 pub(crate) fn find_tag_position(data: &[u8], (target_g, target_e): (u16, u16)) -> Option<usize> {
     let mut pos = if data.len() >= 132 && &data[128..132] == b"DICM" {
         132
@@ -209,28 +210,6 @@ pub(crate) fn find_tag_position(data: &[u8], (target_g, target_e): (u16, u16)) -
 }
 
 // -- Encode helpers --------------------------------------------------------
-
-/// Read (0028,0004) Photometric Interpretation from a byte slice.
-///
-/// PS3.3 C.7.6.3.1.1 makes MONOCHROME1 a statement about the SAMPLES: the
-/// minimum sample is intended to be displayed white. Decoding a JPEG 2000
-/// codestream does not change that (PS3.5 8.2.4 covers the codestream, not the
-/// DICOM attribute), so the interpretation must survive the decode. Reporting a
-/// MONOCHROME1 source as MONOCHROME2 inverted the display polarity for every
-/// consumer that trusted the returned value.
-pub(crate) fn photometric_interpretation_of(data: &[u8]) -> Option<String> {
-    let pos = find_tag_position(data, super::TAG_PHOTOMETRIC_INTERPRETATION)?;
-    let value = super::vr_widths::explicit_value(data, pos + 4, false)?;
-    let end = value.start.checked_add(value.len)?;
-    let raw = data.get(value.start..end)?;
-    let text = std::str::from_utf8(raw).ok()?;
-    let text = text.trim_end_matches([' ', '\0']);
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
-    }
-}
 
 /// The significant bit depth the j2k encoders must be told, validated against
 /// the container.
@@ -929,8 +908,11 @@ fn decode_j2k_codestream(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels,
             // YBR_FULL declares no transform and stays Y,Cb,Cr; it also knows
             // YBR_ICT is .91/.203 only and PALETTE COLOR is the lossless UIDs
             // only, which no branch keyed on the interpretation alone can say.
-            let raw = photometric_interpretation_of(dicom_bytes);
-            let declared = raw.as_deref().unwrap_or("MONOCHROME2");
+            // The label comes from the shared metadata parser, not a second
+            // Explicit-VR walk: the parser already resolved it (defaulting an
+            // absent attribute to MONOCHROME2), and a walk here drifted apart
+            // from it - reading an undefined-length UN as absent.
+            let declared = meta.photometric_interpretation.as_str();
             let resolved = super::photometric::resolve_pi(
                 super::photometric::CodecFamily::Jpeg2000,
                 uid,
@@ -1381,6 +1363,55 @@ mod tests {
             .decode(&dicom)
             .expect("a 16-bit codestream under BitsStored=16 decodes");
         assert_eq!(back.data, pixels.data, "16-bit values round-trip");
+    }
+
+    /// T3: the decoder takes PhotometricInterpretation from the shared metadata
+    /// parser, not from a second Explicit-VR walk. A MONOCHROME1 source whose
+    /// PhotometricInterpretation is stored as an undefined-length UN (value in
+    /// the Item stream, which the old walk read as absent and defaulted to
+    /// MONOCHROME2) must still decode as MONOCHROME1 - inverting it would flip
+    /// the display polarity for every consumer that trusted the returned value.
+    #[test]
+    fn a_monochrome1_source_with_a_un_stored_pi_decodes_as_monochrome1() {
+        let (w, h) = (4u32, 4u32);
+        let data: Vec<u8> = (0..(w * h)).map(|i| i as u8).collect();
+        let codestream = encode_j2k(&data, w, h, 1, 8, false);
+        let pixeldata = crate::codec::build_encapsulated_pixeldata(&codestream);
+        let info = J2kDecoder::new(&codestream)
+            .expect("a valid test codestream")
+            .info()
+            .clone();
+        let rows = u16::try_from(info.dimensions.1).expect("test geometry fits u16");
+        let cols = u16::try_from(info.dimensions.0).expect("test geometry fits u16");
+
+        let mut dicom = Vec::new();
+        dicom.extend_from_slice(&[0u8; 128]);
+        dicom.extend_from_slice(b"DICM");
+        crate::codec::append_explicit_le_element(&mut dicom, (0x0028, 0x0002), &1u16.to_le_bytes());
+        // (0028,0004) UN undefined length: the value is a Sequence of Items.
+        dicom.extend_from_slice(&0x0028u16.to_le_bytes());
+        dicom.extend_from_slice(&0x0004u16.to_le_bytes());
+        dicom.extend_from_slice(b"UN");
+        dicom.extend_from_slice(&[0u8, 0u8]); // reserved
+        dicom.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        dicom.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        dicom.extend_from_slice(&0xE000u16.to_le_bytes());
+        dicom.extend_from_slice(&12u32.to_le_bytes());
+        dicom.extend_from_slice(b"MONOCHROME1 ");
+        dicom.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        dicom.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        dicom.extend_from_slice(&0u32.to_le_bytes());
+        crate::codec::append_explicit_le_element(&mut dicom, (0x0028, 0x0010), &rows.to_le_bytes());
+        crate::codec::append_explicit_le_element(&mut dicom, (0x0028, 0x0011), &cols.to_le_bytes());
+        dicom.extend_from_slice(&pixeldata);
+
+        let px = Jpeg2000NativeLosslessCodec
+            .decode(&dicom)
+            .expect("a MONOCHROME1 source decodes");
+        assert_eq!(
+            px.photometric_interpretation, "MONOCHROME1",
+            "the polarity must survive the decode"
+        );
     }
 
     /// PS3.5 Table 8.2.4-1 lists YBR_ICT for the LOSSY UIDs only (.91 / .203).

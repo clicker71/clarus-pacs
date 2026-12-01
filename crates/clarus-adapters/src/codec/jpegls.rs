@@ -283,11 +283,24 @@ fn jpegls_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, CodecEr
     let total_bytes = frame_bytes
         .checked_mul(frames)
         .ok_or_else(|| CodecError::ResourceLimit("JPEG-LS: decoded size overflow".into()))?;
-    if total_bytes > super::jpeg_baseline::JPEG_DECODE_BUDGET_BYTES {
+    // `jpegls_decode_component` materialises ONE intermediate u16 buffer per
+    // component (pixel_count samples, 2 bytes each) that lives alongside the
+    // reserved planar output while it is copied in. The budget below charged
+    // only the FINAL output, so an instance whose output sat just under the
+    // ceiling could still ask for the intermediate on top of it. Both are
+    // driven by attacker-controlled metadata and both are allocated before any
+    // codestream byte is verified, so the peak belongs in the budget.
+    let intermediate = pixel_count
+        .checked_mul(2)
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG-LS: decoded size overflow".into()))?;
+    let peak_bytes = total_bytes
+        .checked_add(intermediate)
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG-LS: decoded size overflow".into()))?;
+    if peak_bytes > super::jpeg_baseline::JPEG_DECODE_BUDGET_BYTES {
         return Err(CodecError::ResourceLimit(format!(
             "JPEG-LS: {frames} frame(s) of {}x{}x{num_components} at {bytes_per_sample} byte(s) \
-             per sample need {total_bytes} bytes of decoded output, above the {}-byte decode \
-             budget",
+             per sample need {peak_bytes} bytes of decoded output plus the per-component u16 \
+             intermediate, above the {}-byte decode budget",
             meta.columns,
             meta.rows,
             super::jpeg_baseline::JPEG_DECODE_BUDGET_BYTES
@@ -1076,6 +1089,53 @@ pub(crate) fn find_tag_us_checked(
     Ok(Some(u16::from_le_bytes([bytes[0], bytes[1]])))
 }
 
+/// Read the value bytes of an undefined-length element from its Item stream.
+///
+/// PS3.5 6.2.2: the Value of an element whose length is undefined is encoded
+/// as a Sequence of Items, so the bytes are inside the Item stream, not at the
+/// fixed `start..start+len` offset a defined-length value has. Concatenating
+/// the defined-length Items' values reassembles them; an undefined-length Item
+/// inside the value has no single byte range and is refused rather than
+/// half-read.
+fn collect_undefined_value(data: &[u8], start: usize) -> Result<Vec<u8>, CodecError> {
+    let end = data.len();
+    let mut pos = start;
+    let mut out = Vec::new();
+    while pos + 8 <= end {
+        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let e = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+        let len = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+            as usize;
+        pos += 8;
+        if (g, e) == (0xFFFE, 0xE0DD) {
+            return Ok(out);
+        }
+        if (g, e) != (0xFFFE, 0xE000) {
+            return Err(CodecError::InvalidMetadata(format!(
+                "undefined-length value holds a non-Item tag ({g:04X},{e:04X})"
+            )));
+        }
+        if len == super::vr_widths::UNDEFINED_LENGTH {
+            return Err(CodecError::InvalidMetadata(
+                "undefined-length Item inside an undefined-length value".into(),
+            ));
+        }
+        if pos + len > end {
+            return Err(CodecError::InvalidMetadata(
+                "Item value runs past the end of the dataset".into(),
+            ));
+        }
+        out.extend_from_slice(&data[pos..pos + len]);
+        pos += len;
+        if !len.is_multiple_of(2) {
+            pos += 1; // PS3.5 7.1 pad byte
+        }
+    }
+    Err(CodecError::InvalidMetadata(
+        "undefined-length value has no Sequence Delimitation Item".into(),
+    ))
+}
+
 /// An element's raw value together with its VR.
 type TagValueAndVr = (Vec<u8>, [u8; 2]);
 
@@ -1202,7 +1262,9 @@ fn find_tag_bytes_with_vr(
 
         if depth == 0 && (g, e) == target {
             if value.len == super::vr_widths::UNDEFINED_LENGTH {
-                return Ok(Some((Vec::new(), vr)));
+                // PS3.5 6.2.2: the value is a Sequence of Items, not a fixed
+                // byte range - the empty slice read "absent".
+                return Ok(Some((collect_undefined_value(data, value.start)?, vr)));
             }
             let bytes = data
                 .get(value.start..value.start + value.len)
@@ -1513,6 +1575,52 @@ mod tests {
         );
     }
 
+    /// The decoded-output budget charges the per-component u16 intermediate on
+    /// top of the final planar output. A 20000x20000 16-bit monochrome frame
+    /// is 800 MiB of final output (under the 1 GiB ceiling) but its decode also
+    /// materialises an 800 MiB u16 intermediate, so the peak is over budget and
+    /// the instance must be refused BEFORE the intermediate is reserved.
+    #[test]
+    fn the_per_component_u16_intermediate_counts_against_the_decode_budget() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 20000);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 20000);
+        append_dicom_tag_u16(&mut out, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut out, TAG_BITS_ALLOCATED, 16);
+        append_dicom_tag_str(&mut out, TAG_NUMBER_OF_FRAMES, "IS", "1");
+        // (7FE0,0010) OB undefined length, empty BOT, then one data Item -
+        // a placeholder the decode never reaches (the budget is checked first).
+        out.extend_from_slice(&TAG_PIXEL_DATA.0.to_le_bytes());
+        out.extend_from_slice(&TAG_PIXEL_DATA.1.to_le_bytes());
+        out.extend_from_slice(b"OB");
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&[1u8, 2, 3, 4]);
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let err = jpegls_decode(&out, TS_JPEGLS_LOSSLESS).expect_err(
+            "800 MiB of final output plus the 800 MiB intermediate is over the decode budget",
+        );
+        assert!(
+            matches!(err, CodecError::ResourceLimit(_)),
+            "the intermediate must be charged as a capacity answer, not decoded: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("decode budget"),
+            "the refusal names the budget: {err}"
+        );
+    }
+
     fn append_dicom_tag_str(out: &mut Vec<u8>, tag: (u16, u16), vr: &str, val: &str) {
         out.extend_from_slice(&tag.0.to_le_bytes());
         out.extend_from_slice(&tag.1.to_le_bytes());
@@ -1690,6 +1798,43 @@ mod tests {
         assert_eq!(
             find_tag_us_checked(&out, TAG_COLUMNS).expect("walk"),
             Some(9)
+        );
+    }
+
+    /// PS3.5 6.2.2: the Value of an undefined-length UN is a Sequence of
+    /// Items (implicit VR) - the text lives inside the Item stream, not at the
+    /// fixed value offset a defined-length element has. `find_tag_str` returned
+    /// the empty fixed-offset slice for such a target and the attribute read as
+    /// absent/empty.
+    #[test]
+    fn a_text_attribute_stored_as_an_undefined_length_un_is_read_from_the_item_stream() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        // (0028,0004) UN undefined length: the value is a Sequence of Items.
+        out.extend_from_slice(&TAG_PHOTOMETRIC_INTERPRETATION.0.to_le_bytes());
+        out.extend_from_slice(&TAG_PHOTOMETRIC_INTERPRETATION.1.to_le_bytes());
+        out.extend_from_slice(b"UN");
+        out.extend_from_slice(&[0u8, 0u8]); // reserved
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // One defined-length Item carrying "MONOCHROME2 " (11 chars + SPACE
+        // pad = 12 bytes, the even length PS3.5 7.1 requires).
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&12u32.to_le_bytes());
+        out.extend_from_slice(b"MONOCHROME2 ");
+        // Sequence Delimitation Item closes the value.
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(
+            find_tag_str(&out, TAG_PHOTOMETRIC_INTERPRETATION)
+                .expect("walk")
+                .as_deref()
+                .map(|s| s.trim()),
+            Some("MONOCHROME2"),
+            "the text value is read from the Item stream, not the fixed offset"
         );
     }
 

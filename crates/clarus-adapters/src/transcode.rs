@@ -4099,6 +4099,96 @@ mod tests {
         assert_eq!(read_u16_le(&out, pos), 0x0008);
     }
 
+    /// A source that omitted BitsStored (0028,0101) but carried BitsAllocated
+    /// (0028,0100) must come out of the same-endian direct path with the
+    /// element INSERTED in ascending tag order, right after BitsAllocated - the
+    /// output still states the width the samples actually hold instead of
+    /// leaving a reader to re-derive it from the container width.
+    #[test]
+    fn a_source_without_bits_stored_gets_it_inserted_in_tag_order() {
+        let sc = b"1.2.840.10008.5.1.4.1.1.2";
+        let si = b"1.2.3.4.5.6.7.8.9.10";
+        let mut d = Vec::new();
+        let push_ui = |out: &mut Vec<u8>, elem: u16, value: &[u8]| {
+            let padded = if value.len().is_multiple_of(2) {
+                value.len()
+            } else {
+                value.len() + 1
+            };
+            out.extend_from_slice(&0x0008u16.to_le_bytes());
+            out.extend_from_slice(&elem.to_le_bytes());
+            out.extend_from_slice(b"UI");
+            out.extend_from_slice(&(padded as u16).to_le_bytes());
+            out.extend_from_slice(value);
+            if !value.len().is_multiple_of(2) {
+                out.push(0x00);
+            }
+        };
+        push_ui(&mut d, 0x0016, sc);
+        push_ui(&mut d, 0x0018, si);
+        d.extend_from_slice(&[0x28, 0x00, 0x10, 0x00]); // Rows
+        d.extend_from_slice(b"US");
+        d.extend_from_slice(&2u16.to_le_bytes());
+        d.extend_from_slice(&4u16.to_le_bytes());
+        d.extend_from_slice(&[0x28, 0x00, 0x11, 0x00]); // Columns
+        d.extend_from_slice(b"US");
+        d.extend_from_slice(&2u16.to_le_bytes());
+        d.extend_from_slice(&4u16.to_le_bytes());
+        d.extend_from_slice(&[0x28, 0x00, 0x04, 0x00]); // PhotometricInterpretation
+        d.extend_from_slice(b"CS");
+        d.extend_from_slice(&11u16.to_le_bytes());
+        d.extend_from_slice(b"MONOCHROME2");
+        d.push(0x00);
+        d.extend_from_slice(&[0x28, 0x00, 0x00, 0x01]); // BitsAllocated = 16
+        d.extend_from_slice(b"US");
+        d.extend_from_slice(&2u16.to_le_bytes());
+        d.extend_from_slice(&16u16.to_le_bytes());
+        // BitsStored (0028,0101) is INTENTIONALLY absent from the source.
+        d.extend_from_slice(&[0xE0, 0x7F, 0x10, 0x00]); // PixelData OW
+        d.extend_from_slice(b"OW");
+        d.extend_from_slice(&[0u8; 2]);
+        d.extend_from_slice(&4u32.to_le_bytes());
+        d.extend_from_slice(&[0xAAu8; 4]);
+        let original = with_preamble(&d);
+
+        let new_pixeldata_element = [
+            &[0xE0u8, 0x7F, 0x10, 0x00][..],
+            b"OW",
+            &[0u8; 2],
+            &4u32.to_le_bytes(),
+            &[0xBBu8; 4][..],
+        ]
+        .concat();
+
+        let out = transcode_direct(
+            &original,
+            &new_pixeldata_element,
+            ts_uid::EXPLICIT_VR_LE,
+            "MONOCHROME2",
+            16,
+            12, // the stored width the encoder declares
+            false,
+            false,
+            false,
+        )
+        .expect("direct path must succeed");
+
+        let alloc_pos =
+            find_dicom_tag(&out, (0x0028, 0x0100), false, false).expect("BitsAllocated");
+        let stored_pos =
+            find_dicom_tag(&out, (0x0028, 0x0101), false, false).expect("BitsStored inserted");
+        assert_eq!(
+            find_element_end(&out, alloc_pos, false, false).expect("alloc end"),
+            stored_pos,
+            "BitsStored follows BitsAllocated immediately (ascending tag order)"
+        );
+        assert_eq!(
+            read_u16_le(&out, stored_pos + 8),
+            12,
+            "the inserted BitsStored carries the stored width"
+        );
+    }
+
     /// Build a minimal Implicit VR LE DICOM and verify update_dicom_metadata
     /// converts it to Explicit VR LE with RLE pixel data.
     #[test]

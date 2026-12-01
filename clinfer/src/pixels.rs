@@ -559,6 +559,19 @@ pub fn frame<'a>(data: &'a [u8], geometry: &Geometry) -> Result<Pixels<'a>, Erro
             geometry.samples
         )));
     }
+    let bytes = clarus_adapters::codec::pixel_data::extract_pixel_data(data)
+        .ok_or_else(|| Error::Instance("no PixelData (7FE0,0010)".to_string()))?;
+    pixels_from_bytes(bytes, geometry)
+}
+
+/// Build a [`Pixels`] view over ALREADY-EXTRACTED pixel bytes.
+///
+/// [`frame`] is the whole-instance entry point: it extracts the Pixel Data
+/// element first and refuses multi-frame / multi-sample instances. This one
+/// is for callers that already hold the extracted bytes - the workdir a
+/// volume model is assembled from keeps exactly those bytes - so the decode
+/// stays the one [`Pixels::sample`] and no second decoder is introduced.
+pub fn pixels_from_bytes<'a>(bytes: &'a [u8], geometry: &Geometry) -> Result<Pixels<'a>, Error> {
     let width = match geometry.bits_allocated {
         8 => SampleWidth::U8,
         16 => SampleWidth::U16,
@@ -568,9 +581,6 @@ pub fn frame<'a>(data: &'a [u8], geometry: &Geometry) -> Result<Pixels<'a>, Erro
             )));
         }
     };
-
-    let bytes = clarus_adapters::codec::pixel_data::extract_pixel_data(data)
-        .ok_or_else(|| Error::Instance("no PixelData (7FE0,0010)".to_string()))?;
 
     let pixels = Pixels {
         bytes,

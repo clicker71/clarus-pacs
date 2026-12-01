@@ -462,6 +462,21 @@ fn the_input_key_selects_the_volume_handoff() {
 }
 
 #[test]
+fn the_max_volume_mb_spellings_agree() {
+    // A bare integer, a quoted unsuffixed count and a suffixed count must
+    // land on the same budget. The key's contract is MiB, so an unsuffixed
+    // string is MiB exactly like an integer; only a `k`/`m` suffix switches
+    // to bytes. Otherwise `"512"` silently re-means 512 BYTES, which rounds
+    // to one MiB.
+    let bare = runtime_of("  max_volume_mb: 512\n").expect("a bare count parses");
+    let quoted = runtime_of("  max_volume_mb: \"512\"\n").expect("a quoted count parses");
+    let suffixed = runtime_of("  max_volume_mb: \"512m\"\n").expect("a suffixed count parses");
+    assert_eq!(bare.max_volume_mb, 512);
+    assert_eq!(quoted.max_volume_mb, 512);
+    assert_eq!(suffixed.max_volume_mb, 512);
+}
+
+#[test]
 fn an_unknown_input_kind_is_refused_by_name() {
     // A third spelling would select one of the two handoffs by accident,
     // and the two differ in what the script is handed rather than in

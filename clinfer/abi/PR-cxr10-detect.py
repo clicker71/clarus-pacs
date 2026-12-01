@@ -29,7 +29,6 @@ import sys
 import cv2
 import numpy as np
 import openvino as ov
-
 import params
 
 # A site points these at its own exported IR file and labels. Paths are
@@ -124,7 +123,7 @@ def process_batch(workdir):
             )
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "PR-cxr10-detect.py",
             "script_version": "1.0.0",

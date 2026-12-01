@@ -25,7 +25,6 @@ import pathlib
 import sys
 
 import numpy as np
-
 import params
 
 # The binarization threshold, in the frame's own units. A site tunes this in

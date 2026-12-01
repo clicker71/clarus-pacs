@@ -215,7 +215,7 @@ def build(workdir):
             }
         )
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "RTSTRUCT-contours.py",
             "script_version": "0.1.1-demo",

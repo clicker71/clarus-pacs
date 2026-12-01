@@ -443,7 +443,7 @@ fn parse_runtime(root: &mut Section<'_>) -> Result<Option<Runtime>> {
             ));
         }
     };
-    let max_volume_mb = match section.opt_size("max_volume_mb")? {
+    let max_volume_mb = match section.opt_mib("max_volume_mb")? {
         Some(0) => {
             return Err(ConfError::new(
                 "runtime.max_volume_mb",

@@ -18,7 +18,6 @@ import sys
 
 import cv2
 import numpy as np
-
 import params
 
 # The clip limit trades local contrast against noise amplification. 2.0 is a
@@ -66,7 +65,7 @@ def process_batch(workdir):
         files.append({"file": frame["file"]})
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "DERIVED-clahe.py",
             "script_version": "1.0.0",

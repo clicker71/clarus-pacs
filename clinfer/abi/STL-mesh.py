@@ -36,9 +36,8 @@ import struct
 import sys
 
 import numpy as np
-from skimage import measure
-
 import params
+from skimage import measure
 
 # The binarization threshold, in the frame's own units. Deliberately the
 # same default as SEG-threshold.py: the bridge only means something if the
@@ -447,10 +446,10 @@ def process_batch(workdir):
     # The raw marching-cubes surface is beyond what a viewer can draw;
     # cluster it to the decimation budget before writing.
     vertices, faces = decimate(vertices, faces, cells)
-    triangles = write_binary_stl(workdir / "mesh.stl", vertices, faces)
+    write_binary_stl(workdir / "mesh.stl", vertices, faces)
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "STL-mesh.py",
             "script_version": "1.0.0",

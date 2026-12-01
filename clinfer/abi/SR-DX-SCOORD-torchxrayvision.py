@@ -464,7 +464,7 @@ def build(workdir):
     import torchxrayvision as xrv
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "SR-DX-SCOORD-torchxrayvision.py",
             "script_version": "1.1.0",

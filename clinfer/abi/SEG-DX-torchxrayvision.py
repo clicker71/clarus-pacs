@@ -79,10 +79,9 @@ import pathlib
 import sys
 
 import numpy as np
+import params
 import skimage.transform
 import torch
-
-import params
 
 # The model's input geometry and normalisation range, from its own forward
 # pass: fix_resolution(..., 512) then (x + 1024) / 2048. These are part of

@@ -25,9 +25,8 @@ import pathlib
 import sys
 
 import numpy as np
-from scipy import ndimage
-
 import params
+from scipy import ndimage
 
 # The binarization threshold, in the frame's own units. The requester may
 # override it through the workitem's scheduled processing parameters.
@@ -89,7 +88,7 @@ def process_batch(workdir):
     ]
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "SR-opacity.py",
             "script_version": "1.0.0",

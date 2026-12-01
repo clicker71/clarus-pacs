@@ -685,6 +685,47 @@ mod tests {
             "no units were declared, so no units are published"
         );
 
+        // The middle case the pair-only case misses: the sequence flag with
+        // no linear pair at all. A serializer that emitted the flag only
+        // when a pair happened to be present would drop this frame's
+        // warning, and a consumer would then read stored samples as
+        // modality units.
+        manifest.frames.push(FrameEntry {
+            index: 3,
+            file: Manifest::frame_file(3),
+            sop_uid: "2.25.3".to_string(),
+            width: 640,
+            height: 640,
+            bits: 8,
+            photometric: "MONOCHROME2".to_string(),
+            bytes: 409_600,
+            signed: false,
+            pixel_spacing: None,
+            slice_spacing: None,
+            position: None,
+            orientation: None,
+            rescale: None,
+            modality_lut_sequence: true,
+        });
+        let parsed = crate::json::parse(manifest.to_json().as_bytes()).expect("parses");
+        let frames = parsed
+            .get("frames")
+            .and_then(|f| f.as_array())
+            .expect("frames array");
+        assert_eq!(
+            frames[2]
+                .get("modality_lut_sequence")
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "the sequence flag is published even without a linear pair"
+        );
+        assert!(
+            frames[2].get("rescale_slope").is_none()
+                && frames[2].get("rescale_intercept").is_none()
+                && frames[2].get("rescale_type").is_none(),
+            "no rescale key is published when the instance declared no linear pair"
+        );
+
         let mut bare = manifest;
         for frame in &mut bare.frames {
             frame.rescale = None;

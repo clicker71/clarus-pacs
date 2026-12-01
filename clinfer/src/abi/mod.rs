@@ -8,7 +8,21 @@
 //! single `result.json` it writes back. DICOM correctness stays here - the
 //! processor never sees a DICOM object, so it cannot corrupt one.
 //!
-//! The contract has three parts, and all three live in this module tree:
+//! The input has TWO formats, and a model chooses one through
+//! `runtime.input`:
+//!
+//! - `frames` - the default: one raw file per frame (stored samples) plus
+//!   the manifest that describes them;
+//! - `volume` - `volume.raw` (rescaled f32 samples on the source grid, in
+//!   `[z][row][column]` order, little-endian) plus `volume.json` (the shape,
+//!   the 4x4 RAS affine and the source frame at each z rank), assembled by
+//!   [`volume`] and written into the workdir before the script runs.
+//!
+//! Both are wired: a model that declares `runtime.input: volume` is handed
+//! the assembled pair, and one that declares `frames` (or nothing) is handed
+//! the raw files.
+//!
+//! The contract has four parts, and all four live in this module tree:
 //!
 //! - [`manifest`] - what clinfer WRITES: the workdir layout and its
 //!   `manifest.json`.

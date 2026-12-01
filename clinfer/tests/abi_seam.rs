@@ -1143,6 +1143,43 @@ fn the_seg_producers_no_longer_pack_the_masks_themselves() {
 }
 
 #[test]
+fn every_shipped_producer_declares_protocol_version_2() {
+    // `PROTOCOL_VERSION` moved to 2 when the mask layout changed, and
+    // `check_protocol` refuses anything else, so a producer still stamped 1
+    // is refused at run time with "the script implements version 1". This
+    // enumerates the whole shipped set - including the ten that carried the
+    // v1 stamp - so the next producer added or re-stamped back to 1 is
+    // caught here rather than by the first site that configures it.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("abi");
+    for name in [
+        "DERIVED-clahe.py",
+        "DERIVED-upscale.py",
+        "PR-cxr10-detect.py",
+        "PR-openvino-detect.py",
+        "RTSTRUCT-contours.py",
+        "SR-DX-SCOORD-torchxrayvision.py",
+        "SR-DX-torchxrayvision-regions.py",
+        "SR-llm.py",
+        "SR-opacity.py",
+        "STL-mesh.py",
+        "SEG-threshold.py",
+        "SEG-DX-chest.py",
+        "SEG-DX-torchxrayvision.py",
+    ] {
+        let text = std::fs::read_to_string(root.join(name))
+            .unwrap_or_else(|error| panic!("{name} is shipped: {error}"));
+        assert!(
+            text.contains("\"version\": 2"),
+            "{name} declares protocol version 2"
+        );
+        assert!(
+            !text.contains("\"version\": 1"),
+            "{name} still declares protocol version 1"
+        );
+    }
+}
+
+#[test]
 fn the_contract_document_covers_what_the_code_enforces() {
     // The README is the reference for the person writing a processor, so
     // every rule the code enforces has to be stated there. This is the

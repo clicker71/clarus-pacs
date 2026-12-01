@@ -262,8 +262,38 @@ fn jpegls_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, CodecEr
             meta.frames, frames
         )));
     }
-    let mut planar_data: Vec<u8> =
-        Vec::with_capacity(pixel_count * num_components * bytes_per_sample * frames);
+    // Aggregate decoded-output budget, checked BEFORE the buffer is reserved.
+    //
+    // Rows, Columns and NumberOfFrames are all attacker-controlled metadata and
+    // none of them has been compared to the codestream yet, so the reserve below
+    // is a request the file makes rather than one its content justifies: a
+    // declared 65535 x 65535 x 3 x 2-byte x 1000-frame instance asks for 25 TiB
+    // in one `with_capacity`. Every such instance is legal DICOM, so the answer
+    // is ResourceLimit (413), not a conformance refusal - the same class and the
+    // same 1 GiB ceiling the JPEG Baseline codec applies, and the same aggregate
+    // rule: the budget is over ALL frames, because a legal 512 x 512 stack of a
+    // million frames is just as unallocatable as one huge frame.
+    //
+    // The multiplies are checked, and an overflow is the same class: a size that
+    // cannot be expressed is certainly above the budget.
+    let frame_bytes = pixel_count
+        .checked_mul(num_components)
+        .and_then(|n| n.checked_mul(bytes_per_sample))
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG-LS: decoded size overflow".into()))?;
+    let total_bytes = frame_bytes
+        .checked_mul(frames)
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG-LS: decoded size overflow".into()))?;
+    if total_bytes > super::jpeg_baseline::JPEG_DECODE_BUDGET_BYTES {
+        return Err(CodecError::ResourceLimit(format!(
+            "JPEG-LS: {frames} frame(s) of {}x{}x{num_components} at {bytes_per_sample} byte(s) \
+             per sample need {total_bytes} bytes of decoded output, above the {}-byte decode \
+             budget",
+            meta.columns,
+            meta.rows,
+            super::jpeg_baseline::JPEG_DECODE_BUDGET_BYTES
+        )));
+    }
+    let mut planar_data: Vec<u8> = Vec::with_capacity(total_bytes);
 
     // `DecodedPixels` is WHOLE-IMAGE channel planes: all frames of plane R, then
     // all frames of plane G, and so on. The fragment stream is frame-major (one
@@ -1422,6 +1452,65 @@ mod tests {
         out.extend_from_slice(b"US"); // VR
         out.extend_from_slice(&2u16.to_le_bytes()); // length
         out.extend_from_slice(&val.to_le_bytes());
+    }
+
+    /// The decoded-output budget is charged from the DECLARED geometry, before
+    /// the output buffer is reserved.
+    ///
+    /// Rows, Columns and NumberOfFrames are all metadata the file chooses, and
+    /// none of them is compared to the codestream at this point. A 65535 x
+    /// 65535 three-component 16-bit instance asks for about 25 GiB in one
+    /// `with_capacity`, and building it costs the sender a few hundred bytes.
+    ///
+    /// The fixture carries a tiny REAL codestream so that any path which gets
+    /// past the guard fails on the geometry, not on a missing fragment: the test
+    /// is about the refusal, not about decoding.
+    #[test]
+    fn a_declared_geometry_above_the_budget_is_a_resource_limit() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 65535);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 65535);
+        append_dicom_tag_u16(&mut out, TAG_SAMPLES_PER_PIXEL, 3);
+        append_dicom_tag_u16(&mut out, TAG_BITS_ALLOCATED, 16);
+        // (0028,0008) IS NumberOfFrames; one frame is already far past 1 GiB,
+        // which keeps the fixture small and the refusal unambiguous.
+        append_dicom_tag_str(&mut out, TAG_NUMBER_OF_FRAMES, "IS", "1");
+        // (7FE0,0010) OB undefined length, empty BOT, then THREE data Items -
+        // one codestream per component, which is the layout the decoder expects
+        // for a three-component frame. The fragment-count check runs BEFORE the
+        // budget, so a fixture with the wrong Item count would be refused for
+        // the wrong reason.
+        out.extend_from_slice(&TAG_PIXEL_DATA.0.to_le_bytes());
+        out.extend_from_slice(&TAG_PIXEL_DATA.1.to_le_bytes());
+        out.extend_from_slice(b"OB");
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..3 {
+            out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            out.extend_from_slice(&0xE000u16.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&[1u8, 2, 3, 4]);
+        }
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let err = jpegls_decode(&out, TS_JPEGLS_LOSSLESS)
+            .expect_err("65535 x 65535 x 3 x 2 bytes is far above the decode budget");
+        assert!(
+            matches!(err, CodecError::ResourceLimit(_)),
+            "a legal but oversized instance must be a capacity answer, not a \
+             conformance refusal: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("decode budget"),
+            "the refusal names the budget: {err}"
+        );
     }
 
     fn append_dicom_tag_str(out: &mut Vec<u8>, tag: (u16, u16), vr: &str, val: &str) {

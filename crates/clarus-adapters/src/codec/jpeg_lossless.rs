@@ -120,6 +120,40 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, 
         )));
     }
     let (meta_columns, meta_rows, meta_spp) = parse_lossless_meta(dicom_bytes)?;
+    // PS3.3 C.7.6.3.1.1: the component count and the colour format are header
+    // facts, so both refusals below run on the PRE-decode `header` and neither
+    // costs an entropy decode.
+    //
+    // CMYK32 is FOUR 8-bit channels. Matching it with `_ => 3` classified it as
+    // three samples and handed its interleaved CMYK bytes to a three-channel
+    // de-interleave: every pixel boundary after the first shifted by one sample
+    // and a quarter of the data was dropped, while the call returned success.
+    // DICOM has no CMYK photometric interpretation for JPEG Lossless and no
+    // conversion from CMYK exists here, so the honest answer is to refuse it
+    // rather than mis-split it - and the fact is known before decoding, so a
+    // hostile 4-component stream never reaches the entropy decoder.
+    if header.pixel_format == jpeg_decoder::PixelFormat::CMYK32 {
+        return Err(CodecError::NonConformantCodestream(
+            "JPEG Lossless: four-component (CMYK) codestream has no DICOM photometric \
+             interpretation and no CMYK conversion exists in this decoder"
+                .into(),
+        ));
+    }
+    let samples = match header.pixel_format {
+        jpeg_decoder::PixelFormat::L8 | jpeg_decoder::PixelFormat::L16 => 1,
+        _ => 3,
+    };
+    // PS3.3 C.7.6.3.1.1: SamplesPerPixel describes the value that is stored, so
+    // the codestream's component count must agree with it. A three-component
+    // codestream declared as one sample used to come back with the DECODED
+    // count silently substituted for the declared one, so the output's
+    // SamplesPerPixel contradicted the source's.
+    if samples != usize::from(meta_spp) {
+        return Err(CodecError::NonConformantCodestream(format!(
+            "JPEG Lossless: codestream has {samples} component(s) but SamplesPerPixel (0028,0002) \
+             declares {meta_spp}"
+        )));
+    }
     super::verify_codestream_dims(
         u32::from(header.width),
         u32::from(header.height),
@@ -177,44 +211,13 @@ fn jpeg_lossless_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, 
         .decode()
         .map_err(|e| CodecError::DecodeFailed(format!("JPEG decode: {e}")))?;
 
-    let info = decoder
-        .info()
-        .ok_or_else(|| CodecError::DecodeFailed("JPEG info unavailable".into()))?;
-
-    let rows = info.height;
-    let columns = info.width;
-    // PS3.3 C.7.6.3.1.1: the component count is a property of the COLOUR
-    // format, not of the bit depth.
-    //
-    // CMYK32 is FOUR 8-bit channels. Matching it with `_ => 3` classified it as
-    // three samples and handed its interleaved CMYK bytes to a three-channel
-    // de-interleave: every pixel boundary after the first shifted by one
-    // sample and a quarter of the data was dropped, while the call returned
-    // success. DICOM has no CMYK photometric interpretation for JPEG Lossless,
-    // and no conversion from CMYK exists here, so the honest answer is to
-    // refuse it rather than mis-split it.
-    if info.pixel_format == jpeg_decoder::PixelFormat::CMYK32 {
-        return Err(CodecError::NonConformantCodestream(
-            "JPEG Lossless: four-component (CMYK) codestream has no DICOM photometric \
-             interpretation and no CMYK conversion exists in this decoder"
-                .into(),
-        ));
-    }
-    let samples = match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 | jpeg_decoder::PixelFormat::L16 => 1,
-        _ => 3,
-    };
-    // PS3.3 C.7.6.3.1.1: SamplesPerPixel describes the value that is stored, so
-    // the decoded component count must agree with it. A three-component
-    // codestream declared as one sample used to come back with the DECODED
-    // count silently substituted for the declared one, so the output's
-    // SamplesPerPixel contradicted the source's.
-    if samples != usize::from(meta_spp) {
-        return Err(CodecError::NonConformantCodestream(format!(
-            "JPEG Lossless: codestream has {samples} component(s) but SamplesPerPixel (0028,0002) \
-             declares {meta_spp}"
-        )));
-    }
+    // No post-decode `info()` re-fetch: the geometry comes from `header`, whose
+    // dimensions `verify_codestream_dims` has already proved equal to the DICOM
+    // Rows/Columns, and the sample width comes from the DECODED LENGTH below.
+    // Re-reading the same fields after the decode added nothing but a second
+    // "info unavailable" arm.
+    let rows = header.height;
+    let columns = header.width;
     // PS3.3 C.7.6.3.1.1 with the JPEG Lossless process. The byte width is derived
     // from the DECODED LENGTH, never from `pixel_format`.
     //
@@ -842,6 +845,34 @@ mod tests {
         out
     }
 
+    /// `build_pixeldata` plus the Image Pixel Module attributes a decode needs.
+    ///
+    /// `parse_lossless_meta` requires Rows and Columns before any codestream is
+    /// examined, so a fixture without them is refused for "Missing Rows" and
+    /// never reaches the check under test.
+    fn build_pixeldata_with_geometry(
+        items: &[Vec<u8>],
+        rows: u16,
+        columns: u16,
+        spp: u16,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        // PS3.5 7.1 ascending tag order: 0028,0002 / 0010 / 0011 precede 7FE0,0010.
+        for (tag, value) in [(0x0002u16, spp), (0x0010, rows), (0x0011, columns)] {
+            out.extend_from_slice(&0x0028u16.to_le_bytes());
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(b"US");
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let rest = build_pixeldata(items);
+        // Skip the 128-byte preamble and "DICM" written by `build_pixeldata`.
+        out.extend_from_slice(&rest[132..]);
+        out
+    }
+
     /// The decoded-sample budget must be sized from the header's COMPONENT
     /// count, not from an assumed two bytes per pixel. The old `rows*cols*2`
     /// formula rejected a valid 512x512 8-bit RGB frame before its first scan
@@ -885,6 +916,50 @@ mod tests {
             decoded_sample_count_per_pixel(jpeg_decoder::PixelFormat::RGB24),
             2,
             "colour must not collapse to the monochrome-16-bit assumption"
+        );
+    }
+
+    /// A four-component codestream is refused from the HEADER, before the
+    /// entropy decode runs.
+    ///
+    /// The codestream below is a well-formed SOF3 header followed by NO scan
+    /// data at all. That is deliberate: a post-decode check would first hit
+    /// `jpeg-decoder`'s truncated-data error and only then look at the component
+    /// count, so the error class would be `DecodeFailed` instead of the CMYK
+    /// conformance refusal. The test asserts the CLASS and the wording, which is
+    /// only reachable if the check runs on `read_info`'s header.
+    #[test]
+    fn a_four_component_codestream_is_refused_before_the_entropy_decode() {
+        // SOI, then a SOF3 (lossless, 0xC3) frame header declaring 4 components
+        // at 8-bit precision, then the component specs, then NO SOS.
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xC3]);
+        // Lf = 8 + 3*Nf = 8 + 12 = 20, so the segment is 2 + 20 bytes.
+        jpeg.extend_from_slice(&20u16.to_be_bytes());
+        jpeg.push(8); // precision
+        jpeg.extend_from_slice(&4u16.to_be_bytes()); // Y
+        jpeg.extend_from_slice(&4u16.to_be_bytes()); // X
+        jpeg.push(4); // Nf = 4 -> CMYK32
+        for id in 1u8..=4 {
+            jpeg.push(id); // component id
+            jpeg.push(0x11); // sampling factors
+            jpeg.push(0); // Tq
+        }
+        // No SOS and no scan data.
+        // SamplesPerPixel is declared 3: the metadata reader refuses a declared
+        // 4 before any codestream is examined, so declaring 4 would make the SPP
+        // parser the verdict rather than the CMYK check under test.
+        let data = build_pixeldata_with_geometry(&[jpeg], 4, 4, 3);
+        let err = JpegLosslessCodec
+            .decode(&data)
+            .expect_err("a 4-component lossless codestream has no DICOM interpretation");
+        assert!(
+            matches!(err, CodecError::NonConformantCodestream(_)),
+            "the refusal must be the CMYK conformance verdict, not a decode failure: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("four-component (CMYK)"),
+            "the refusal names CMYK: {err}"
         );
     }
 

@@ -488,3 +488,82 @@ fn the_volume_budget_defaults_and_is_bounded() {
         runtime_of("  max_volume_mb: 999999\n").expect_err("a value over the ceiling is a typo");
     assert!(error.to_string().contains("999999"), "{error}");
 }
+
+#[test]
+fn volume_regression_rescales_each_slice_after_sorting_by_position() {
+    let mut high = slice(5.0, &[1, 2, 3, 4]);
+    high.rescale = rescale(2.0, -10.0);
+    let mut low = slice(2.5, &[-2, -1, 0, 1]);
+    low.rescale = rescale(0.5, 100.0);
+
+    let volume = build(&[high, low], DEFAULT_MAX_VOLUME_MB).expect("assembles");
+    assert_eq!(volume.ordered_indices, [2, 1]);
+    assert_eq!(
+        volume.samples,
+        [99.0, 99.5, 100.0, 100.5, -8.0, -6.0, -4.0, -2.0]
+    );
+}
+
+#[test]
+fn volume_regression_maps_anisotropic_sagittal_voxels_to_ras() {
+    // This stack advances along patient x, while patient z stays constant.
+    // Distinct pitches expose a row/column swap in the affine.
+    let sagittal = |x| {
+        let mut frame = slice(0.0, &[0; 4]);
+        frame.position = [x, 20.0, 30.0];
+        frame.orientation = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        frame.spacing = [0.5, 1.25];
+        frame
+    };
+    let volume = build(&[sagittal(13.0), sagittal(10.0)], DEFAULT_MAX_VOLUME_MB)
+        .expect("assembles a stack ordered along patient x");
+    assert_eq!(volume.ordered_indices, [2, 1]);
+    assert_eq!(
+        volume.affine_ras,
+        [
+            [-3.0, 0.0, 0.0, -10.0],
+            [0.0, 0.0, -1.25, -20.0],
+            [0.0, 0.5, 0.0, 30.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    );
+}
+
+#[test]
+fn volume_regression_reports_the_source_frame_when_a_sorted_slice_is_truncated() {
+    let high = slice(5.0, &[0; 4]);
+    let low = slice(2.5, &[0; 3]);
+    let error = build(&[high, low], DEFAULT_MAX_VOLUME_MB).expect_err("short second source frame");
+    match error {
+        VolumeError::Samples { frame: 2, reason } => {
+            assert!(reason.contains("sample 3"), "{reason}");
+        }
+        other => panic!("expected a sample error for source frame 2, got {other:?}"),
+    }
+}
+
+#[test]
+fn volume_regression_allows_exactly_one_mebibyte_and_refuses_the_next_larger_grid() {
+    let stack = |columns| {
+        let mut a = slice(0.0, &vec![0; (256 * columns) as usize]);
+        a.rows = 256;
+        a.cols = columns;
+        let mut b = slice(2.5, &a.samples);
+        b.rows = a.rows;
+        b.cols = a.cols;
+        [a, b]
+    };
+    let volume = build(&stack(512), 1).expect("exactly meets the configured limit");
+    assert_eq!(volume.len() * size_of::<f32>(), 1_048_576);
+    let error = build(&stack(513), 1).expect_err("the larger grid exceeds the limit");
+    assert!(
+        matches!(
+            error,
+            VolumeError::TooLarge {
+                bytes: 1_050_624,
+                limit: 1_048_576
+            }
+        ),
+        "{error:?}"
+    );
+}

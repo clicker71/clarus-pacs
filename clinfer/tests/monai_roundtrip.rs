@@ -1987,3 +1987,100 @@ print('ok')
         "a failed run must leave the previous result untouched, got: {text}"
     );
 }
+
+#[test]
+fn monai_regression_rejects_invalid_handoff_metadata() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+import numpy
+
+root, _ = staged()
+path = root / 'volume.json'
+original = json.loads(path.read_text(encoding='utf-8'))
+for key, value, message in [
+    ('shape', [3, 4, 0], 'shape'),
+    ('frames', [1, 2], '3 z ranks'),
+    ('frames', [1, 0, 3], 'not a frame number'),
+    ('affine_ras', original['affine_ras'][:-1], 'sixteen'),
+]:
+    document = dict(original)
+    document[key] = value
+    path.write_text(json.dumps(document), encoding='utf-8')
+    expect_refusal(lambda: monai_worker.read_handoff(root, numpy), message)
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(ok, "invalid handoff metadata must be refused: {text}");
+}
+
+#[test]
+fn monai_regression_keeps_existing_outputs_if_the_client_drops_during_inference() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+from unittest.mock import Mock, patch
+
+root, _ = staged()
+result = root / 'result.json'
+mask = root / 'mask-0000.raw'
+result.write_bytes(b'previous result')
+mask.write_bytes(b'previous mask')
+segmenter = Mock()
+checkpoint = Mock(side_effect=[None, monai_worker.TaskError('client disconnected')])
+with patch.object(monai_worker, 'segmenter', return_value=segmenter):
+    expect_refusal(lambda: monai_worker.run_task(root, checkpoint), 'client disconnected')
+
+segmenter.segment.assert_called_once()
+assert result.read_bytes() == b'previous result'
+assert mask.read_bytes() == b'previous mask'
+assert list(root.glob('mask-*.raw')) == [mask]
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "a dropped client must leave existing outputs intact: {text}"
+    );
+}
+
+#[test]
+fn monai_regression_client_reports_verdicts_and_closes_the_connection() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import contextlib, io, socket
+from unittest.mock import Mock, patch
+import worker_client
+
+for chunks, status, diagnostic, heartbeat in [
+    ([socket.timeout(), b'O', b'K\n'], 0, '', True),
+    ([b'ERROR study refused\n'], 1, 'study refused', False),
+    ([b''], 4, 'closed the connection', False),
+    ([ConnectionResetError('reset')], 4, 'closed the connection', False),
+    ([b'NOT OK\n'], 6, 'unexpected reply', False),
+]:
+    sock = Mock()
+    sock.recv.side_effect = chunks
+    stderr = io.StringIO()
+    with patch.object(worker_client, 'load_address'), patch.object(
+        worker_client, 'connect', return_value=sock
+    ), contextlib.redirect_stderr(stderr):
+        assert worker_client.run('/study with spaces') == status, chunks
+
+    sent = [entry.args[0] for entry in sock.sendall.call_args_list]
+    expected = [b'WORKDIR /study with spaces\n']
+    if heartbeat:
+        expected.append(b'KEEPALIVE\n')
+    assert sent == expected, sent
+    if diagnostic:
+        assert diagnostic in stderr.getvalue(), stderr.getvalue()
+    else:
+        assert stderr.getvalue() == '', stderr.getvalue()
+    sock.close.assert_called_once_with()
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(
+        ok,
+        "the client must preserve its reply and disconnect contract: {text}"
+    );
+}

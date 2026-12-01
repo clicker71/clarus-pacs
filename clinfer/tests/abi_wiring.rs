@@ -452,12 +452,17 @@ fn seg_body(masks: &[(&str, u32)]) -> String {
     )
 }
 
-/// The `seg` result body for TWO segments, one frame, one mask file.
+/// The `seg` result body for two segments, with one mask file per source frame.
 ///
 /// The file holds both bit planes one after the other: the schema ties a
 /// file to a FRAME, and the worker splits it into one frame per segment
 /// (C.8.20.3.1: a BINARY frame is one bit plane of one segment).
-fn two_segment_body(mask: &str) -> String {
+fn two_segment_body(masks: &[(&str, u32)]) -> String {
+    let files = masks
+        .iter()
+        .map(|(mask, frame)| format!(r#"{{"file": "{mask}", "frame": {frame}}}"#))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "SEG-DX-chest.py"}},
@@ -469,7 +474,7 @@ fn two_segment_body(mask: &str) -> String {
                    "category": {{"code": "T-D0050", "scheme": "SRT", "meaning": "Anatomical Structure"}},
                    "type": {{"code": "T-32000", "scheme": "SRT", "meaning": "Heart"}},
                    "color": [0, 200, 0]}}],
-               "files": [{{"file": "{mask}", "frame": 1}}]}}}}"#
+               "files": [{files}]}}}}"#
     )
 }
 
@@ -1804,7 +1809,10 @@ fn a_two_segment_mask_carries_both_bit_planes() {
     mask.extend_from_slice(&plane_two);
     let script = scratch.script(
         "seg.py",
-        &seg_script(&[("both.raw", mask.clone())], &two_segment_body("both.raw")),
+        &seg_script(
+            &[("both.raw", mask.clone())],
+            &two_segment_body(&[("both.raw", 1)]),
+        ),
     );
     let conf = external_conf(scratch.path(), &script, &python);
     let fake = FakeOrigin::start(Answers::new(&[only], &["1.2.3.4.5.1"]).then(success_tail(1)));
@@ -2903,4 +2911,46 @@ fn patient_polygon(
         }
     }
     values.join("\\")
+}
+
+#[test]
+fn seg_regression_packs_each_sources_segments_before_advancing_to_the_next_source() {
+    let python = require_python!();
+    let scratch = Scratch::new("seg-source-and-segment-order");
+    let sources = [
+        source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]),
+        source_instance("1.2.3.4.5.2", &[5, 6, 7, 8]),
+    ];
+    // Each 2x2 source supplies two distinct four-pixel planes. Declare the
+    // files in reverse order to distinguish frame order from list order.
+    let script = scratch.script(
+        "seg.py",
+        &seg_script(
+            &[
+                ("first.raw", vec![1, 0, 0, 0, 0, 1, 0, 0]),
+                ("second.raw", vec![0, 0, 1, 0, 0, 0, 0, 1]),
+            ],
+            &two_segment_body(&[("second.raw", 2), ("first.raw", 1)]),
+        ),
+    );
+    let conf = external_conf(scratch.path(), &script, &python);
+    let fake = FakeOrigin::start(
+        Answers::new(&sources, &["1.2.3.4.5.1", "1.2.3.4.5.2"]).then(success_tail(1)),
+    );
+    let counters = std::sync::Arc::new(Counters::default());
+    let (channels, models) = topology(&origin(&fake), &conf, &counters);
+    let outcome = worker::process(&origin(&fake), &conf, "1.2.3", &counters, &channels);
+    for handle in models.join() {
+        let _ = handle.join();
+    }
+    assert!(matches!(outcome, worker::Processed::Claimed), "{outcome:?}");
+
+    let stored = stored_objects(&fake);
+    let segments = objects_of_class(&stored, SEG_CLASS);
+    assert_eq!(segments.len(), 1);
+    let object = segments[0];
+    assert_eq!(tag_text(object, 0x0028, 0x0008).as_deref(), Some("4"));
+    // Low nibble first: 1, 2 from source 1, then 4, 8 from source 2.
+    // The stream already has even length, so no pad byte is needed.
+    assert_eq!(pixel_data(object), Some([0x21, 0x84].as_slice()));
 }

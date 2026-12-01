@@ -277,18 +277,52 @@ pub fn plane_bytes(geometry: &Geometry) -> usize {
     pixels.div_ceil(8)
 }
 
-/// The number of bytes one ABI MASK FILE occupies: one bit plane per
+/// The number of bytes one ABI MASK FILE occupies: one UNPACKED plane per
 /// declared segment.
 ///
-/// The processor packs every segment's plane into one file per source
-/// frame; the writer then emits ONE FRAME PER SEGMENT (C.8.20.3.1), so
-/// this is the file size the ABI seam checks, while [`plane_bytes`] is
-/// what each written frame's mask is. Both describe the ABI FILE, never
-/// the DICOM stream: the writer strips each plane's trailing byte padding
-/// and packs the frames continuously ([`StreamPacker`]).
+/// The processor writes one byte per pixel, value 0 or 1, so a plane is
+/// exactly `rows * cols` bytes and a file is that times the segment count.
+/// The packing into PS3.5 8.1 bit planes happens HERE, in [`pack_plane`],
+/// rather than in the producer: the bit order, the continuous-across-rows
+/// rule and the end-of-field padding are all one rule, and two
+/// implementations of one rule is the defect this seam removes.
 #[must_use]
 pub fn frame_bytes(geometry: &Geometry, segments: usize) -> usize {
-    plane_bytes(geometry) * segments
+    geometry.rows as usize * geometry.cols as usize * segments
+}
+
+/// Pack one UNPACKED plane (a byte per pixel, 0 or 1) into a PS3.5 8.1 bit
+/// plane.
+///
+/// Pixel `k` goes to bit `k % 8` of byte `k / 8`, LSB-first, with the rows
+/// running into each other inside a byte. That is the same order
+/// [`StreamPacker`] reads back, so a plane packed here and a plane the
+/// producer used to pack itself reach the stream as the same bytes.
+///
+/// A pixel is SET when its byte is non-zero: the ABI says 0 or 1, and a
+/// producer that wrote 2 or 255 meant "set". Refusing anything but 0/1 would
+/// turn a harmless encoding difference into a failed run, while treating
+/// non-zero as set cannot misread a background pixel.
+///
+/// # Errors
+///
+/// The plane is shorter than `pixels`: a truncated mask is a named error, not
+/// a silently zero-filled tail (padding would invent pixels nobody
+/// classified).
+pub fn pack_plane(plane: &[u8], pixels: usize) -> Result<Vec<u8>, String> {
+    if plane.len() < pixels {
+        return Err(format!(
+            "the plane is {} bytes; {pixels} pixels need that many",
+            plane.len()
+        ));
+    }
+    let mut packed = vec![0u8; pixels.div_ceil(8)];
+    for (index, value) in plane.iter().take(pixels).enumerate() {
+        if *value != 0 {
+            packed[index / 8] |= 1 << (index % 8);
+        }
+    }
+    Ok(packed)
 }
 
 /// Joins frame planes into ONE continuous bit stream (PS3.5 8.1).
@@ -1505,13 +1539,73 @@ mod tests {
     }
 
     #[test]
-    fn a_mask_file_costs_one_plane_per_segment() {
-        // One segment is the threshold filter's case, and it reduces to
-        // the documented ceil(W*H/8) shape.
-        assert_eq!(frame_bytes(&geometry(), 1), 2);
-        // Three segments: three bit planes, one after the other in the
-        // ABI file; the writer then emits one frame per plane.
-        assert_eq!(frame_bytes(&geometry(), 3), 6);
+    fn a_mask_file_costs_one_unpacked_plane_per_segment() {
+        // 2 rows x 8 pixels is 16 pixels, so a 0/1 plane is 16 BYTES: the
+        // ABI file is unpacked and this is the size the seam checks.
+        assert_eq!(frame_bytes(&geometry(), 1), 16);
+        // Three segments: three planes, one after the other in the ABI
+        // file; the writer then emits one frame per plane.
+        assert_eq!(frame_bytes(&geometry(), 3), 48);
+    }
+
+    #[test]
+    fn an_unpacked_plane_packs_lsb_first_across_the_row_ends() {
+        // Pixel k is bit k % 8 of byte k / 8, so the first eight pixels of
+        // a 2x8 plane fill byte 0 - including the row end, which does NOT
+        // start a new byte (PS3.5 8.1: the frames are concatenated).
+        let mut plane = vec![0u8; 16];
+        plane[0] = 1;
+        plane[7] = 1;
+        plane[8] = 1;
+        let packed = pack_plane(&plane, 16).expect("packs");
+        assert_eq!(packed, vec![0b1000_0001, 0b0000_0001]);
+    }
+
+    #[test]
+    fn a_non_zero_pixel_byte_is_set() {
+        // The ABI says 0 or 1; a producer that wrote 2 or 255 meant "set",
+        // and refusing it would turn an encoding difference into a failed
+        // run.
+        let packed = pack_plane(&[0, 2, 0, 255], 4).expect("packs");
+        assert_eq!(packed, vec![0b0000_1010]);
+    }
+
+    #[test]
+    fn a_truncated_plane_is_refused_rather_than_padded() {
+        // Padding would invent pixels nobody classified.
+        let error = pack_plane(&[1, 0], 4).expect_err("a short plane is refused");
+        assert!(error.contains("4 pixels"), "{error}");
+    }
+
+    #[test]
+    fn packing_is_continuous_not_row_by_row() {
+        // PS3.5 8.1: the frames of a multi-frame image "are not padded", and
+        // padding goes "to the end of the Value Field". A 4x4 frame with
+        // pixels 0 and 1 of row 0 and pixel 3 of row 1 set is bits 0, 1 and 7
+        // of ONE byte, so packing is b"\x83\x00" - two bytes. A row-aligned
+        // packing would write four, and shifts every later frame whenever the
+        // column count is not a multiple of 8.
+        let mut plane = vec![0u8; 16];
+        plane[0] = 1;
+        plane[1] = 1;
+        plane[7] = 1;
+        let packed = pack_plane(&plane, 16).expect("packs");
+        assert_eq!(packed, vec![0x83, 0x00]);
+        assert_eq!(
+            packed.len(),
+            2,
+            "a 4x4 plane is ceil(16/8) = 2 bytes, not the 4 a per-row pad writes"
+        );
+    }
+
+    #[test]
+    fn a_hundred_column_plane_packs_to_the_standards_own_size() {
+        // 100 columns is the standard's counterexample: ceil(100*100/8) is
+        // 1250 bytes, where a per-row pad writes 1300 and shifts the next
+        // frame by 50.
+        let plane = vec![0u8; 100 * 100];
+        let packed = pack_plane(&plane, 100 * 100).expect("packs");
+        assert_eq!(packed.len(), 1250);
     }
 
     #[test]

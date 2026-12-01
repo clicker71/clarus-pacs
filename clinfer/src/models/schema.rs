@@ -286,6 +286,41 @@ pub struct Runtime {
     pub interpreter: Option<PathBuf>,
     pub timeout_secs: u32,
     pub max_result_bytes: u64,
+    /// What the script is handed: the per-frame raw files, or one assembled
+    /// volume.
+    pub input: Input,
+    /// The largest volume a `volume` input may assemble, in megabytes.
+    ///
+    /// Read for every model, applied only to the volume path: it is a cap on
+    /// an allocation the FETCHED data sizes, and the frame path never makes
+    /// one.
+    pub max_volume_mb: u64,
+}
+
+/// Which handoff a model takes.
+///
+/// The default is [`Input::Frames`] because that is the older contract and
+/// most producers are 2-D: a model file that says nothing keeps the shape it
+/// had. A volume model is one that reasons in three dimensions and wants the
+/// rescale and the geometry applied once, in Rust, rather than in its own
+/// language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// One raw file per frame, stored samples, plus the manifest.
+    Frames,
+    /// `volume.raw` + `volume.json`: rescaled f32 on the source grid.
+    Volume,
+}
+
+impl Input {
+    /// The key's spelling, which is also what a refusal quotes.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Frames => "frames",
+            Self::Volume => "volume",
+        }
+    }
 }
 
 /// One object a run produces.

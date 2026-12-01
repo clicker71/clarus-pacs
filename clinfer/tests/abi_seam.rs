@@ -200,7 +200,7 @@ def main():
         )
         files.append({"file": frame["file"]})
     result = {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {"script": "echo.py", "script_version": "9.9.9"},
         "derived": {"files": files},
     }
@@ -299,7 +299,7 @@ for frame in manifest["frames"]:
     (workdir / frame["file"]).write_bytes(b"\x00" * 16)
     files.append({"file": frame["file"], "width": 4, "height": 4, "bits": 8})
 (workdir / "result.json").write_text(json.dumps({
-    "protocol": {"name": "clinfer-abi", "version": 1},
+    "protocol": {"name": "clinfer-abi", "version": 2},
     "producer": {"script": "DERIVED-upscale.py"},
     "derived": {"files": files},
 }))
@@ -349,7 +349,7 @@ for index, frame in enumerate(manifest["frames"]):
     (workdir / name).write_bytes(bytes([0b1010_1010]))
     files.append({"file": name, "frame": index + 1})
 (workdir / "result.json").write_text(json.dumps({
-    "protocol": {"name": "clinfer-abi", "version": 1},
+    "protocol": {"name": "clinfer-abi", "version": 2},
     "producer": {"script": "SEG-threshold.py"},
     "seg": {
         "segments": [{
@@ -439,7 +439,7 @@ import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 manifest = json.loads((workdir / "manifest.json").read_text())
 # A VALID result, written and even sized correctly...
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "fail.py"},
           "derived": {"files": [{"file": f["file"]} for f in manifest["frames"]]}}
 for frame in manifest["frames"]:
@@ -533,7 +533,7 @@ fn an_oversized_result_is_refused_by_size_and_says_so() {
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 path = workdir / "result.json"
-head = json.dumps({"protocol": {"name": "clinfer-abi", "version": 1},
+head = json.dumps({"protocol": {"name": "clinfer-abi", "version": 2},
                    "producer": {"script": "oversize.py"}}).encode()
 with open(path, "wb") as handle:
     handle.write(head)
@@ -590,7 +590,7 @@ fn a_larger_model_budget_admits_what_the_default_refuses() {
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 (pathlib.Path(workdir) / "result.json").write_bytes(
-    json.dumps({"protocol": {"name": "clinfer-abi", "version": 1},
+    json.dumps({"protocol": {"name": "clinfer-abi", "version": 2},
                 "producer": {"script": "padded.py"}}).encode()
     + b" " * 65536
 )
@@ -655,7 +655,7 @@ workdir = pathlib.Path(sys.argv[1])
 # A MINIMAL result the schema accepts: the point of this test is WHEN the
 # file is read, not what it holds, and an invented key would make it fail
 # for the wrong reason.
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "slow.py"}}
 tmp = workdir / "result.json.tmp"
 # Several pauses, so any early reader has a wide window to catch nothing.
@@ -701,7 +701,7 @@ fn a_result_with_an_unknown_key_is_refused() {
         r#"
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "extra.py"},
           "surprise": {"anything": 1}}
 (workdir / "result.json").write_text(json.dumps(result))
@@ -752,7 +752,17 @@ result = {"protocol": {"name": "clinfer-abi", "version": 99},
     match report.outcome {
         Outcome::NoResult(message) => {
             assert!(message.contains("99"), "the declared version: {message}");
-            assert!(message.contains('1'), "and the supported one: {message}");
+            // The SUPPORTED version, taken from the constant rather than
+            // spelled as a literal: a bare digit stopped being a check the
+            // moment the mask encoding moved this build to version 2, because
+            // "1" then appeared in nothing the message said.
+            assert!(
+                message.contains(&format!(
+                    "version {}",
+                    clinfer::abi::schema::PROTOCOL_VERSION
+                )),
+                "and the supported one: {message}"
+            );
         }
         other => panic!("a version mismatch must be refused, got {other:?}"),
     }
@@ -769,7 +779,7 @@ fn a_result_that_escapes_the_workdir_is_refused_at_the_seam() {
         r#"
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "escape.py"},
           "derived": {"files": [{"file": "../outside.raw"}]}}
 (workdir / "result.json").write_text(json.dumps(result))
@@ -809,7 +819,7 @@ import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 for index in range(3):
     sys.stderr.write("line %d\n" % index)
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "chatty.py"}}
 (workdir / "result.json").write_text(json.dumps(result))
 "#,
@@ -844,7 +854,7 @@ import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 sys.stderr.write("X" * 20000 + "\n")
 sys.stderr.write("after\n")
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "longline.py"}}
 (workdir / "result.json").write_text(json.dumps(result))
 "#,
@@ -894,7 +904,7 @@ workdir = pathlib.Path(sys.argv[1])
 line = "Y" * 200 + "\n"
 for _ in range(1000):
     sys.stderr.write(line)
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "flood.py"}}
 (workdir / "result.json").write_text(json.dumps(result))
 "#,
@@ -1059,7 +1069,7 @@ fn a_result_written_after_the_process_exits_is_still_read() {
         r#"
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "delayed.py"},
           "sr": {"text": "read after exit"}}
 (workdir / "result.json").write_text(json.dumps(result))
@@ -1098,6 +1108,37 @@ fn the_shipped_example_scripts_have_the_process_batch_shape() {
             "{name} is runnable by hand, which is the transparency feature"
         );
         assert!(text.contains("result.json"), "{name} writes the result");
+    }
+}
+
+#[test]
+fn the_seg_producers_no_longer_pack_the_masks_themselves() {
+    // The packing twin: three 2-D SEG producers each used to carry their own
+    // `numpy.packbits` copy of PS3.5 8.1. The rule now lives once, in
+    // `clinfer/src/seg.rs`, so a producer that brought its copy back would be
+    // the second implementation the migration removed. Structural rather than
+    // behavioural for the same reason as the monai gate: two copies agree
+    // until one is edited, and no byte comparison catches that.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("abi");
+    for name in [
+        "SEG-threshold.py",
+        "SEG-DX-chest.py",
+        "SEG-DX-torchxrayvision.py",
+    ] {
+        let text = std::fs::read_to_string(root.join(name))
+            .unwrap_or_else(|error| panic!("{name} is shipped: {error}"));
+        assert!(
+            !text.contains("packbits"),
+            "{name} must not pack its own masks"
+        );
+        assert!(
+            !text.contains("pack_mask"),
+            "{name} must not keep a packing helper"
+        );
+        assert!(
+            text.contains("\"version\": 2"),
+            "{name} declares protocol version 2: unpacked masks"
+        );
     }
 }
 

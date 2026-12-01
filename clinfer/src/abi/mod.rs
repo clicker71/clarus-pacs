@@ -35,6 +35,7 @@
 pub mod external;
 pub mod manifest;
 pub mod schema;
+pub mod volume;
 pub mod workdir;
 
 pub use external::{ExternalError, Outcome, Processor, RunReport};

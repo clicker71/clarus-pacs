@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
 """Threshold masker: the reference segmentation producer.
 
-Pixels above a threshold become one binary mask per frame, packed one bit
+Pixels above a threshold become one binary mask per frame, one UNPACKED byte
 per pixel. This is the smallest possible segmentation processor and it is
 deliberately not a model: no weights, no GPU, no learned parameters. Its
 job is to prove the runtime is model-agnostic - a filter and a network
 reach the same `seg` schema key with no transport difference.
 
-The mask is packed with numpy.packbits over the flattened frame: PS3.5 8.1
-carries the bits continuously across the whole Value Field and pads only at
-its end, so a row boundary is NOT a byte boundary (100 columns is 1250 bytes
-for a 100-row frame, not 1300). PS3.5 8.1 fixes the bit order inside a byte:
-the FIRST pixel is the LEAST significant bit, which is `bitorder="little"` -
-the default packs MSB-first and would reverse every byte. clinfer copies the
-bytes into Pixel Data without touching them, so this packing is the only
-place the order is decided.
+The mask file is one byte per pixel, value 0 or 1 - NOT bit-packed. clinfer
+owns the PS3.5 8.1 packing: the bit order inside a byte, the run across row
+ends and the end-of-field padding are decided once, by the side that also
+writes the DICOM object, so a producer no longer carries a second copy of
+that rule.
 
 Run by hand from the work directory, which is also how clinfer runs it:
 
@@ -73,19 +70,19 @@ def process_batch(workdir):
             frame["height"], frame["width"]
         )
 
-        # One mask, one bit per pixel, packed continuously: PS3.5 8.1 places
-        # the padding at the end of the Value Field, not at the end of a row.
+        # One mask, one UNPACKED byte per pixel, value 0 or 1. clinfer packs
+        # the plane into the PS3.5 8.1 bit stream, so this producer writes
+        # rows*cols bytes and nothing else.
         mask = (image > threshold).astype(np.uint8)
-        packed = np.packbits(mask.ravel(), bitorder="little")
 
         # The mask is a new file, never the frame itself: a derived object
         # may not overwrite the input the run was given.
         name = f"mask-{index:04d}.raw"
-        (workdir / name).write_bytes(packed.tobytes())
+        (workdir / name).write_bytes(mask.tobytes())
         files.append({"file": name, "frame": index + 1})
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "SEG-threshold.py",
             "script_version": "1.0.0",
@@ -121,3 +118,4 @@ if __name__ == "__main__":
         print(f"usage: {sys.argv[0]} <workdir>", file=sys.stderr)
         raise SystemExit(2)
     main(sys.argv[1])
+

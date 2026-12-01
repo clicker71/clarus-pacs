@@ -154,18 +154,19 @@ def predict(model, image):
     return mask
 
 
-def pack_masks(segments, frame):
-    """One packed bit plane per segment, in row-major mask order."""
-    import numpy as np
+def mask_planes(segments):
+    """One UNPACKED 0/1 plane per segment, in row-major mask order.
 
-    packed = []
+    clinfer owns the PS3.5 8.1 bit packing, so this producer writes one byte
+    per pixel per segment and nothing else: the bit order inside a byte, the
+    run across row ends and the end-of-field padding are decided once, by the
+    side that also writes the DICOM object.
+    """
+    planes = []
     for number in range(1, len(CLASSES) + 1):
         plane = (segments == number).astype(np.uint8)
-        # Flattened: PS3.5 8.1 carries the bits straight across the row ends
-        # and pads once at the end of the Value Field, so a per-row pad would
-        # shorten nothing and shift every later row by Columns % 8 bits.
-        packed.append(np.packbits(plane.ravel(), bitorder="little").tobytes())
-    return packed
+        planes.append(plane.tobytes())
+    return planes
 
 
 def process_batch(workdir):
@@ -175,11 +176,11 @@ def process_batch(workdir):
     manifest = json.loads((workdir / "manifest.json").read_text())
     model = load_model()
 
-    # The ABI packs ONE bit plane per segment into a single mask file per
-    # frame, so each frame's file holds the segment planes one after the
-    # other: the first plane is segment 1, the second segment 2, and so on.
-    # clinfer then emits ONE FRAME PER SEGMENT (PS3.3 C.8.20.3.1), naming
-    # each frame's segment in its per-frame functional group.
+    # One mask file per frame holds the segment planes one after the other:
+    # the first plane is segment 1, the second segment 2, and so on, each
+    # UNPACKED (one byte per pixel). clinfer then emits ONE FRAME PER SEGMENT
+    # (PS3.3 C.8.20.3.1), naming each frame's segment in its per-frame
+    # functional group.
     files = []
     for index, frame in enumerate(manifest["frames"]):
         raw = (workdir / "frames" / frame["file"]).read_bytes()
@@ -195,14 +196,14 @@ def process_batch(workdir):
         )
 
         segments = predict(model, image)
-        planes = pack_masks(segments, frame)
+        planes = mask_planes(segments)
 
         name = f"seg-{index:04d}.raw"
         (workdir / name).write_bytes(b"".join(planes))
         files.append({"file": name, "frame": index + 1})
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "SEG-DX-chest.py",
             "script_version": "0.2.0-demo",

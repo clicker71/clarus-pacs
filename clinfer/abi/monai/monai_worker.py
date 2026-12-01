@@ -42,14 +42,11 @@ slices must also lie ON the line fitted through the stack - a sideways-shifted
 slice keeps its projection onto the normal, so projecting alone would place it
 on a line it is not on and the affine would drop the offset.
 
-Masks are bit-packed LSB-first over the WHOLE frame (PS3.5 8.1): the first
-pixel is the least significant bit, which is `numpy.packbits(...,
-bitorder="little")` on the flattened mask. A mask file is padded to a whole
-number of bytes because it is read a byte at a time, but those pad bits are
-not pixels: clinfer takes only the `rows * cols` significant bits of each
-frame and repacks them into one continuous Pixel Data stream, padding ONCE
-to an even byte count (PS3.5 8.1, 8.1.1). Do not assume the file's bytes
-appear verbatim in the segmentation.
+Masks are UNPACKED: one byte per pixel, value 0 or 1, written as a plane per
+z rank. clinfer owns the PS3.5 8.1 packing - the bit order inside a byte,
+the run across row ends and the end-of-field padding - so the producer writes
+`rows * cols` bytes per frame and nothing else. Do not assume the file's
+bytes appear verbatim in the segmentation.
 
 Start the daemon (once, by the operator, outside any timed run):
 
@@ -300,366 +297,120 @@ class TaskError(Exception):
     """A failed task: the message is what the client relays to stderr."""
 
 
-# ---------------------------------------------------------------------------
-# Geometry
-# ---------------------------------------------------------------------------
+# One run's handoff: read the volume Rust assembled and put the mask back.
+#
+# The producer used to carry the whole of the DICOM geometry - the direction
+# cosines, the slice normal, the uniform-step test, the Modality LUT and the
+# LPS-to-RAS flip were all implemented here, in Python, beside an identical
+# implementation in Rust. Two implementations of one rule is the defect this
+# seam removes, so the file now reads exactly two things and the standard
+# lives in one place.
+#
+# What arrives: `volume.raw` is f32 little-endian samples on the SOURCE grid,
+# z-major, and `volume.json` carries the shape, the affine and - the part the
+# producer needs to do its own job - the source frame index at each z rank.
+# What leaves: one UNPACKED byte per pixel, 0 or 1. The packing into PS3.5 8.1
+# bit planes is clinfer's, not this file's.
+
+# The handoff pair, beside the manifest Rust wrote.
+VOLUME_RAW = "volume.raw"
+VOLUME_JSON = "volume.json"
+
+# The only grid this producer handles. clinfer assembles the volume on the
+# SOURCE grid because every spatial preprocessing transform a bundle applies is
+# invertible and the bundle's own inverse pass returns the mask here. A
+# producer handed a resampled grid would have to undo that resampling itself,
+# which is the work the handoff exists to remove - so an unknown grid is
+# refused rather than guessed at.
+GRID_SOURCE = "source"
 
 
-def numbers(value, count, index, key):
+def read_handoff(workdir, numpy):
+    """Read `volume.json` and `volume.raw` into `(volume, affine, frames)`.
+
+    `frames[k]` is the SOURCE frame index the z rank `k` belongs to. The mask
+    is indexed by z RANK and the manifest by SOURCE frame, and this is the one
+    mapping between them - the producer no longer sorts anything, so it can no
+    longer disagree with Rust about the order.
+    """
+    path = workdir / VOLUME_JSON
     try:
-        parsed = [float(component) for component in value]
-    except (TypeError, ValueError):
-        raise TaskError(f"frame {index}: {key} is not a list of numbers") from None
-    if len(parsed) != count:
-        raise TaskError(f"frame {index}: {key} has {len(parsed)} values, expected {count}")
-    if any(component != component or component in (float("inf"), float("-inf")) for component in parsed):
-        raise TaskError(f"frame {index}: {key} carries a value that is not finite")
-    return parsed
+        # utf-8 / newline: clinfer writes `\\n` on every platform, and the
+        # file is a document rather than a byte range.
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise TaskError(f"{path} cannot be read: {error}") from None
+    except ValueError as error:
+        raise TaskError(f"{path} is not JSON: {error}") from None
+    if not isinstance(document, dict):
+        raise TaskError(f"{path} is not a JSON object")
 
-
-def frame_geometry(frame, index):
-    """Return `(pixel_spacing, position, orientation)` for one manifest frame.
-
-    Every key is required here although the manifest makes them optional:
-    that is the difference between the document (which reports what the
-    source declared) and a volume builder (which cannot work without it).
-    """
-    missing = [
-        key for key in ("pixel_spacing", "position", "orientation") if frame.get(key) is None
-    ]
-    if missing:
+    grid = document.get("grid")
+    if grid != GRID_SOURCE:
         raise TaskError(
-            f"frame {index} carries no {', '.join(missing)}; a volume cannot be built "
-            "without the Image Plane attributes the source declared, and substituting "
-            "a default would produce a mask nobody can place"
-        )
-    return (
-        numbers(frame["pixel_spacing"], 2, index, "pixel_spacing"),
-        numbers(frame["position"], 3, index, "position"),
-        numbers(frame["orientation"], 6, index, "orientation"),
-    )
-
-
-def same_orientation(first, second):
-    """Whether two direction-cosine sextets describe the same plane.
-
-    Compared with a tolerance rather than exactly: the six values are DS
-    decimals from the source, and re-serialisation can move the last digit
-    without meaning anything. 1e-4 is an order below the smallest cosine
-    difference that moves a voxel in a clinical volume.
-    """
-    return all(abs(a - b) <= 1e-4 for a, b in zip(first, second))
-
-
-# Largest distance, in millimetres, a slice centre may sit from the line fitted
-# through the stack. 1e-4 mm is a tenth of a micrometre: two orders below the
-# thickness of a single CT voxel (0.05 mm at the finest clinical pitch) and well
-# above the rounding of a DS-coded position (a 6-significant-digit DS in a
-# whole-body coordinate resolves to ~0.001 mm only when the default Template
-# TID is used, so this stays an order finer than the source's own precision).
-ORIENTATION_TOLERANCE_MM = 1e-4
-
-
-def normal(orientation):
-    """The slice normal (PS3.3 C.7.6.2.1-1): the cross product of the row and
-    column direction cosines."""
-    row = orientation[0:3]
-    column = orientation[3:6]
-    return [
-        row[1] * column[2] - row[2] * column[1],
-        row[2] * column[0] - row[0] * column[2],
-        row[0] * column[1] - row[1] * column[0],
-    ]
-
-
-def unit(vector):
-    """`vector` at length one.
-
-    The cross product of two unit direction cosines is a unit vector only when
-    they are perpendicular AND exact. A source that rounds the cosines to six
-    decimals leaves a normal a few parts in a million off unit length, which is
-    invisible when projecting a position but not when measuring a residual
-    against 1e-4 mm: an unnormalised axis scales the along-axis subtraction.
-    """
-    length = sum(component * component for component in vector) ** 0.5
-    if length == 0.0:
-        raise TaskError("the direction cosines are degenerate; the stack has no normal")
-    return [component / length for component in vector]
-
-
-# How far a direction cosine may stray from unit length or perpendicularity
-# before the pair is not an orientation. PS3.3 C.7.6.2.1.1 defines the Image
-# Orientation Patient values as "the direction cosines of the first row and
-# the first column", and a direction cosine is by definition a component of a
-# UNIT vector. 1e-4 is the same bound the orientation comparison uses: it
-# covers DS rounding to six decimals (an error of ~5e-7 per component, so
-# ~1e-6 on a length) with two orders to spare, and it is far below the 0.5
-# of a genuinely sheared pair.
-ORTHOGONALITY_TOLERANCE = 1e-4
-
-
-def check_orientation(orientation, where):
-    """Refuse direction cosines that are not two unit, perpendicular vectors.
-
-    PS3.3 C.7.6.2.1.1: (0020,0037) carries "the direction cosines of the first
-    row and the first column". A direction cosine is a component of a unit
-    vector, and the row and column are orthogonal because they are in-plane
-    axes of one image. A pair that violates either property is not an
-    orientation - [1,0,0, 0.5,1,0] shears the affine, placing voxels where no
-    pixel was acquired, and the shear is invisible in the residual check
-    because a sheared basis still projects cleanly onto its own cross product.
-
-    The check is on the COSINES, before the cross product: `normal()` would
-    happily return a direction for the sheared pair, and normalising it hides
-    the very defect (a normal is always unit after normalisation).
-    """
-    row = orientation[0:3]
-    column = orientation[3:6]
-    row_length = sum(component * component for component in row) ** 0.5
-    column_length = sum(component * component for component in column) ** 0.5
-    if abs(row_length - 1.0) > ORTHOGONALITY_TOLERANCE:
-        raise TaskError(
-            f"{where}: the row direction cosines {row} are not a unit vector "
-            f"(length {row_length:.6f}, expected 1.0). PS3.3 C.7.6.2.1.1 defines "
-            "them as direction cosines, so a non-unit pair is not an orientation"
-        )
-    if abs(column_length - 1.0) > ORTHOGONALITY_TOLERANCE:
-        raise TaskError(
-            f"{where}: the column direction cosines {column} are not a unit vector "
-            f"(length {column_length:.6f}, expected 1.0). PS3.3 C.7.6.2.1.1 defines "
-            "them as direction cosines, so a non-unit pair is not an orientation"
-        )
-    dot = sum(a * b for a, b in zip(row, column))
-    if abs(dot) > ORTHOGONALITY_TOLERANCE:
-        raise TaskError(
-            f"{where}: the row and column direction cosines are not perpendicular "
-            f"(dot product {dot:.6f}). A sheared pair is not an image plane, and "
-            "building the affine from it would place voxels where no pixel was "
-            "acquired"
+            f"{path} declares grid {grid!r}; this producer segments the SOURCE "
+            "grid only, and a volume on any other grid is one it would have to "
+            "resample before returning a mask that fits"
         )
 
-
-def check_pixel_spacing(spacing, where):
-    """Refuse a spacing that collapses an axis.
-
-    PS3.3 C.7.6.3.1.1 makes Pixel Spacing Type 1 with positive values: a zero
-    row or column spacing scales that axis to nothing, and every voxel in it
-    maps to the same point. Zero is valid only for a SINGLETON dimension, and
-    a volume this builder accepts is never one - the whole stack needs the
-    in-plane extent, and `rows * columns` samples imply both gaps are real.
-    """
-    for axis, value in zip(("row", "column"), spacing):
-        if value <= 0.0:
-            raise TaskError(
-                f"{where}: pixel_spacing {spacing} has a non-positive {axis} gap. "
-                "Zero is only valid for a singleton dimension, and a volume's "
-                "in-plane axes both span more than one sample"
-            )
-
-
-def plan_volume(frames):
-    """Order the frames along the slice normal.
-
-    Returns `(ordered, spacing_z, axis)`, where `ordered` is
-    `[(manifest_index, file, position, orientation, pixel_spacing), ...]`
-    ascending along the normal, `spacing_z` is the measured slice step and
-    `axis` is the ONE reference normal both were measured against. The manifest's frame order is series order and
-    then instance order (abi/README.md 3), which is not z order, so the sort
-    happens here - and the manifest index travels WITH each slice, because the
-    mask that comes back is indexed by z rank while `seg.files[].frame` names
-    the SOURCE frame.
-
-    The z direction follows from where the sorted positions landed: nothing
-    is assumed about acquisition direction, and the affine's slice column
-    carries the normal as the slice order proves it to be.
-    """
-    if len(frames) < 2:
-        raise TaskError("the study has one frame; a segmentation model needs a volume")
-    planned = []
-    reference = None
-    reference_axis = None
-    for index, frame in enumerate(frames, start=1):
-        spacing, position, orientation = frame_geometry(frame, index)
-        check_pixel_spacing(spacing, f"frame {index}")
-        check_orientation(orientation, f"frame {index}")
-        if reference is None:
-            reference = (spacing, orientation)
-            # ONE axis for the whole stack. `same_orientation` admits
-            # cosines that differ by up to its tolerance, and projecting each
-            # position onto its OWN frame's normal makes those differences
-            # accumulate along the series: a stack that rotates by 4e-5 rad
-            # per slice measures 1.04 mm instead of 1.0, and both the
-            # spacing and the affine would be built from the drift. This is
-            # deliberately the same axis the residual check and the affine
-            # use below, so the step is the step the affine places.
-            reference_axis = unit(normal(orientation))
-        else:
-            reference_spacing, reference_orientation = reference
-            if not same_orientation(reference_orientation, orientation):
-                raise TaskError(
-                    f"frame {index} has a different orientation from frame 1; frames with "
-                    "different direction cosines are not one volume (gantry tilt or a second "
-                    "series), and concatenating them would place voxels at wrong positions"
-                )
-            if abs(spacing[0] - reference_spacing[0]) > 1e-6 or abs(spacing[1] - reference_spacing[1]) > 1e-6:
-                raise TaskError(
-                    f"frame {index} has pixel_spacing {spacing}, frame 1 has {reference_spacing}; "
-                    "one volume has one in-plane spacing"
-                )
-        along = sum(a * p for a, p in zip(reference_axis, position))
-        planned.append((along, index, frame["file"], position, orientation, spacing))
-    planned.sort(key=lambda entry: entry[0])
-    steps = [b[0] - a[0] for a, b in zip(planned, planned[1:])]
-    spacing_z = sum(steps) / len(steps)
-    if spacing_z <= 1e-9:
-        raise TaskError(
-            "the slices do not advance along the volume normal (every position "
-            "projects to the same point); one task covers one series, and a stack "
-            "whose slices overlap along the normal is not one"
-        )
-    # Two series interleaved along z produce a stack whose steps alternate
-    # between two very different values: the uniformity check below catches it
-    # as non-uniform, and this message says WHY. A series that shares a
-    # position with another is the degenerate case above, so the two checks
-    # together cover "this is not one volume" without needing a series UID the
-    # manifest does not carry.
-    if len(planned) > 2:
-        repeats = sum(1 for step in steps if step <= 1e-9)
-        if repeats:
-            raise TaskError(
-                f"{repeats} pair(s) of frames sit at the same position along the "
-                "volume normal; two series interleaved in one task cannot be "
-                "separated by geometry alone, so they are refused rather than "
-                "meshed as one stack"
-            )
-    # Non-uniform spacing is refused because resampling a stack whose steps
-    # differ would invent slices: the bundle expects a regular grid, and a
-    # mask built on a made-up grid cannot be laid back over the source.
-    #
-    # The bound has TWO parts, because a uniform stack can still differ from
-    # its own mean. Positions are DS decimals: a 0.3125 mm acquisition written
-    # to three decimals is z = 0, 0.313, 0.625, 0.938, 1.25, whose steps are
-    # 0.313 and 0.312 against a mean of 0.3125 - a relative deviation of
-    # 1.6e-3 that is rounding, not non-uniformity. Half a unit in the last
-    # written decimal is the most DS rounding can cost, so that absolute
-    # allowance is compared in ADDITION to the relative one; a stack whose
-    # steps genuinely differ (1, 1, 7, 1 mm against a mean of 2.5) misses
-    # both by two orders of magnitude.
-    source_rounding_mm = 1e-3
-    if any(
-        abs(step - spacing_z) > max(1e-3 * spacing_z, source_rounding_mm)
-        for step in steps
+    shape = document.get("shape")
+    if (
+        not isinstance(shape, list)
+        or len(shape) != 3
+        or not all(isinstance(axis, int) and axis > 0 for axis in shape)
     ):
+        raise TaskError(f"{path} carries no usable shape, found {shape!r}")
+    z, rows, columns = shape
+
+    frames = document.get("frames")
+    if not isinstance(frames, list) or len(frames) != z:
         raise TaskError(
-            f"the slice spacing is not uniform ({min(steps):.4f}..{max(steps):.4f} mm); "
-            "a resampled grid would move every voxel off its own slice"
+            f"{path} declares {z} z ranks but {len(frames) if isinstance(frames, list) else 'no'} "
+            "source frames; one frame per rank is what attaches a mask to its image"
         )
-    # Sorting by the projection onto the normal says nothing about where a slice
-    # sits SIDEWAYS. A stack shifted in x or y keeps every projection and loses
-    # the shift, which the affine then drops - so the slice would be placed on
-    # a line it is not on. Each position must therefore lie on the fitted line:
-    # first slice plus k steps along the normal, within the same tolerance the
-    # geometry checks use.
-    #
-    # The residual is the PERPENDICULAR part of the offset, not a max over all
-    # three components: the along-axis part is the slice's own rank times the
-    # step, and a source that rounded z to three decimals makes it differ from
-    # the fitted step by up to half a micron while the slice still sits exactly
-    # on the line. Measuring the components would report that rounding as a
-    # sideways shift. The step-uniformity check above is the axial gate.
-    axis = reference_axis
-    origin = planned[0][3]
-    for rank, entry in enumerate(planned):
-        _, index, _, position, _, _ = entry
-        expected = [origin[c] + rank * spacing_z * axis[c] for c in range(3)]
-        offset = [position[c] - expected[c] for c in range(3)]
-        # Remove the along-axis part, then measure what is left.
-        along = sum(o * a for o, a in zip(offset, axis))
-        perpendicular = [offset[c] - along * axis[c] for c in range(3)]
-        residual = max(abs(component) for component in perpendicular)
-        if residual > ORIENTATION_TOLERANCE_MM:
-            raise TaskError(
-                f"frame {index} sits {residual:.3f} mm off the volume normal (position "
-                f"{position}, expected {['%.3f' % v for v in expected]}); slices displaced "
-                "sideways are not one stack, and placing them on the line would move "
-                "voxels the source did not move"
-            )
-    ordered = [
-        (index, file, position, orientation, spacing)
-        for _, index, file, position, orientation, spacing in planned
-    ]
-    return ordered, spacing_z, axis
+    if not all(isinstance(index, int) and index > 0 for index in frames):
+        raise TaskError(f"{path} carries a frame index that is not a frame number")
+
+    values = document.get("affine_ras")
+    if not isinstance(values, list) or len(values) != 16:
+        raise TaskError(
+            f"{path} carries {len(values) if isinstance(values, list) else 'no'} affine "
+            "components; a 4x4 has sixteen"
+        )
+    affine = numpy.asarray([float(value) for value in values], dtype=numpy.float64).reshape(4, 4)
+
+    raw_path = workdir / VOLUME_RAW
+    try:
+        raw = raw_path.read_bytes()
+    except OSError as error:
+        raise TaskError(f"{raw_path} cannot be read: {error}") from None
+    expected = z * rows * columns * 4
+    if len(raw) != expected:
+        raise TaskError(
+            f"{raw_path} is {len(raw)} bytes, {shape} of float32 is {expected}; the "
+            "volume was written for a different run"
+        )
+    # little-endian is the format's own statement, not the host's: a producer
+    # on a big-endian machine must read the file the same way it was written.
+    volume = numpy.frombuffer(raw, dtype="<f4").reshape(z, rows, columns)
+    return volume, affine, frames
 
 
-def volume_affine(position, orientation, spacing, spacing_z, axis=None):
-    """The 4x4 affine of the sorted stack, in RAS space.
+def write_masks(workdir, mask, frames):
+    """Write one UNPACKED plane file per z rank, named for its SOURCE frame.
 
-    The columns follow the ARRAY's own axes, which is what an affine maps:
-    `build_volume` returns `(z, rows, columns)`, so column 0 is the slice
-    normal at the measured slice step, column 1 is the COLUMN direction cosine
-    at `spacing[0]` (the row index advancing), and column 2 is the ROW
-    direction cosine at `spacing[1]` (the column index advancing). Putting the
-    slice normal anywhere but column 0 moves a point in-plane for every slice
-    step, which is a volume sheared one way per slice.
+    One byte per pixel, value 0 or 1 - NOT bit-packed. clinfer owns the
+    packing (PS3.5 8.1), so the bit order, the run across row ends and the
+    end-of-field padding are decided once, by the side that also writes the
+    DICOM object.
 
-    Column 3 is the first sorted slice's position, row 3 is 0 0 0 1.
-
-    The result is in RAS (right-anterior-superior), the space MONAI's
-    MetaTensor defaults to, NOT the DICOM LPS the manifest carries: the
-    geometry above is built from (0020,0032)/(0020,0037) verbatim and then
-    converted by [`to_ras_affine`], which is what MONAI's own DICOM readers do
-    (`affine_lps_to_ras=True`). The ARRAY is not reordered by that conversion -
-    it negates the x and y rows of the affine, never touches the data.
+    The file name is the SOURCE frame index from `volume.json["frames"]`, not
+    the z rank: a mask for rank k describes the image `frames[k]`, and naming
+    it k attached every mask to the wrong image whenever the manifest order was
+    not already z order.
     """
-    row = orientation[0:3]
-    column = orientation[3:6]
-    # The slice axis is the caller's, when it has one: `plan_volume` measures
-    # the z step against ONE reference normal, and the affine has to place the
-    # slices along that same axis or the step it was measured at is not the
-    # step the grid uses.
-    if axis is None:
-        axis = normal(orientation)
-    lps = [
-        [axis[0] * spacing_z, column[0] * spacing[0], row[0] * spacing[1], position[0]],
-        [axis[1] * spacing_z, column[1] * spacing[0], row[1] * spacing[1], position[1]],
-        [axis[2] * spacing_z, column[2] * spacing[0], row[2] * spacing[1], position[2]],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-    return to_ras_affine(lps)
-
-
-def to_ras_affine(affine):
-    """Convert an LPS affine to RAS: `diag(-1,-1,1,1) @ affine`.
-
-    This is MONAI's `orientation_ras_lps` recipe (`monai/data/utils.py`), which
-    its ITKReader and PydicomReader apply by default (`affine_lps_to_ras=True`)
-    so a reader path and a path reading a MetaTensor agree. The operation
-    negates the two COORDINATE rows that carry x and y - never the array axes -
-    and it is valid for any stack orientation (axial, sagittal, coronal,
-    oblique), because a row of the affine is a point's coordinate, not a
-    slice's position in the array.
-
-    Involutive: the same call converts RAS back to LPS, which is why
-    [`from_ras_affine`] exists as a named partner rather than a second formula.
-    """
-    return [[-affine[r][c] if r < 2 else affine[r][c] for c in range(4)] for r in range(4)]
-
-
-def from_ras_affine(affine):
-    """Convert an affine from RAS back to DICOM LPS.
-
-    The inverse of [`to_ras_affine`], and the same arithmetic: the conversion
-    is its own inverse, so a producer that maps a RAS output back onto the
-    source grid lands in the LPS the manifest and the SEG writer speak.
-
-    Nothing on the mask path needs it today - a mask is per frame on the
-    source grid and clinfer re-attaches the source's own LPS geometry - but the
-    boundary contract has to be symmetric, and a real bundle adapter has to
-    have the documented way back.
-    """
-    return to_ras_affine(affine)
-
-
+    for rank, index in enumerate(frames):
+        (workdir / f"mask-{index - 1:04d}.raw").write_bytes(mask[rank].tobytes())
 # ---------------------------------------------------------------------------
 # Task execution
 # ---------------------------------------------------------------------------
@@ -684,129 +435,6 @@ def read_manifest(workdir):
     if not isinstance(frames, list) or not frames:
         raise TaskError(f"{path} carries no frames")
     return manifest
-
-
-def modality_lut(frame, name):
-    """The linear Modality LUT a frame declares, as `(slope, intercept)` or None.
-
-    PS3.3 C.11.1 defines the stage as `output = m*SV + b`, with Rescale Slope
-    (0028,1053) as `m` and Rescale Intercept (0028,1052) as `b`. An instance
-    that declares neither is the IDENTITY transformation, not a slope of 1
-    with an intercept of -1024: inventing that pair would shift an MR whose
-    samples are already meaningful.
-
-    The sequence form is refused rather than approximated. C.11.1 makes the
-    two forms exclusive and the sequence is an arbitrary table with no slope
-    to substitute, so treating it as the identity would hand the bundle
-    stored samples under the name of modality units.
-    """
-    if frame.get("modality_lut_sequence"):
-        raise TaskError(
-            f"{name} carries a Modality LUT Sequence; this producer applies only the "
-            "linear rescale and will not treat stored samples as modality units"
-        )
-    slope = frame.get("rescale_slope")
-    intercept = frame.get("rescale_intercept")
-    if slope is None and intercept is None:
-        # BOTH absent is the identity transformation (C.11 C.11-1 note).
-        return None
-    if slope is None or intercept is None:
-        # Half a pair is a truncated source, not an identity: Table C.11-1b
-        # makes Rescale Slope 1C "Required if Rescale Intercept is present",
-        # and an intercept with no slope cannot be applied either. Falling
-        # back to the identity would hand the bundle stored samples while the
-        # manifest says a LUT exists - the confusion the keys exist to avoid.
-        missing = "rescale_slope" if slope is None else "rescale_intercept"
-        raise TaskError(
-            f"{name} declares only half of its Modality LUT ({missing} is absent); "
-            "the linear form needs both Rescale Slope and Rescale Intercept, and "
-            "treating it as the identity would pass stored samples off as modality units"
-        )
-    return float(slope), float(intercept)
-
-
-def build_volume(workdir, manifest, numpy):
-    """Stack the ordered frames into a `(z, rows, columns)` array and an affine.
-
-    The stack is built from the raw bytes rather than from a NIfTI written to
-    disk: the work directory is clinfer's, the frames are the only input, and
-    a written intermediate would be one more artefact to clean up and one
-    more place a stale file could be read from.
-    """
-    ordered, spacing_z, axis = plan_volume(manifest["frames"])
-    declared = {frame["file"]: frame for frame in manifest["frames"]}
-    planes = []
-    extent = None
-    for _manifest_index, name, _, _, _ in ordered:
-        frame = declared[name]
-        raw = (workdir / "frames" / name).read_bytes()
-        bits = int(frame["bits"])
-        if bits not in (8, 16):
-            raise TaskError(f"{name} declares {bits} bits; this producer reads 8 and 16")
-        rows = int(frame["height"])
-        columns = int(frame["width"])
-        if extent is None:
-            extent = (rows, columns)
-        elif (rows, columns) != extent:
-            raise TaskError(f"{name} is {columns}x{rows}, frame 1 is {extent[1]}x{extent[0]}")
-        expected = rows * columns * (bits // 8)
-        if len(raw) != expected:
-            raise TaskError(
-                f"{name} is {len(raw)} bytes, the manifest declares {expected}; the work "
-                "directory was modified after clinfer built it"
-            )
-        # Only the sample DECODING happens here: the bundle resamples the
-        # volume to a spacing of its own, but the values are its input. A
-        # signed source read as unsigned is an inverted-contrast volume,
-        # which is what the manifest's `signed` key exists to prevent - and it
-        # applies at 8 bits too (PS3.3 C.7.6.3.1.2: Pixel Representation 1 is
-        # two's complement, at 8 bits as much as at 16).
-        if frame.get("signed"):
-            dtype = numpy.int8 if bits == 8 else numpy.int16
-        else:
-            dtype = numpy.uint8 if bits == 8 else numpy.uint16
-        plane = numpy.frombuffer(raw, dtype=dtype).reshape(rows, columns)
-        # The rescale is applied AFTER decoding, in float32, because the
-        # output of the Modality LUT stage is REAL: a CT whose samples are
-        # unsigned 0..4095 becomes -1024..3071 HU, and fitting that back into
-        # the stored integer range would clip every value below zero - the
-        # air a segmentation model is asked to find.
-        lut = modality_lut(frame, name)
-        if lut is not None:
-            slope, intercept = lut
-            plane = (slope * plane.astype(numpy.float32)) + numpy.float32(intercept)
-        planes.append(plane)
-    first_index, first_file, first_position, first_orientation, first_spacing = ordered[0]
-    del first_file, first_index
-    affine = volume_affine(first_position, first_orientation, first_spacing, spacing_z, axis)
-    # The manifest indices in z order, so `run_task` does not sort a second
-    # time. The mask array is indexed by z RANK and the manifest by SOURCE
-    # frame; one list is the mapping between them.
-    ordered_indices = [index for index, _file, _position, _orientation, _spacing in ordered]
-    return numpy.stack(planes, axis=0), affine, ordered_indices
-
-
-
-def pack_mask(mask, numpy):
-    """Bit-pack a 2-D mask the way PS3.5 8.1 expects.
-
-    One bit per pixel over the WHOLE frame: rows run into each other inside a
-    byte, and the only padding is at the end of the Value Field. PS3.5 8.1
-    says the individual frames of a multi-frame image "are not padded" and
-    that padding bits (if any) go "to the end of the Value Field", so a
-    row-aligned reading is a different, non-conformant image as soon as the
-    column count is not a multiple of 8: a 100-column frame is 1250 bytes,
-    while 100 columns padded per row is 1300 and shifts every later frame by
-    50 bytes. That is why the array is flattened before packing.
-
-    The bit order is LSB-first: the FIRST pixel is the least significant bit
-    of its byte, which is `bitorder="little"`. numpy's default packs
-    MSB-first and reverses every byte of the frame; a viewer that decodes
-    LSB-first (PS3.3 C.7.6.3.1.3, Composite Pixel Code) then draws it
-    mirrored inside each byte.
-    """
-    flat = (mask > 0).astype(numpy.uint8).ravel()
-    return numpy.packbits(flat, bitorder="little").tobytes()
 
 
 def write_result(workdir, result):
@@ -834,16 +462,19 @@ def write_result(workdir, result):
 def result_document(frame_indices):
     """The `seg` block, schema-exact (clinfer/src/abi/schema.rs).
 
-    `protocol.version` is 1: version 2 belongs to the MANIFEST, whose
-    `parameters` shape changed, and a result that copied it is refused with
-    both versions named.
+    `protocol.version` is 2: the MANIFEST's version 2 is a different axis (the
+    `parameters` shape), and the two are kept apart so a reader is never told
+    "version 2" about something it did not change. Here version 2 is the MASK
+    ENCODING - one unpacked byte per pixel rather than a bit-packed plane - and
+    clinfer refuses a version-1 producer instead of reading its masks at a
+    quarter of their real size.
 
     There is no SOP UID and no `modality`/`series_description` key: clinfer
     maps `seg.files[].frame` onto the manifest's own frames and writes the
     object, so the producer supplies masks and labels only.
     """
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": producer_identity(),
         "seg": {
             "segments": [SPLEEN_SEGMENT],
@@ -867,8 +498,8 @@ def segmenter():
     stub beside this file, which returns a region of the volume's own shape
     and needs neither torch nor weights. A site points it at its own module
     (`python monai_worker.py` with `SEGMENTER_MODULE=my_bundle_adapter`), or
-    edits this function and drops the stub: the daemon's own half - frame
-    ordering, the affine, mask packing, the result document - is identical
+    edits this function and drops the stub: the daemon's own half - reading
+    the handoff, writing the 0/1 planes, the result document - is identical
     either way, and that is what the fixture and the roundtrip gate cover.
 
     The stub is a SYNTHETIC demo model, not a production segmenter: it paints
@@ -931,7 +562,7 @@ def reject_mask_shape(mask, source_shape, frame_count):
     the volume to a spacing of its own, so its output is on ITS grid; a mask
     that is still on that grid names a frame it no longer covers, and writing
     it would lay a resampled image over the source. The comparison is on the
-    DECLARED source volume, which `build_volume` already checked against the
+    DECLARED source volume, which clinfer assembled and checked against the
     manifest, so the mismatch this catches is the bundle's, not the work
     directory's.
     """
@@ -957,11 +588,11 @@ def run_task(workdir, checkpoint):
     import numpy  # noqa: PLC0415 - site artifact; the daemon's dependency, not the client's
 
     manifest = read_manifest(workdir)
-    # ONE sort, one mapping. `build_volume` returns the ordered manifest
-    # indices it stacked by z rank, and the mask writer reuses them: sorting
-    # twice risked the two agreeing only by luck, and the mapping is exactly
-    # what attaches each mask to its source frame.
-    volume, affine, ordered_indices = build_volume(workdir, manifest, numpy)
+    # The volume arrives assembled: rescaled, ordered and placed. This
+    # producer no longer reads the source frames at all, so it cannot
+    # disagree with Rust about the slice order, the spacing or the rescale -
+    # there is one implementation of each and it is not this file.
+    volume, affine, source_frames = read_handoff(workdir, numpy)
     checkpoint()
 
     mask = segmenter().segment(volume, affine)
@@ -970,18 +601,20 @@ def run_task(workdir, checkpoint):
     # the inference does not overwrite a previous result.
     checkpoint()
 
+    # The source frame count is the manifest's; the volume's rank count is the
+    # handoff's. They agree by construction, and a mismatch is the bundle's
+    # shape problem or a stale directory's, not something to paper over.
     frames = manifest["frames"]
     reject_mask_shape(mask, volume.shape, len(frames))
-    # The mask array is indexed by z RANK, the manifest by SOURCE frame: the
-    # mask for z-rank k belongs to `ordered_indices[k]`'s manifest frame, and
-    # writing `mask-{k}.raw` with `frame: k` attached every mask to the wrong
-    # image whenever the manifest order was not already z order.
-    for rank, index in enumerate(ordered_indices):
-        (workdir / f"mask-{index - 1:04d}.raw").write_bytes(pack_mask(mask[rank], numpy))
+    write_masks(workdir, mask, source_frames)
     # `result.json` is written LAST and only on the success path: it is the
     # completion marker, and a run that fails before this line leaves the
     # previous document untouched rather than half-overwritten.
-    write_result(workdir, result_document(range(1, len(frames) + 1)))
+    #
+    # The declared frames are the SOURCE indices from the handoff, which is
+    # exactly which files `write_masks` wrote: the schema wants one entry per
+    # source frame, and the rank order is not the manifest order.
+    write_result(workdir, result_document(sorted(source_frames)))
 
 
 # ---------------------------------------------------------------------------

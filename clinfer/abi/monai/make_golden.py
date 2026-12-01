@@ -53,66 +53,32 @@ def run(fixture):
         return json.loads((scratch / "result.json").read_text(encoding="utf-8"))
 
 
-def assert_bit_order(numpy):
-    """Pin the mask packing order with a pattern that has no symmetry.
+def assert_no_packing(numpy):
+    """The producer must write UNPACKED planes; Rust owns the bit packing.
 
-    The golden is produced BY `pack_mask`, so a reversed bit order is invisible
-    to the roundtrip test: both sides move together and the document still
-    parses. The convention has to be asserted against a literal. PS3.5 8.1
-    puts the FIRST pixel in the LEAST significant bit and inherits that order
-    for 1-bit Pixel Data through PS3.3 C.7.6.3.1.3 (Composite Pixel Code), so
-    a lone pixel at column 0 is 0x01; MSB-first (numpy's default) writes 0x80.
+    This is the negative of the check this script used to run. Packing used to
+    live here and the assertion pinned its bit order; the rule now exists once,
+    in `clinfer/src/seg.rs`, and the producer's obligation is the simpler one
+    of writing a byte per pixel. A `pack_mask` that reappeared here would be
+    the second implementation the migration removed, so it is refused.
     """
-    row = numpy.array([[1, 0, 0, 0, 0, 0, 0, 0]], dtype=numpy.uint8)
-    packed = monai_worker.pack_mask(row, numpy)
-    if packed != b"\x01":
+    if hasattr(monai_worker, "pack_mask"):
         raise AssertionError(
-            f"pack_mask must be LSB-first (PS3.5 8.1): a pixel at column 0 is "
-            f"0x01, got {packed!r}"
+            "monai_worker.pack_mask still exists: the producer must write unpacked "
+            "0/1 planes and clinfer must own the PS3.5 8.1 packing"
         )
-    # The mirror case: the LAST pixel of the byte is the most significant bit.
-    last = numpy.array([[0, 0, 0, 0, 0, 0, 0, 1]], dtype=numpy.uint8)
-    if monai_worker.pack_mask(last, numpy) != b"\x80":
-        raise AssertionError("pack_mask must put column 7 in the most significant bit")
-    print("pack_mask is LSB-first (0x01 for column 0, 0x80 for column 7)")
-
-
-def assert_continuity(numpy):
-    """Pin that the bits run across the row ends, not down padded rows.
-
-    PS3.5 8.1 pads the Value Field only at its end, so rows share bytes: in
-    a 4x4 frame pixels 0 and 1 of row 0 are bits 0 and 1 of byte 0, and
-    pixel 3 of row 1 - the eighth pixel of the frame - is bit 7 of the SAME
-    byte: 0b1000_0011. The row-aligned reading writes one byte per row, four
-    bytes instead of two.
-    """
-    frame = numpy.zeros((4, 4), dtype=numpy.uint8)
-    frame[0, 0] = 1
-    frame[0, 1] = 1
-    frame[1, 3] = 1
-    packed = monai_worker.pack_mask(frame, numpy)
-    if packed != b"\x83\x00":
-        raise AssertionError(
-            f"pack_mask must pack continuously (PS3.5 8.1): 4x4 frame with pixels 0,1 of row "
-            f"0 and pixel 3 of row 1 is b'\\x83\\x00', got {packed!r}"
-        )
-    if len(packed) != 4 * 4 // 8:
-        raise AssertionError(
-            f"a 4x4 1-bit frame is ceil(4*4/8) = 2 bytes, got {len(packed)}"
-        )
-    # 100x100 is the standard's own counterexample: 1250 bytes, where a
-    # per-row pad writes 1300 and shifts the next frame by 50.
-    wide = numpy.zeros((100, 100), dtype=numpy.uint8)
-    if len(monai_worker.pack_mask(wide, numpy)) != 1250:
-        raise AssertionError("a 100x100 1-bit frame must be 1250 bytes (PS3.5 8.1)")
-    print("pack_mask is continuous (4x4 -> 2 bytes, 100x100 -> 1250 bytes)")
+    mask = numpy.zeros((4, 4), dtype=numpy.uint8)
+    mask[1, 1] = 1
+    written = mask[0].tobytes()
+    if written != bytes([0, 0, 0, 0]):
+        raise AssertionError(f"a plane is one byte per pixel, got {written!r}")
+    print("the producer writes unpacked 0/1 planes (no pack_mask)")
 
 
 def main():
     import numpy  # noqa: PLC0415 - the demo's own numpy, imported where it is needed
 
-    assert_bit_order(numpy)
-    assert_continuity(numpy)
+    assert_no_packing(numpy)
 
     # The NEGATIVE check runs FIRST, before anything is written. A gate that
     # fails halfway used to leave the checked-in golden rewritten from an

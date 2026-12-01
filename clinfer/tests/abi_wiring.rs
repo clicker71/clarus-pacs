@@ -415,6 +415,23 @@ workdir = pathlib.Path(sys.argv[1])
     )
 }
 
+/// The UNPACKED plane a producer now writes, for a given packed bit pattern.
+///
+/// The producers in these tests used to write the packed bytes themselves and
+/// still must produce the same SEG, so each fixture states the bit pattern it
+/// wants and this expands it to one byte per pixel - oldest bit first, which
+/// is the order `pack_plane` reads back. The assertions on the stored object
+/// are therefore UNCHANGED: they still pin the packed bytes, and they now also
+/// prove the Rust packing reproduces what the producer used to send.
+fn unpacked(packed: &[u8], pixels: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels);
+    for index in 0..pixels {
+        let bit = (packed[index / 8] >> (index % 8)) & 1;
+        out.push(bit);
+    }
+    out
+}
+
 /// The `seg` result body for one segment and one mask per frame.
 fn seg_body(masks: &[(&str, u32)]) -> String {
     let files: Vec<String> = masks
@@ -422,7 +439,7 @@ fn seg_body(masks: &[(&str, u32)]) -> String {
         .map(|(name, frame)| format!(r#"{{"file": "{name}", "frame": {frame}}}"#))
         .collect();
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "SEG-threshold.py"}},
              "seg": {{"segments": [{{"label": "THRESHOLD",
                  "category": {{"code": "M-01000", "scheme": "SRT",
@@ -442,7 +459,7 @@ fn seg_body(masks: &[(&str, u32)]) -> String {
 /// (C.8.20.3.1: a BINARY frame is one bit plane of one segment).
 fn two_segment_body(mask: &str) -> String {
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "SEG-DX-chest.py"}},
              "seg": {{"segments": [
                  {{"label": "RIGHT_LUNG",
@@ -490,7 +507,7 @@ fn rtstruct_body(rois: &[RoiSpec<'_>]) -> String {
         ));
     }
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "contour.py"}},
              "rtstruct": {{"label": "AI LUNG", "name": "AI Structure Set",
                            "rois": [{}]}}}}"#,
@@ -510,7 +527,7 @@ fn boxes_body(entries: &[(&str, u32, f64)]) -> String {
         })
         .collect();
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "boxes.py", "model": "yolo"}},
              "pr": {{"boxes": [{}]}}}}"#,
         boxes.join(",")
@@ -804,7 +821,7 @@ fn contours_body(entries: &[(&str, u32)]) -> String {
         })
         .collect();
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "contours.py"}},
              "pr": {{"contours": [{}]}}}}"#,
         contours.join(",")
@@ -966,7 +983,7 @@ fn the_report_text_is_stored_verbatim() {
     let scratch = Scratch::new("sr");
     let text = "No acute cardiopulmonary process.\nSecond line.";
     let body = format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "report.py"}},
              "sr": {{"text": {text:?}}}}}"#
     );
@@ -1012,7 +1029,7 @@ fn an_empty_report_text_stores_nothing() {
     // study that says nothing.
     let python = require_python!();
     let scratch = Scratch::new("sr-blank");
-    let body = r#"{"protocol": {"name": "clinfer-abi", "version": 1},
+    let body = r#"{"protocol": {"name": "clinfer-abi", "version": 2},
                    "producer": {"script": "report.py"},
                    "sr": {"text": "   "},
                    "pr": {"boxes": [{"label": "A", "x1": 1, "y1": 1, "x2": 2, "y2": 2}]}}"#;
@@ -1219,7 +1236,7 @@ workdir = pathlib.Path(sys.argv[1])
 /// The `stl` result body naming one file.
 fn stl_body(name: &str) -> String {
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "STL-mesh.py"}},
              "stl": {{"file": "{name}"}}}}"#
     )
@@ -1455,9 +1472,11 @@ fn a_segmentation_is_stored_with_its_masks_packed_verbatim() {
     let first = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
     let second = source_instance("1.2.3.4.5.2", &[5, 6, 7, 8]);
     // A 2x2 mask is four bits, one byte: PS3.5 8.1 packs the bits straight
-    // across the row ends and pads only at the end of the Value Field.
-    let mask_one: Vec<u8> = vec![0b1010_1010];
-    let mask_two: Vec<u8> = vec![0b1100_0011];
+    // across the row ends and pads only at the end of the Value Field. The
+    // producer writes the four PIXELS; `unpacked` expands the pattern it used
+    // to send so the stored object below is asserted on the same bytes.
+    let mask_one: Vec<u8> = unpacked(&[0b1010_1010], 4);
+    let mask_two: Vec<u8> = unpacked(&[0b1100_0011], 4);
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1648,8 +1667,8 @@ fn the_readme_three_by_three_example_is_the_stream_the_writer_emits() {
     let second = instance("1.2.3.4.5.2");
     // Row-major, LSB first within each byte: the README's `101 000 011` is
     // bits 0, 2 and 7, so the low byte is 0b1000_0101 and the next is 0x01.
-    let mask_one: Vec<u8> = vec![0b1000_0101, 0b0000_0001];
-    let mask_two: Vec<u8> = vec![0b0000_0111, 0b0000_0000];
+    let mask_one: Vec<u8> = unpacked(&[0b1000_0101, 0b0000_0001], 9);
+    let mask_two: Vec<u8> = unpacked(&[0b0000_0111, 0b0000_0000], 9);
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1722,8 +1741,8 @@ fn a_segmentation_copies_the_sources_spacing_and_plane_positions() {
         b"1.5\\2.5\\3",
         &[5, 6, 7, 8],
     );
-    let mask_one: Vec<u8> = vec![0b1010_1010];
-    let mask_two: Vec<u8> = vec![0b1100_0011];
+    let mask_one: Vec<u8> = unpacked(&[0b1010_1010], 4);
+    let mask_two: Vec<u8> = unpacked(&[0b1100_0011], 4);
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1779,8 +1798,8 @@ fn a_two_segment_mask_carries_both_bit_planes() {
     // A 2x2 frame is four bits, so a plane is ONE byte and a file with two
     // segments is two (PS3.5 8.1: the padding goes at the end of the Value
     // Field, not at the end of every row).
-    let plane_one: Vec<u8> = vec![0b1010_1010];
-    let plane_two: Vec<u8> = vec![0b0000_1111];
+    let plane_one: Vec<u8> = unpacked(&[0b1010_1010], 4);
+    let plane_two: Vec<u8> = unpacked(&[0b0000_1111], 4);
     let mut mask = plane_one.clone();
     mask.extend_from_slice(&plane_two);
     let script = scratch.script(
@@ -1866,8 +1885,8 @@ fn the_declared_frames_decide_which_mask_goes_where() {
     let scratch = Scratch::new("seg-order");
     let first = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
     let second = source_instance("1.2.3.4.5.2", &[5, 6, 7, 8]);
-    let mask_one: Vec<u8> = vec![0xaa];
-    let mask_two: Vec<u8> = vec![0x55];
+    let mask_one: Vec<u8> = unpacked(&[0xaa], 4);
+    let mask_two: Vec<u8> = unpacked(&[0x55], 4);
     // Declared second-then-first, so frame 1 must carry mask-one.
     let script = scratch.script(
         "seg.py",
@@ -1917,6 +1936,9 @@ fn a_mask_of_the_wrong_size_cancels_the_cycle() {
     let scratch = Scratch::new("seg-size");
     let only = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
     // One byte is right for a 2x2 frame; three is not.
+    // One UNPACKED plane is one byte per pixel of a 2x2 frame, so four;
+    // three is wrong. The expected size in the refusal is four, not the one
+    // byte a bit-packed plane would have been.
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1940,10 +1962,13 @@ fn a_mask_of_the_wrong_size_cancels_the_cycle() {
         worker::Processed::Canceled(reason) => {
             assert!(reason.contains("3 bytes"), "{reason}");
             assert!(
-                reason.contains("1 bytes"),
+                reason.contains("4 bytes"),
                 "names the expected size: {reason}"
             );
-            assert!(reason.contains("1-bit mask"), "{reason}");
+            assert!(
+                reason.contains("0/1 mask"),
+                "and the encoding the size is of: {reason}"
+            );
         }
         other => panic!("expected a cancel, got {other:?}"),
     }
@@ -1966,7 +1991,7 @@ fn a_mask_count_that_disagrees_with_the_study_cancels_the_cycle() {
     let script = scratch.script(
         "seg.py",
         &seg_script(
-            &[("mask.raw", vec![0xAA, 0xAA])],
+            &[("mask.raw", unpacked(&[0xAA, 0xAA], 8))],
             &seg_body(&[("mask.raw", 1)]),
         ),
     );
@@ -2054,7 +2079,7 @@ workdir = pathlib.Path(sys.argv[1])
 (workdir / "result.json").write_text({body:?})
 "#,
         body = format!(
-            r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+            r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
                  "producer": {{"script": "DERIVED-upscale.py"}},
                  "derived": {{"files": [{{"file": "0000.raw",
                      "width": {width}, "height": {height}}}]}}}}"#
@@ -2141,7 +2166,7 @@ import pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 (workdir / "0000.raw").write_bytes(bytes(9))
 (workdir / "result.json").write_text(
-    '{"protocol": {"name": "clinfer-abi", "version": 1},'
+    '{"protocol": {"name": "clinfer-abi", "version": 2},'
     ' "producer": {"script": "filter.py"},'
     ' "derived": {"files": [{"file": "0000.raw"}]}}')
 "#,
@@ -2696,7 +2721,7 @@ fn a_structure_set_with_no_rois_is_not_stored() {
     let script = scratch.script(
         "contour.py",
         &result_script(
-            r#"{"protocol": {"name": "clinfer-abi", "version": 1},
+            r#"{"protocol": {"name": "clinfer-abi", "version": 2},
                 "producer": {"script": "contour.py"}}"#,
         ),
     );

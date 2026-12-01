@@ -174,7 +174,7 @@ fn two_segment_identity() -> SegIdentity {
 /// The fixed `result.json` for the parser window: two segments, one mask
 /// file, and the 20.09 `"overlap": "YES"` branch.
 fn seg_result_json() -> String {
-    r#"{"protocol": {"name": "clinfer-abi", "version": 1},
+    r#"{"protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {"script": "threshold_seg_site.py"},
         "seg": {"segments": [
             {"label": "BONE_CORE",

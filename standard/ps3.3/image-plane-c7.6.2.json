@@ -1,0 +1,43 @@
+{
+  "_meta": {
+    "source": "PS3.3 2026e C.7.6.2 'Image Plane Module' (Table C.7-10), C.7.6.2.1.1 'Image Position and Image Orientation' (Equation C.7.6.2.1-1 and its Additional constraints), and PS3.3 10.7.1.1 'Pixel Spacing'. Retrieved from https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.2.html and https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_10.7.html on 2026-11-30 for the 3011 ABI seam migration, before any of the geometry was ported to Rust.",
+    "standardEdition": "PS3.3 2026e",
+    "retrievedAt": "2026-11-30T00:00:00Z",
+    "note": "Recorded because the ABI seam validated image-plane geometry from memory (unit normals, orthogonality, spacing positivity) and the concept review asked for the normative sentences, not a restatement of them. The 2911 round-5 checks were written against this wording.",
+    "scope": "PS3.3 C.7.6.2 (Image Plane Module) and the Pixel Spacing definition at 10.7.1.1. NOT covered here: Slice Thickness (0018,0050) and Spacing Between Slices (0018,0088), which are C.7.6.2 Type 2/2C attributes the volume builder measures from positions instead."
+  },
+  "imagePositionPatient": {
+    "_tag": "(0020,0032)",
+    "_type": "1",
+    "quote": "Image Position (Patient) (0020,0032) specifies the x, y, and z coordinates of the upper left hand corner of the image; it is the center of the first voxel transmitted.",
+    "implication": "The position is the CENTRE of the first transmitted voxel, not its corner. An affine whose translation is this vector maps the voxel INDEX 0 to the voxel centre, which is what a voxel-index-to-patient transform means."
+  },
+  "imageOrientationPatient": {
+    "_tag": "(0020,0037)",
+    "_type": "1",
+    "quote": "Image Orientation (Patient) (0020,0037) specifies the direction cosines of the first row and the first column with respect to the patient. These Attributes shall be provide as a pair. Row value for the x, y, and z axes respectively followed by the Column value for the x, y, and z axes respectively.",
+    "implication": "Six DS values in a fixed order: three for the row direction, then three for the column direction. Reading them in any other grouping swaps the in-plane axes of the affine."
+  },
+  "orthogonalityRule": {
+    "quote": "The row and column direction cosine vectors shall be orthogonal, i.e., their dot product shall be zero.",
+    "implication": "A non-zero dot product is a malformed orientation, not a shear to be carried into the affine. A sheared pair still yields a well-defined cross product, so a reader that only computes the normal cannot detect it."
+  },
+  "unitNormRule": {
+    "quote": "The row and column direction cosine vectors shall be normal, i.e., the dot product of each direction cosine vector with itself shall be unity.",
+    "implication": "Each three-value vector is a UNIT vector by definition of 'direction cosine'. A non-unit vector rescales that in-plane axis of the affine, so the spacing it multiplies no longer means millimetres."
+  },
+  "normalIsCrossProduct": {
+    "quote": "The Patient-Based Coordinate System is a right handed system, i.e., the vector cross product of a unit vector along the positive x-axis and a unit vector along the positive y-axis is equal to a unit vector along the positive z-axis.",
+    "equation": "Equation C.7.6.2.1-1 maps an integer pixel location (i,j) to the RCS as S + i*(row cosine)*(row spacing) + j*(column cosine)*(column spacing).",
+    "implication": "The slice normal is the cross product of the row and column direction cosines, and it is unit length exactly when the pair is orthonormal. Ps3.3 gives it no tag; it is derived."
+  },
+  "pixelSpacingIsPositiveDistance": {
+    "_tag": "(0028,0030)",
+    "quote": "Pixel Spacing (0028,0030) specifies the physical distance in the Patient between the center of each pixel. ... specified by a numeric pair - adjacent row spacing (delimiter) adjacent column spacing in mm.",
+    "implication": "The value is a DISTANCE, so a negative gap is not a direction - the direction is carried by the orientation cosines. A zero gap collapses that axis of the affine and maps every voxel in it onto one point, so it is only meaningful for a singleton dimension."
+  },
+  "lpsToRas": {
+    "quote": "The direction of the axes is defined fully by the patient's orientation ... the x-axis is increasing to the left hand side of the patient. The y-axis is increasing to the posterior side of the patient. The z-axis is increasing toward the head of the patient.",
+    "implication": "The patient coordinate system is LPS (left, posterior, superior). RAS is LPS with the x and y axes negated: diag(-1,-1,1,1). The negation applies to the AFFINE ROWS that carry a coordinate, never to the array axes."
+  }
+}

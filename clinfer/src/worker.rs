@@ -1931,11 +1931,13 @@ fn store_segmentation(
     // The masks, in frame order, each read once. Payload moves one buffer
     // per frame: no intermediate Vec of the whole stack, because on a
     // 512x512 study that stack is the largest thing this path touches.
-    // An ABI file packs one bit plane per segment; the writer splits it
-    // into ONE FRAME PER SEGMENT (C.8.20.3.1), so the file size scales
-    // with the declaration while each written frame is a single plane.
+    // An ABI file carries one UNPACKED plane per segment - a byte per pixel,
+    // 0 or 1 - and the packing into PS3.5 8.1 bit planes happens here, so
+    // the producer no longer owns that rule. Each packed plane becomes ONE
+    // FRAME PER SEGMENT (C.8.20.3.1).
     let expected_file_bytes = seg::frame_bytes(&meta[0].geometry, seg.segments.len());
     let plane_bytes = seg::plane_bytes(&meta[0].geometry);
+    let pixels = meta[0].geometry.rows as usize * meta[0].geometry.cols as usize;
     let mut frames: Vec<seg::SegFrame> = Vec::with_capacity(meta.len() * seg.segments.len());
     // `files` is a 1..N permutation (the schema proved it), so the frame
     // number is the position in that run: index `frame - 1`.
@@ -1962,7 +1964,7 @@ fn store_segmentation(
         // classified.
         if bytes.len() != expected_file_bytes {
             return Err(format!(
-                "segmentation mask for frame {} is {} bytes; a {}x{} 1-bit mask is {} bytes",
+                "segmentation mask for frame {} is {} bytes; a {}x{} 0/1 mask is {} bytes",
                 index + 1,
                 bytes.len(),
                 frame.geometry.cols,
@@ -1988,8 +1990,10 @@ fn store_segmentation(
         // each naming its segment number in the per-frame functional
         // group.
         for (segment_index, _segment) in seg.segments.iter().enumerate() {
-            let start = segment_index * plane_bytes;
-            let mask = bytes[start..start + plane_bytes].to_vec();
+            let start = segment_index * pixels;
+            let mask = seg::pack_plane(&bytes[start..start + pixels], pixels)
+                .map_err(|reason| format!("segmentation mask for frame {}: {reason}", index + 1))?;
+            debug_assert_eq!(mask.len(), plane_bytes);
             frames.push(seg::SegFrame {
                 segment_number: u16::try_from(segment_index + 1).unwrap_or(u16::MAX),
                 mask,
@@ -4256,6 +4260,8 @@ mod tests {
                 interpreter: None,
                 timeout_secs: 300,
                 max_result_bytes: crate::conf::DEFAULT_MAX_RESULT_BYTES,
+                input: crate::models::Input::Frames,
+                max_volume_mb: crate::abi::volume::DEFAULT_MAX_VOLUME_MB,
             }),
             outputs: Vec::new(),
         }

@@ -256,7 +256,7 @@ workdir = pathlib.Path(sys.argv[1])
 child = subprocess.Popen([sys.executable, str(workdir / "grandchild.sh")])
 (workdir / "grandchild.pid").write_text(str(child.pid))
 (workdir / "result.json").write_text(json.dumps({
-    "protocol": {"name": "clinfer-abi", "version": 1},
+    "protocol": {"name": "clinfer-abi", "version": 2},
     "producer": {"script": "spawn_grandchild.py"}}))
 "#;
 
@@ -662,7 +662,7 @@ import json, pathlib, sys, time
 workdir = pathlib.Path(sys.argv[1])
 time.sleep({seconds})
 (workdir / "result.json").write_text(json.dumps({{
-    "protocol": {{"name": "clinfer-abi", "version": 1}},
+    "protocol": {{"name": "clinfer-abi", "version": 2}},
     "producer": {{"script": "sleep.py"}}}}))
 "#
     )
@@ -686,7 +686,7 @@ time.sleep({seconds})
     "finished_at": time.time(),
 }}))
 (workdir / "result.json").write_text(json.dumps({{
-    "protocol": {{"name": "clinfer-abi", "version": 1}},
+    "protocol": {{"name": "clinfer-abi", "version": 2}},
     "producer": {{"script": "sleep.py"}}}}))
 "#
     )
@@ -1066,7 +1066,7 @@ import json, pathlib, sys, time
 workdir = pathlib.Path(sys.argv[1])
 time.sleep({seconds})
 document = {{
-    "protocol": {{"name": "clinfer-abi", "version": 1}},
+    "protocol": {{"name": "clinfer-abi", "version": 2}},
     "producer": {{"script": "sleep.py"}},
 }}
 document.update({body})

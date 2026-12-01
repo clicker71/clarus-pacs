@@ -177,8 +177,18 @@ impl Drop for Scratch {
 /// Copy one fixture study into `into`, which is what clinfer hands a
 /// processor: a work directory holding `manifest.json` and `frames/`.
 fn stage(fixture: &str, into: &Path) {
-    for entry in ["manifest.json", "frames"] {
+    // The handoff pair is now the producer's only input, so a staged study
+    // without it is one the daemon must (correctly) refuse. `manifest.json`
+    // and `frames/` come along because clinfer's own side needs the manifest
+    // and the mask gates read the source frames to derive an expectation
+    // independently of the code under test.
+    for entry in ["manifest.json", "frames", "volume.raw", "volume.json"] {
         let from = demo().join("fixtures").join(fixture).join(entry);
+        if !from.exists() {
+            // `study_no_geometry` has no handoff on purpose: a volume cannot
+            // be assembled without geometry, so its absence IS the fixture.
+            continue;
+        }
         let to = into.join(entry);
         let meta = std::fs::metadata(&from).expect("fixture entry");
         if meta.is_dir() {
@@ -188,7 +198,7 @@ fn stage(fixture: &str, into: &Path) {
                 std::fs::copy(file.path(), to.join(file.file_name())).expect("frame copy");
             }
         } else {
-            std::fs::copy(&from, &to).expect("manifest copy");
+            std::fs::copy(&from, &to).expect("fixture file copy");
         }
     }
 }
@@ -335,26 +345,26 @@ fn client_exits_zero_and_the_result_parses() {
     assert_continuous_4x4_masks(workdir.path());
 }
 
-/// The 4x4 fixture's masks must be the CONTINUOUS packing of a 4x4 frame -
-/// two bytes, not the four a per-row pad produces - and each mask must be the
-/// one its DECLARED frame reference names.
+/// The 4x4 fixture's masks are UNPACKED 0/1 planes - sixteen bytes, one per
+/// pixel - and each mask must be the one its DECLARED frame reference names.
 ///
-/// The stub fills the inner quarter of a 4x4 slice, rows 1..3 and columns
-/// 1..3, in raster order: a 1, 2 or 3-pixel run starting at pixel 5. LSB-first
-/// over the flattened frame puts pixel k in bit `k % 8` of byte `k / 8`
-/// (PS3.5 8.1), so the three runs are 0x20, 0x60 and 0xE0 in the first byte.
+/// The producer no longer packs: it writes a byte per pixel and clinfer packs
+/// the bits (PS3.5 8.1) when it writes the SEG. So the FILE is sixteen bytes
+/// and the SET PIXELS are the ones that used to become 0x20, 0x60 and 0xE0.
 ///
-/// The fixture's slices are plates at values 7, 13 and 19, so the stub paints
-/// 1, 2 and 3 markers respectively. `result.seg.json` declares which mask
-/// belongs to which frame - `files[].file` beside `files[].frame` - so the
-/// check is per DECLARATION, not over the set of payloads: comparing sets
-/// accepts any permutation of the same three bytes, which is exactly the
-/// mask/frame mix-up this gate exists to catch.
+/// The stub fills the inner quarter's first row of a 4x4 slice, starting at
+/// pixel 5 in raster order: a 1, 2 or 3-pixel run. The fixture's slices are
+/// plates at 7, 13 and 19, so the stub paints 1, 2 and 3 markers.
+/// `result.seg.json` declares which mask belongs to which frame - `files[].
+/// file` beside `files[].frame` - so the check is per DECLARATION, not over
+/// the set of payloads: comparing sets accepts any permutation of the same
+/// three patterns, which is exactly the mask/frame mix-up this gate catches.
 fn assert_continuous_4x4_masks(workdir: &Path) {
-    // The plate value each SOURCE frame carries, and therefore the run its
-    // mask must be. The manifest's `index` is the 1-based source frame, and
-    // the fixture's frames hold 13, 7 and 19 in that order (0000.raw = 13).
-    const BY_FRAME: [(u32, [u8; 2]); 3] = [(1, [0x60, 0x00]), (2, [0x20, 0x00]), (3, [0xe0, 0x00])];
+    // The set pixels each SOURCE frame's mask must carry, as flat indices of
+    // the 4x4 frame. The manifest's `index` is the 1-based source frame, and
+    // the fixture's frames hold 13, 7 and 19 in that order (0000.raw = 13),
+    // so frame 1 gets two markers, frame 2 one and frame 3 three.
+    const BY_FRAME: [(u32, &[usize]); 3] = [(1, &[5, 6]), (2, &[5]), (3, &[5, 6, 7])];
     let document = std::fs::read(workdir.join("result.json")).expect("the daemon wrote a result");
     let parsed = schema::parse(&document, DEFAULT_MAX_RESULT_BYTES).expect("the result parses");
     let seg = parsed.seg.expect("seg");
@@ -369,26 +379,43 @@ fn assert_continuous_4x4_masks(workdir: &Path) {
             .unwrap_or_else(|error| panic!("{} is declared but unreadable: {error}", file.file));
         assert_eq!(
             mask.len(),
-            2,
-            "a 4x4 1-bit frame is ceil(4*4/8) = 2 bytes: a row-aligned pack writes 4"
+            16,
+            "a 4x4 UNPACKED plane is one byte per pixel = 16 bytes; the 2-byte \
+             bit-packed form is clinfer's to produce, not the producer's"
         );
-        assert_eq!(
-            [mask[0], mask[1]],
-            expected,
-            "{} is declared for frame {}, so it must be that frame's mask {expected:02x?}, \
-             not {mask:02x?}",
+        assert!(
+            mask.iter().all(|value| *value < 2),
+            "{}: an unpacked plane is 0 or 1, found {:?}",
             file.file,
-            file.frame
+            mask
+        );
+        let set: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value != 0)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            set, expected,
+            "{} is declared for frame {}, so its set pixels must be {expected:?}, not {set:?}",
+            file.file, file.frame
         );
     }
 }
 
-/// Gate G3: a study whose frames carry no Image Plane attributes is REFUSED,
-/// and the refusal reaches clinfer as a non-zero exit. Remove the geometry
-/// guard from `plan_volume` and this test fails - the daemon would then
-/// produce a result from invented spacing.
+/// Gate G3: a study whose frames carry no Image Plane attributes never reaches
+/// the producer at all, because clinfer cannot assemble a volume from it.
+///
+/// The geometry guard MOVED in this migration: it was `plan_volume`'s in
+/// Python and is now `assemble_volume`'s in Rust, where it refuses with
+/// `MissingGeometry` naming the attribute. The producer sees the consequence
+/// rather than the cause - no `volume.json` - so this test now pins the seam
+/// that remains on the producer's side: a directory with no handoff is refused
+/// with a non-zero exit and writes no result. The geometry refusal itself is
+/// pinned by `abi_volume`'s `MissingGeometry` cases, which is where the rule
+/// lives now.
 #[test]
-fn missing_geometry_is_refused_with_a_non_zero_exit() {
+fn a_study_with_no_volume_handoff_is_refused_with_a_non_zero_exit() {
     let Some(python) = interpreter() else { return };
     let daemon = Daemon::start(&python);
     let workdir = Scratch::new("no-geometry");
@@ -406,8 +433,8 @@ fn missing_geometry_is_refused_with_a_non_zero_exit() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("ERROR") && stderr.contains("pixel_spacing"),
-        "the refusal names the missing attribute, got: {stderr}"
+        stderr.contains("ERROR") && stderr.contains("volume.json"),
+        "the refusal names the missing handoff, got: {stderr}"
     );
 }
 
@@ -549,340 +576,57 @@ def expect_refusal(fn, needle):
     raise AssertionError(f'the task was accepted; {needle!r} was not enforced')
 "#;
 
-/// A1: every slice must lie ON the line fitted through the stack. A slice
-/// shifted sideways keeps its projection onto the normal, so the projection
-/// alone cannot see it and the affine would drop the offset.
+/// B2: the producer writes UNPACKED 0/1 planes - one byte per pixel - and
+/// clinfer owns the PS3.5 8.1 packing.
+///
+/// This is the migration's central claim about the mask, so the gate is on the
+/// FILE the producer writes rather than on the SEG object: a 4x4 frame is
+/// sixteen bytes of 0 or 1, not the two bytes a bit-packed plane would be. If
+/// the producer went back to packing, the file would be short and the byte
+/// values would not be 0/1.
 #[test]
-fn a_slice_off_the_volume_normal_is_refused() {
+fn the_producer_writes_unpacked_zero_or_one_planes() {
     let Some(python) = interpreter() else { return };
     let body = format!(
         r#"{PROLOGUE}
 root, document = staged()
-root2 = root
-
-def shifted():
-    manifest = monai_worker.read_manifest(root2)
-    frames = manifest['frames']
-    # 5 mm sideways: 50000x the tolerance, far inside the projection check.
-    frames[1]['position'] = [frames[1]['position'][0] + 5.0, frames[1]['position'][1], frames[1]['position'][2]]
-    monai_worker.plan_volume(frames)
-
-expect_refusal(shifted, 'off the volume normal')
-print('ok')
-"#
-    );
-    let (ok, text) = python_snippet(&python, &body);
-    assert!(ok, "a sideways-shifted slice must be refused, got: {text}");
-}
-
-/// A2: the affine's columns follow the ARRAY axes `build_volume` returns,
-/// `(z, rows, columns)`. Column 0 is therefore the slice normal at the slice
-/// step; putting the normal anywhere else shears the volume one way per slice.
-///
-/// `volume_affine` returns RAS, so the column is compared with the LPS one
-/// after removing the coordinate-row flip: row 2 (z) is untouched by the
-/// conversion, and that is the row an axial stack's slice column lives in.
-#[test]
-fn the_affine_slice_column_is_the_normal() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{PROLOGUE}
-root, _ = staged()
-manifest = monai_worker.read_manifest(root)
-ordered, spacing_z, axis = monai_worker.plan_volume(manifest['frames'])
-_index, _file, position, orientation, spacing = ordered[0]
-affine = monai_worker.volume_affine(position, orientation, spacing, spacing_z)
-moved = [affine[r][0] for r in range(3)]
-assert all(abs(moved[r] - axis[r] * spacing_z) <= 1e-9 for r in range(3)), (moved, axis, spacing_z)
-# The in-plane columns must not be the normal: a stack that only moves along z
-# would otherwise be indistinguishable from one sheared in-plane.
-assert abs(affine[2][0]) > 1e-9, 'the slice column carries the normal'
-print('ok')
-"#
-    );
-    let (ok, text) = python_snippet(&python, &body);
-    assert!(ok, "the z column must be normal * spacing_z, got: {text}");
-}
-
-/// The RAS seam, part 1: `to_ras_affine` is exactly `diag(-1,-1,1,1) @ a`.
-///
-/// MONAI's `MetaTensor` defaults to RAS and its DICOM readers apply
-/// `orientation_ras_lps` by default (`affine_lps_to_ras=True`), so the seam
-/// must negate the x and y COORDINATE rows and touch nothing else. Rows 0 and
-/// 1 negated - the corner in column 3 included, because a point's x and y are
-/// what change - while row 2, row 3 and every z entry are untouched.
-#[test]
-fn to_ras_affine_negates_rows_zero_and_one() {
-    let Some(python) = interpreter() else { return };
-    let body = r#"
-import sys
-sys.path.insert(0, '.')
-import monai_worker
-
-affine = [
-    [1.5, 2.25, 3.125, 11.5],
-    [4.75, 5.5, 6.25, 22.5],
-    [7.125, 8.0, 9.875, 33.25],
-    [0.0, 0.0, 0.0, 1.0],
-]
-expected = [[-affine[0][c] for c in range(4)], [-affine[1][c] for c in range(4)], affine[2], affine[3]]
-got = monai_worker.to_ras_affine(affine)
-assert got == expected, f'diag(-1,-1,1,1) @ affine, got {got!r}'
-assert got[2] == affine[2], 'row 2 (z) is not a flipped coordinate'
-assert got[2][3] == affine[2][3], 'and neither is its corner'
-assert got[3] == [0.0, 0.0, 0.0, 1.0], 'row 3 stays 0 0 0 1'
-# The corner moves with the coordinates: x and y are negated, z is not.
-assert got[0][3] == -affine[0][3] and got[1][3] == -affine[1][3], 'the x and y corner is negated'
-print('ok')
-"#;
-    let (ok, text) = python_snippet(&python, body);
-    assert!(ok, "to_ras_affine must be diag(-1,-1,1,1) @ a, got: {text}");
-}
-
-/// The RAS seam, part 2: the conversion is its own inverse, and it changes
-/// the AFFINE only - the mask bytes for the fixture are the ones the packing
-/// gate pins (three distinct 2-byte masks on the source grid).
-#[test]
-fn the_ras_seam_round_trips_and_leaves_the_mask_bytes_alone() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{PROLOGUE}
-root, document = staged()
-manifest = monai_worker.read_manifest(root)
-ordered, spacing_z, _axis = monai_worker.plan_volume(manifest['frames'])
-_index, _file, position, orientation, spacing = ordered[0]
-ras = monai_worker.volume_affine(position, orientation, spacing, spacing_z)
-lps = monai_worker.from_ras_affine(ras)
-# The conversion negates the x and y coordinate rows, the corner included, so
-# converting back leaves the LPS corner exactly where the source put it.
-assert abs(lps[0][3] - position[0]) <= 1e-12, f'the LPS x corner is the source x: {{lps}} {{position}}'
-assert abs(lps[1][3] - position[1]) <= 1e-12, f'the LPS y corner is the source y: {{lps}} {{position}}'
-assert lps[2][3] == position[2], f'the LPS z corner is unchanged: {{lps}} {{position}}'
-# And the RAS corner carries the negated x and y, the flipped coordinates.
-assert abs(ras[0][3] - (-position[0])) <= 1e-12 and abs(ras[1][3] - (-position[1])) <= 1e-12, ras
-assert monai_worker.to_ras_affine(lps) == ras, 'from_ras_affine then to_ras_affine is the identity'
-assert monai_worker.from_ras_affine(ras) == lps, 'and so is the other order'
-
-# The array is NOT reordered: every SOURCE frame keeps the mask its own plate
-# implies (frame 1 is the 13-plate, 2 the 7-plate, 3 the 19-plate; see
-# build_fixtures.py MANIFEST_ORDER). Checked per frame, not as a set, so a
-# reordered array cannot pass by presenting the same three masks.
 monai_worker.run_task(root, lambda: None)
 result = json.loads((root / 'result.json').read_text(encoding='utf-8'))
 declared = {{entry['frame']: entry['file'] for entry in result['seg']['files']}}
-EXPECTED = {{1: '6000', 2: '2000', 3: 'e000'}}
-for index, want in EXPECTED.items():
-    got = (root / declared[index]).read_bytes().hex()
-    assert got == want, f'frame {{index}} (plate per MANIFEST_ORDER) is {{got}}, expected {{want}}'
-print('ok', EXPECTED)
+assert sorted(declared) == sorted(frame['index'] for frame in document['frames']), declared
+for frame_index, name in sorted(declared.items()):
+    raw = (root / name).read_bytes()
+    # A 4x4 frame is FOUR BYTES a bit-packed plane and SIXTEEN unpacked. The
+    # size is the assertion that the packing moved; the values say the plane
+    # is 0/1 rather than some other byte encoding.
+    assert len(raw) == 16, (
+        f'frame {{frame_index}} mask is {{len(raw)}} bytes; an unpacked 4x4 plane '
+        f'is 16 bytes (a bit-packed one would be 2, which is what this producer '
+        f'no longer writes)'
+    )
+    assert set(raw) <= {{0, 1}}, (
+        f'frame {{frame_index}} mask holds {{sorted(set(raw))}}; an unpacked plane '
+        f'is one byte per pixel valued 0 or 1'
+    )
+print('unpacked', sorted(declared))
 "#
     );
     let (ok, text) = python_snippet(&python, &body);
     assert!(
         ok,
-        "the seam must round-trip and leave the mask identical, got: {text}"
+        "the producer must write unpacked 0/1 planes, got: {text}"
     );
 }
 
-/// The RAS seam, part 3: the conversion is a COORDINATE-row flip, not a
-/// hardcoded axial array flip. A sagittal stack has its slice normal along x,
-/// where the flip lands on a different component than it does for an axial
-/// one, and the affine still has to come back as `diag(-1,-1,1,1) @` its LPS
-/// form with the slice column intact.
-#[test]
-fn the_ras_seam_is_a_coordinate_flip_for_a_sagittal_stack() {
-    let Some(python) = interpreter() else { return };
-    let body = r#"
-import sys
-sys.path.insert(0, '.')
-import monai_worker
-
-# Sagittal, but OBLIQUE: the ROW direction is (0,0.9,0) and the COLUMN
-# direction (0,0,0.7), so neither in-plane axis is a coordinate axis and every
-# affine component is genuinely nonzero. A test with axis-aligned cosines
-# cannot tell a column permutation from a correct mapping, because the
-# components it would swap are all zero.
-orientation = [0.0, 0.9, 0.0, 0.0, 0.0, 0.7]
-position = [12.5, -3.25, 7.75]
-spacing = [0.7, 0.9]
-spacing_z = 2.0
-axis = monai_worker.unit(monai_worker.normal(orientation))
-# row x column = (0,0.9,0) x (0,0,0.7) = (0.63, 0, 0), so the unit normal is
-# (+1, 0, 0) - a sagittal stack advancing along +x.
-assert abs(axis[0] - 1.0) <= 1e-12, f'a sagittal stack advances along +x, got {axis}'
-assert abs(axis[1]) <= 1e-12 and abs(axis[2]) <= 1e-12, axis
-
-ras = monai_worker.volume_affine(position, orientation, spacing, spacing_z, axis)
-# Row 0 of the LPS affine is negated by the conversion, so the slice column
-# points along -x in RAS.
-assert abs(ras[0][0] + 1.0 * spacing_z) <= 1e-12, f'the x component is flipped: {ras}'
-# Array column 1 is the COLUMN cosine scaled by spacing[0] = 0.7*0.7, and it
-# lands in the z row because the column direction is +z.
-assert abs(ras[2][1] - 0.7 * spacing[0]) <= 1e-12, (
-    f'the column cosine (0.7) lands in the z row at spacing[0]: {ras}'
-)
-# Array column 2 is the ROW cosine scaled by spacing[1] = 0.9*0.9, and it
-# lands in the y row, negated by the coordinate flip.
-assert abs(ras[1][2] - (-0.9 * spacing[1])) <= 1e-12, (
-    f'the row cosine (0.9) lands in the y row at spacing[1], flipped: {ras}'
-)
-# The NONZERO requirement: an all-zero off-diagonal affine would pass every
-# assertion above if the cosines were axis-aligned.
-assert abs(ras[2][1]) > 1e-6 and abs(ras[1][2]) > 1e-6, (
-    f'this gate needs genuinely nonzero in-plane components, got {ras}'
-)
-assert abs(ras[0][3] + position[0]) <= 1e-12, 'the x corner is negated'
-assert abs(ras[1][3] + position[1]) <= 1e-12, 'the y corner is negated'
-assert abs(ras[2][3] - position[2]) <= 1e-12, 'the z corner is not'
-
-lps = monai_worker.from_ras_affine(ras)
-assert abs(lps[0][0] - spacing_z) <= 1e-12, 'back in LPS the slice column is +step'
-assert lps[0][3] == position[0], 'and the corner is the source position'
-assert abs(lps[2][1] - 0.7 * spacing[0]) <= 1e-12, lps
-assert abs(lps[1][2] - 0.9 * spacing[1]) <= 1e-12, lps
-print('ok', axis)
-"#;
-    let (ok, text) = python_snippet(&python, body);
-    assert!(
-        ok,
-        "a sagittal stack must be flipped by coordinate rows too, got: {text}"
-    );
-}
-
-/// P0: the lateral check measures the PERPENDICULAR part of the offset, so a
-/// stack whose z was rounded to three decimals is ACCEPTED, while the same
-/// stack with a genuine sideways shift is still REFUSED.
+/// B2: `seg.files[].frame` names the SOURCE frame, taken from
+/// `volume.json["frames"]`, and the mask CONTENT is that frame's own slice.
 ///
-/// Measured over all three components, z = [8, 10.501, 13] against a fitted
-/// step of 2.5005 leaves a 0.0005 mm gap that trips a 1e-4 mm tolerance - a
-/// slice sitting exactly on the line reported as displaced sideways.
-#[test]
-fn a_rounded_slice_position_on_the_normal_is_accepted() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{PROLOGUE}
-AXIAL = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-
-def stack(z_of_rank, x_of_rank=None):
-    """A 3-slice axial stack whose frame k sits at (x, 0, z_of_rank[k]).
-
-    The rank of each frame is its z order, so an edit is independent of the
-    manifest's own (scrambled) order: frame 1 is the middle slice.
-    """
-    x_of_rank = x_of_rank or [0.0, 0.0, 0.0]
-    by_frame = {{}}
-    for rank in (0, 1, 2):
-        by_frame[MANIFEST_RANK[rank]] = [10.0 + x_of_rank[rank], 20.0, z_of_rank[rank]]
-    frames = []
-    for index in (1, 2, 3):
-        frames.append({{
-            'index': index,
-            'file': f'{{index - 1:04d}}.raw',
-            'width': 4, 'height': 4, 'bits': 16,
-            'pixel_spacing': [0.8, 0.8],
-            'position': by_frame[index],
-            'orientation': AXIAL,
-        }})
-    return frames
-
-# The fixture's manifest order is 1, 0, 2 (frame 1 = middle slice), so z rank
-# k lives in manifest frame MANIFEST_RANK[k].
-MANIFEST_RANK = (3, 1, 2)
-
-def accepted(frames):
-    monai_worker.plan_volume(frames)
-
-def refused(frames, needle):
-    expect_refusal(lambda: monai_worker.plan_volume(frames), needle)
-
-# z rounded to three decimals: the middle slice is 1 um off the fitted step,
-# and it is still exactly on the line.
-accepted(stack([8.0, 10.501, 13.0]))
-
-# A genuine 0.25 mm sideways shift on the middle slice is still refused.
-refused(stack([8.0, 10.5, 13.0], [0.0, 0.25, 0.0]), 'off the volume normal')
-print('ok')
-"#
-    );
-    let (ok, text) = python_snippet(&python, &body);
-    assert!(
-        ok,
-        "a z-rounded slice on the normal must be accepted and a sideways one refused, got: {text}"
-    );
-}
-
-/// The measured slice step must not drift with a slowly rotating orientation.
-///
-/// `same_orientation` admits cosines that differ by up to its tolerance, so a
-/// stack whose gantry rotates by 4e-5 rad per slice passes the orientation
-/// guard. Projecting each position onto its OWN frame's normal lets that
-/// rotation accumulate along the series: the projections shift by about
-/// 0.1 mm per slice and the measured step comes out over 1.0 mm for a stack
-/// that steps exactly 1.0 mm. The affine's slice column then places every voxel
-/// off its own slice.
-///
-/// The gate is the MEASURED step, not the refusal: this stack is legal and
-/// must be accepted with the true step.
-#[test]
-fn a_rotating_orientation_measures_the_true_slice_step() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{PROLOGUE}
-import math
-
-def rotating(count, step, per_slice):
-    """A stack stepping `step` along its normal, the gantry rotating per slice.
-
-    The row stays along +z and the COLUMN rotates in the xy-plane, so the
-    normal - the cross product of the two - swings from +y toward -x as the
-    series advances. A stack shifted to a large x keeps a zero perpendicular
-    residual (the whole stack moves together) while the rotated normal's x
-    component picks up 1000 * sin(k*d): the drift the plan must not absorb.
-    """
-    frames = []
-    for k in range(count):
-        angle = k * per_slice
-        orientation = [0.0, 0.0, 1.0, math.cos(angle), math.sin(angle), 0.0]
-        frames.append({{
-            'index': k + 1,
-            'file': f'{{k:04d}}.raw',
-            'width': 4, 'height': 4, 'bits': 16,
-            'pixel_spacing': [0.8, 0.8],
-            'position': [1000.0, k * step, 0.0],
-            'orientation': orientation,
-        }})
-    return frames
-
-frames = rotating(64, 1.0, 1.5e-6)
-# The rotation is real but inside the tolerance, so the stack is ONE volume.
-assert monai_worker.same_orientation(frames[0]['orientation'], frames[-1]['orientation']), (
-    'the fixture must be inside the orientation tolerance, or it is testing the '
-    'wrong guard'
-)
-_ordered, spacing_z, _axis = monai_worker.plan_volume(frames)
-assert abs(spacing_z - 1.0) <= 1e-6, (
-    'a stack that steps exactly 1.0 mm must measure 1.0 mm: per-frame normals '
-    f'accumulate the rotation and give {{spacing_z:.6f}} (PS3.3 C.7.6.2: one '
-    'volume has one orientation, and the step is measured against it)'
-)
-print('ok', round(spacing_z, 9))
-"#
-    );
-    let (ok, text) = python_snippet(&python, &body);
-    assert!(
-        ok,
-        "the slice step must be measured against ONE reference normal, got: {text}"
-    );
-}
-
-/// A4: the mask array is indexed by z RANK while `seg.files[].frame` names the
-/// SOURCE frame. With `study_ok`'s manifest order (z ranks are manifest frames
-/// 3, 1, 2) a lost index attaches every mask to the wrong image.
-///
-/// The check is on CONTENT, not on names: the stub's mask depends on that
-/// slice's own pixel values, so the bytes a declared file holds must be the
-/// bytes of the slice that frame's OWN position sorts to. A swapped rank puts
-/// another slice's mask in the file while every name stays plausible.
+/// The fixture's manifest order is deliberately not z order (z ranks are
+/// manifest frames 3, 1, 2), so a producer that numbered the files by z rank
+/// would attach every mask to the wrong image. The check is on content
+/// against an expectation derived INDEPENDENTLY of the daemon: the plates are
+/// 7, 13 and 19, and the stub paints one, two or three pixels accordingly, so
+/// each source frame's mask is known without asking the code under test.
 #[test]
 fn masks_are_written_for_their_source_frames_not_their_z_rank() {
     let Some(python) = interpreter() else { return };
@@ -894,40 +638,33 @@ result = json.loads((root / 'result.json').read_text(encoding='utf-8'))
 declared = {{entry['frame']: entry['file'] for entry in result['seg']['files']}}
 assert sorted(declared) == sorted(frame['index'] for frame in document['frames']), declared
 
-manifest = monai_worker.read_manifest(root)
-ordered, spacing_z, _axis = monai_worker.plan_volume(manifest['frames'])
-ranks = [entry[0] for entry in ordered]
+# The handoff's own order, which is what the producer must honour.
+handoff = json.loads((root / 'volume.json').read_text(encoding='utf-8'))
+ranks = handoff['frames']
 assert ranks != sorted(ranks), f'the fixture must not already be in z order: {{ranks}}'
 
-# The expected mask of each SOURCE frame, derived INDEPENDENTLY of the daemon's
-# own volume builder: the fixture's slices are flat plates at 7, 13 and 19
-# (build_fixtures.py), and the stub paints 1, 2 or 3 pixels of the inner
-# region's first row from the mean. Reading the frame bytes directly means a
-# defect in build_volume/plan_volume cannot make this gate agree with itself.
-by_file = {{frame['file']: frame for frame in manifest['frames']}}
+by_file = {{frame['file']: frame for frame in document['frames']}}
 PLATE = {{7.0: 1, 13.0: 2, 19.0: 3}}
-for rank, (frame_index, name, _pos, _ori, _spacing) in enumerate(ordered):
+for rank, frame_index in enumerate(ranks):
+    name = next(
+        entry['file'] for entry in document['frames'] if entry['index'] == frame_index
+    )
     frame = by_file[name]
     raw = (root / 'frames' / name).read_bytes()
     samples = [raw[i] | (raw[i + 1] << 8) for i in range(0, len(raw), 2)]
     mean = sum(samples) / len(samples)
     assert mean in PLATE, f'{{name}} is a plate at {{mean}}, not one of {{sorted(PLATE)}}'
     marked = PLATE[mean]
-    # Independent expected bytes: the inner quarter's first row starts at
-    # (rows//4, cols//4) of a 4x4 frame, so pixels 5, 6 and 7 of the flattened
-    # frame are the ones the stub may set.
+    # The stub paints the inner quarter's first row, so pixels
+    # (rows//4)*width + width//4 .. +marked-1 of the FLATTENED frame.
     flat = [0] * (frame['height'] * frame['width'])
     first = (frame['height'] // 4) * frame['width'] + frame['width'] // 4
     for step in range(marked):
         flat[first + step] = 1
-    expected = bytearray((len(flat) + 7) // 8)
-    for bit, value in enumerate(flat):
-        if value:
-            expected[bit // 8] |= 1 << (bit % 8)
-    got = (root / declared[frame_index]).read_bytes()
-    assert got == bytes(expected), (
-        f'frame {{frame_index}} (z rank {{rank}}, plate {{mean}}) holds {{got.hex()}}, '
-        f'the independent expectation is {{bytes(expected).hex()}}'
+    got = list((root / declared[frame_index]).read_bytes())
+    assert got == flat, (
+        f'frame {{frame_index}} (z rank {{rank}}, plate {{mean}}) holds {{got}}, '
+        f'the independent expectation is {{flat}}'
     )
 print('ranks', ranks, 'files', declared)
 "#
@@ -939,25 +676,119 @@ print('ranks', ranks, 'files', declared)
     );
 }
 
-/// A3/B3: the packing order, asserted against a literal rather than against
-/// the daemon's own output. A big-endian pack writes 0x80 for a pixel at
-/// column 0 and reverses every byte of every mask.
+/// B2: the two source-frame families agree. The producer names files by the
+/// handoff's `frames`, and `result.json` must declare exactly those - a
+/// producer that wrote the right bytes under the wrong names, or declared a
+/// frame it did not write, is refused by clinfer's own completeness gate.
 #[test]
-fn masks_are_packed_lsb_first() {
+fn the_declared_frames_are_the_handoffs_frames() {
     let Some(python) = interpreter() else { return };
     let body = format!(
         r#"{PROLOGUE}
-import numpy
-row = numpy.array([[1, 0, 0, 0, 0, 0, 0, 0]], dtype=numpy.uint8)
-packed = monai_worker.pack_mask(row, numpy)
-assert packed == b'\x01', f'PS3.5 8.1 / CP 1132: column 0 is the least significant bit, got {{packed!r}}'
-last = numpy.array([[0, 0, 0, 0, 0, 0, 0, 1]], dtype=numpy.uint8)
-assert monai_worker.pack_mask(last, numpy) == b'\x80', 'column 7 is the most significant bit'
+root, document = staged()
+monai_worker.run_task(root, lambda: None)
+result = json.loads((root / 'result.json').read_text(encoding='utf-8'))
+handoff = json.loads((root / 'volume.json').read_text(encoding='utf-8'))
+declared = [entry['frame'] for entry in result['seg']['files']]
+assert declared == sorted(handoff['frames']), (
+    f'result.json declares {{declared}}, the handoff names {{sorted(handoff["frames"])}}'
+)
+for entry in result['seg']['files']:
+    assert (root / entry['file']).is_file(), f'{{entry["file"]}} is declared but absent'
+print('declared', declared)
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "result.json must declare exactly the handoff's frames, got: {text}"
+    );
+}
+
+/// B1: the producer refuses a handoff that is not on the source grid.
+///
+/// The bundle returns its mask on the source grid because its own inverse pass
+/// brings it back, so a producer handed a resampled volume would have to undo
+/// that resampling itself. `grid` is the producer's declaration of what it was
+/// given, and anything but "source" is refused rather than assumed.
+#[test]
+fn a_handoff_on_another_grid_is_refused() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+root, _document = staged()
+path = root / 'volume.json'
+document = json.loads(path.read_text(encoding='utf-8'))
+document['grid'] = 'bundled'
+path.write_text(json.dumps(document), encoding='utf-8')
+expect_refusal(lambda: monai_worker.run_task(root, lambda: None), 'grid')
 print('ok')
 "#
     );
     let (ok, text) = python_snippet(&python, &body);
-    assert!(ok, "pack_mask must be LSB-first, got: {text}");
+    assert!(
+        ok,
+        "a handoff declaring another grid must be refused, got: {text}"
+    );
+}
+
+/// B1: a handoff whose raw file does not match its declared shape is refused.
+///
+/// The pair is written together, so a size mismatch means a stale or
+/// hand-edited directory. Reshaping a short buffer raises ValueError with no
+/// explanation, so the check is explicit and names both sizes.
+#[test]
+fn a_handoff_whose_raw_file_disagrees_with_its_shape_is_refused() {
+    let Some(python) = interpreter() else { return };
+    let body = format!(
+        r#"{PROLOGUE}
+root, _document = staged()
+path = root / 'volume.raw'
+raw = path.read_bytes()
+path.write_bytes(raw[:-4])
+expect_refusal(lambda: monai_worker.run_task(root, lambda: None), 'bytes')
+print('ok')
+"#
+    );
+    let (ok, text) = python_snippet(&python, &body);
+    assert!(
+        ok,
+        "a truncated volume.raw must be refused by name, got: {text}"
+    );
+}
+
+/// B1: the geometry rules the producer used to own are GONE from it.
+///
+/// Not a behaviour test but a structural one, and deliberately so: the point
+/// of the migration is that these rules exist once. A helper that reappeared
+/// here would be a second implementation that no gate would catch by
+/// behaviour alone, because both copies would agree until one was edited.
+#[test]
+fn the_producer_no_longer_carries_the_geometry_rules() {
+    let Some(python) = interpreter() else { return };
+    let body = r#"
+import sys
+sys.path.insert(0, '.')
+import monai_worker
+
+retired = [
+    'plan_volume', 'volume_affine', 'to_ras_affine', 'from_ras_affine',
+    'check_orientation', 'check_pixel_spacing', 'same_orientation',
+    'modality_lut', 'frame_geometry', 'build_volume', 'pack_mask',
+    'normal', 'unit', 'numbers',
+]
+still_there = [name for name in retired if hasattr(monai_worker, name)]
+assert not still_there, (
+    f'the geometry and packing rules moved to clinfer; these are still defined in '
+    f'the producer: {still_there}'
+)
+print('retired', len(retired))
+"#;
+    let (ok, text) = python_snippet(&python, body);
+    assert!(
+        ok,
+        "the producer must not keep a second copy of the geometry rules, got: {text}"
+    );
 }
 
 /// A5: a client that sends WORKDIR and its first KEEPALIVE in ONE write is a
@@ -1191,40 +1022,6 @@ fn a_worker_config_with_the_wrong_shape_is_a_configuration_error() {
             "the refusal names the file and is not a traceback, got: {stderr}"
         );
     }
-}
-
-/// T1: a mask is packed CONTINUOUSLY, with the padding only at the end of
-/// the Value Field (PS3.5 8.1: the frames of a multi-frame image "are not
-/// padded"). The 4x4 fixture is the case that shows it - its columns are not
-/// a multiple of 8, so a row-aligned pack writes four bytes where the
-/// standard's own reading is two - and the pattern below pins the BYTES, so a
-/// producer that got the size right by packing the wrong rows still fails.
-#[test]
-fn masks_are_packed_continuously_not_row_by_row() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{PROLOGUE}
-import numpy
-frame = numpy.zeros((4, 4), dtype=numpy.uint8)
-frame[0, 0] = 1
-frame[0, 1] = 1
-frame[1, 3] = 1
-packed = monai_worker.pack_mask(frame, numpy)
-assert packed == b'\x83\x00', (
-    'a 4x4 frame with pixels 0,1 of row 0 and pixel 3 of row 1 is bits 0,1,7 of '
-    f'one byte = b"\\x83\\x00" (PS3.5 8.1), got {{packed!r}}'
-)
-wide = numpy.zeros((100, 100), dtype=numpy.uint8)
-size = len(monai_worker.pack_mask(wide, numpy))
-assert size == 1250, f'a 100x100 1-bit frame is 1250 bytes (PS3.5 8.1), got {{size}}'
-print('ok', len(packed), size)
-"#
-    );
-    let (ok, text) = python_snippet(&python, &body);
-    assert!(
-        ok,
-        "masks must be packed continuously (PS3.5 8.1), got: {text}"
-    );
 }
 
 /// T3: a peer that connects and says nothing is closed at the deadline
@@ -1739,335 +1536,6 @@ print('ok')
     assert!(
         ok,
         "a DS-rounded but uniform stack must be accepted, got: {text}"
-    );
-}
-
-/// A genuinely non-uniform stack is still refused, and a sideways shift with it.
-///
-/// The widened tolerances exist to absorb rounding, not to admit the defect
-/// they were raised past: 0, 1, 2, 9, 10 deviates by 0.6 relative to its mean
-/// (two orders above `STEP_TOLERANCE`) and a 0.5 mm lateral offset is 500x
-/// `LINE_TOLERANCE_MM`.
-#[test]
-fn a_genuinely_nonuniform_or_shifted_stack_is_refused() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{STL_PROLOGUE}
-# 0, 1, 2, 9, 10 mm: the steps are 1, 1, 7, 1 against a mean of 2.5.
-refuse(stack([[0.0, 0.0, z] for z in (0.0, 1.0, 2.0, 9.0, 10.0)]), 'not uniform')
-
-# A uniform stack with ONE slice displaced 0.5 mm sideways keeps every
-# projection onto the normal, so only the perpendicular residual can see it.
-shifted = [[0.0, 0.0, 2.0 * k] for k in range(5)]
-shifted[2] = [0.5, 0.0, 4.0]
-refuse(stack(shifted), 'off the volume normal')
-print('ok')
-"#
-    );
-    let (ok, text) = python_snippet_in(&python, demo().parent().unwrap(), &body);
-    assert!(
-        ok,
-        "a non-uniform or laterally shifted stack must be refused, got: {text}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Modality LUT gates (PS3.3 C.11.1)
-// ---------------------------------------------------------------------------
-
-/// A declared slope/intercept pair reaches the bundle as Hounsfield units.
-///
-/// Two stored samples pin both signs of the transform. Stored 1024 is 0 HU and
-/// stored 0 is -1024 HU: 0 HU is water, not air, so the control shows the
-/// transform's midpoint while the negative case shows it can go BELOW zero,
-/// which an unsigned or clamped volume could not.
-#[test]
-fn a_declared_modality_lut_reaches_the_bundle_as_hounsfield_units() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{PROLOGUE}
-import numpy
-
-def ct(values):
-    # The stored samples are OURS, not the fixture's: a rescale gate needs a
-    # value the transform provably moves.
-    root, document = staged(lambda frame: frame.update(
-        {{'rescale_slope': 1.0, 'rescale_intercept': -1024.0, 'rescale_type': 'HU'}}
-    ))
-    for frame in document['frames']:
-        (root / 'frames' / frame['file']).write_bytes(
-            numpy.full(frame['width'] * frame['height'], values, dtype=numpy.uint16).tobytes()
-        )
-    return root
-
-def volume_of(values):
-    root = ct(values)
-    manifest = monai_worker.read_manifest(root)
-    volume, _affine, _indices = monai_worker.build_volume(root, manifest, numpy)
-    assert volume.dtype == numpy.float32, f'the LUT output is REAL, got {{volume.dtype}}'
-    return volume
-
-# Control: stored 1024 is water (0 HU), not air.
-water = volume_of(1024)
-assert set(water.ravel().tolist()) == {{0.0}}, (
-    'slope 1 / intercept -1024 maps stored 1024 to 0.0 HU (PS3.3 C.11.1), got '
-    f'{{sorted(set(water.ravel().tolist()))[:4]}}'
-)
-
-# Negative: stored 0 is -1024 HU. The output range is SIGNED even though the
-# stored samples are unsigned (card: signedOutputRange), so a volume that
-# clamped at zero would report air as water.
-air = volume_of(0)
-assert set(air.ravel().tolist()) == {{-1024.0}}, (
-    'stored 0 with intercept -1024 is -1024.0 HU, got '
-    f'{{sorted(set(air.ravel().tolist()))[:4]}}'
-)
-assert air.min() < 0.0, 'the LUT output must be able to hold negative units'
-print('ok')
-"#
-    );
-    let (ok, text) = python_snippet(&python, &body);
-    assert!(ok, "a declared Modality LUT must be applied: {text}");
-}
-
-/// No declared pair is the IDENTITY, not a default of slope 1 / intercept -1024.
-///
-/// The fixture declares neither, so its stored values must arrive unchanged.
-/// Substituting the CT default here would be this producer inventing a
-/// transform that PS3.3 C.11-1 says an absent LUT does not perform.
-#[test]
-fn an_absent_modality_lut_leaves_the_samples_untouched() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{PROLOGUE}
-import numpy
-root, document = staged()
-assert 'rescale_slope' not in document['frames'][0], 'the fixture declares no LUT'
-
-manifest = monai_worker.read_manifest(root)
-volume, _affine, _indices = monai_worker.build_volume(root, manifest, numpy)
-assert set(volume.ravel().tolist()) == {{7.0, 13.0, 19.0}}, (
-    'an absent Modality LUT is the identity transformation (PS3.3 C.11-1), so '
-    f'the stored values arrive unchanged, got {{sorted(set(volume.ravel().tolist()))}}'
-)
-print('ok')
-"#
-    );
-    let (ok, text) = python_snippet(&python, &body);
-    assert!(ok, "an absent Modality LUT must not be substituted: {text}");
-}
-
-/// The sequence form is refused rather than approximated.
-///
-/// C.11.1 makes the pair and the sequence exclusive, and the sequence is an
-/// arbitrary table with no slope to stand in for it. Treating it as the
-/// identity would hand the bundle stored samples under the name of modality
-/// units, which the bundle cannot detect.
-#[test]
-fn a_modality_lut_sequence_is_refused_rather_than_approximated() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{PROLOGUE}
-import numpy
-root, _document = staged(lambda frame: frame.update({{'modality_lut_sequence': True}}))
-manifest = monai_worker.read_manifest(root)
-expect_refusal(
-    lambda: monai_worker.build_volume(root, manifest, numpy),
-    'Modality LUT Sequence',
-)
-print('ok')
-"#
-    );
-    let (ok, text) = python_snippet(&python, &body);
-    assert!(
-        ok,
-        "a Modality LUT Sequence must be refused, not substituted: {text}"
-    );
-}
-
-/// Half a pair is a truncated source, so the run is REFUSED.
-///
-/// Table C.11-1b makes Rescale Slope 1C when Scaled Intercept is present, so
-/// an intercept with no slope (or a slope with no intercept) is not a partial
-/// transform to be applied or an identity to be passed through: the manifest
-/// says a LUT exists and this producer cannot honour it. Falling back to the
-/// identity would hand the bundle stored samples under the name of modality
-/// units.
-#[test]
-fn half_a_rescale_pair_is_refused() {
-    let Some(python) = interpreter() else { return };
-    let body = format!(
-        r#"{PROLOGUE}
-import numpy
-
-for label, edit in (
-    ('intercept only', {{'rescale_intercept': -1024.0}}),
-    ('slope only', {{'rescale_slope': 1.0}}),
-):
-    root, _document = staged(lambda frame, edit=edit: frame.update(edit))
-    manifest = monai_worker.read_manifest(root)
-    expect_refusal(
-        lambda root=root, manifest=manifest: monai_worker.build_volume(root, manifest, numpy),
-        'Modality LUT',
-    )
-    print('refused:', label)
-print('ok')
-"#
-    );
-    let (ok, text) = python_snippet(&python, &body);
-    assert!(
-        ok,
-        "an incomplete rescale pair must be refused, not treated as identity: {text}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Geometry refusals (PS3.3 C.7.6.2.1.1, C.7.6.3.1.1)
-// ---------------------------------------------------------------------------
-
-/// Sheared direction cosines are refused before they can shear the affine.
-///
-/// [1,0,0, 0.5,1,0] passes `same_orientation` and produces a perfectly unit
-/// normal, so the residual check sees nothing: the cross product is
-/// well-defined for any pair. But PS3.3 C.7.6.2.1.1 defines (0020,0037) as
-/// direction cosines, which are components of UNIT, PERPENDICULAR in-plane
-/// axes. Building the affine from a sheared pair places voxels where no pixel
-/// was acquired.
-#[test]
-fn a_sheared_orientation_is_refused() {
-    let Some(python) = interpreter() else { return };
-    let body = r#"
-import sys
-sys.path.insert(0, '.')
-import monai_worker
-
-def stack(orientation):
-    return [
-        {
-            'index': k + 1,
-            'file': f'{k:04d}.raw',
-            'width': 4, 'height': 4, 'bits': 16,
-            'pixel_spacing': [0.8, 0.8],
-            'position': [0.0, 0.0, 2.5 * k],
-            'orientation': orientation,
-        }
-        for k in range(3)
-    ]
-
-def refused(orientation, needle):
-    try:
-        monai_worker.plan_volume(stack(orientation))
-    except monai_worker.TaskError as error:
-        assert needle in str(error), f'expected {needle!r} in {error!r}'
-        return
-    raise AssertionError(f'{orientation} was accepted')
-
-# A non-unit column: [0.5, 1, 0] has length 1.118.
-refused([1.0, 0.0, 0.0, 0.5, 1.0, 0.0], 'not a unit vector')
-# Unit vectors, but not perpendicular: dot = 0.4.
-refused([1.0, 0.0, 0.0, 0.4, 0.9165, 0.0], 'not perpendicular')
-# And the honest pair still plans.
-ordered, spacing_z, _axis = monai_worker.plan_volume(
-    stack([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
-)
-assert abs(spacing_z - 2.5) <= 1e-9, spacing_z
-assert len(ordered) == 3
-print('ok')
-"#;
-    let (ok, text) = python_snippet(&python, body);
-    assert!(ok, "a sheared orientation must be refused: {text}");
-}
-
-/// A spaced that collapses an axis is refused.
-///
-/// PS3.3 C.7.6.3.1.1 makes Pixel Spacing Type 1 with positive values. A zero
-/// gap scales that axis to nothing, mapping every voxel in it onto one point;
-/// zero is only defensible for a singleton dimension, and a volume this
-/// builder accepts never has one.
-#[test]
-fn a_zero_pixel_spacing_is_refused() {
-    let Some(python) = interpreter() else { return };
-    let body = r#"
-import sys
-sys.path.insert(0, '.')
-import monai_worker
-
-def stack(spacing):
-    return [
-        {
-            'index': k + 1,
-            'file': f'{k:04d}.raw',
-            'width': 4, 'height': 4, 'bits': 16,
-            'pixel_spacing': spacing,
-            'position': [0.0, 0.0, 2.5 * k],
-            'orientation': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-        }
-        for k in range(3)
-    ]
-
-def refused(spacing, needle):
-    try:
-        monai_worker.plan_volume(stack(spacing))
-    except monai_worker.TaskError as error:
-        assert needle in str(error), f'expected {needle!r} in {error!r}'
-        return
-    raise AssertionError(f'{spacing} was accepted')
-
-refused([0.0, 0.8], 'non-positive')
-refused([0.8, 0.0], 'non-positive')
-refused([0.8, -0.8], 'non-positive')
-# A real spacing still plans.
-monai_worker.plan_volume(stack([0.8, 0.8]))
-print('ok')
-"#;
-    let (ok, text) = python_snippet(&python, body);
-    assert!(ok, "a zero pixel spacing must be refused: {text}");
-}
-
-/// A source-rounded uniform stack is accepted; a genuinely uneven one is not.
-/// The 0.3125 mm acquisition written to three decimals (0, 0.313, 0.625,
-/// 0.938, 1.25) has steps 0.313/0.312 against a mean of 0.3125 - a 1.6e-3
-/// relative deviation that is DS rounding, not non-uniformity. The relative
-/// bound alone rejected it; an absolute allowance for rounding admits it while
-/// 1, 1, 7, 1 mm still misses both bounds.
-#[test]
-fn a_source_rounded_slice_stack_is_accepted() {
-    let Some(python) = interpreter() else { return };
-    let body = r#"
-import sys
-sys.path.insert(0, '.')
-import monai_worker
-
-def stack(positions):
-    return [
-        {
-            'index': k + 1,
-            'file': f'{k:04d}.raw',
-            'width': 4, 'height': 4, 'bits': 16,
-            'pixel_spacing': [0.8, 0.8],
-            'position': [0.0, 0.0, z],
-            'orientation': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-        }
-        for k, z in enumerate(positions)
-    ]
-
-_ordered, spacing_z, _axis = monai_worker.plan_volume(
-    stack([0.0, 0.313, 0.625, 0.938, 1.25])
-)
-assert abs(spacing_z - 0.3125) <= 1e-9, spacing_z
-
-try:
-    monai_worker.plan_volume(stack([0.0, 1.0, 2.0, 9.0, 10.0]))
-except monai_worker.TaskError as error:
-    assert 'not uniform' in str(error), error
-else:
-    raise AssertionError('a genuinely non-uniform stack was accepted')
-print('ok', round(spacing_z, 6))
-"#;
-    let (ok, text) = python_snippet(&python, body);
-    assert!(
-        ok,
-        "a source-rounded stack must be accepted and a non-uniform one refused: {text}"
     );
 }
 

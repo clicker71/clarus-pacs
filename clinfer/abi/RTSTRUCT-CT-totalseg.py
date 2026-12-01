@@ -54,32 +54,23 @@ WHAT CAN GO WRONG, AND WHAT TO DO ABOUT IT
    modalities do not include CT rather than produce one. The workitem is
    cancelled with that reason in clinfer's log.
 
-2. THE MANIFEST HAS NO GEOMETRY. A nifti affine must state the real voxel
-   spacing. When the frames declare neither positions (0020,0032) for at
-   least two slices nor Spacing Between Slices (0018,0088), this script
-   STOPS instead of assuming 1 mm isotropic: a fabricated spacing would
-   compress the anatomy in z, and a wrong result stored is worse than a
-   cancelled workitem. Re-fetch what it is missing (the source instances)
-   or fix the manifest writer - do NOT edit the manifest of a run in
-   progress.
-
-   When BOTH are present the POSITIONS decide, because the declared spacing
-   describes the acquisition rather than the stack that was sent: a workdir
-   holding every twelfth slice still declares the original step, and that
-   value is off by a factor of twelve. The declared spacing is used only
-   when no two positions exist.
+2. THE WORKDIR HAS NO VOLUME HANDOFF. clinfer assembles the model-ready
+   volume - rescaled, ordered and placed by its RAS affine - and writes it
+   as `volume.json` + `volume.raw`. When either file is missing or
+   inconsistent this script STOPS rather than falling back to the source
+   frames: the geometry and the Modality LUT now live in clinfer, and
+   re-reading the frames here would be a second copy of rules that must
+   exist once.
 
 3. SLICE GAP. A sparse stack (the demo keeps every 12th slice) is fed as
    it is, with its real z spacing. TotalSegmentator handles anisotropy
    itself. No intermediate slice is invented: the masks come back on the
    frames that were sent, and the structure set references only those.
 
-4. SIGNEDNESS. The pixels are read in the signedness the instance declares
-   in (0028,0103). CBCT sources are commonly signed 16-bit, and reading
-   their bytes as unsigned inverts the contrast - air at -1000 HU becomes
-   64536 - which is a volume the model cannot segment. The manifest carries
-   that flag per frame; a manifest without it is read unsigned, which is
-   what this script did before the key existed.
+4. SIGNEDNESS AND RESCALE. clinfer applies the instance's (0028,0103)
+   signedness and the Modality LUT (PS3.3 C.11.1) before writing the
+   handoff, so the volume is already in modality units (HU for CT). This
+   script never sees stored samples.
 
 5. TIMING. The task runs at 0.5 mm and REFUSES `--fast`, so there is no
    faster mode. Budget minutes, not seconds; the demo config uses
@@ -229,189 +220,80 @@ def read_manifest(workdir, task):
     return manifest
 
 
-def read_frame(workdir, frame):
-    """One frame's stored pixels, row-major, in the instance's OWN signedness.
+def read_handoff(workdir, numpy):
+    """Read `volume.json` and `volume.raw` into `(volume, affine, frames)`.
 
-    (0028,0103) decides: a CBCT source is commonly PixelRepresentation=1, so
-    its bytes are two's complement and reading them as unsigned would turn
-    air at -1000 HU into 64536. The model would then be looking at an
-    inverted-contrast volume, which is why the mask is empty rather than
-    merely shifted. `signed` is written by clinfer from the same attribute;
-    an absent key means the source declared unsigned (or predates the key),
-    which is the unsigned read this script has always done.
+    The volume arrives assembled by clinfer: rescaled to modality units,
+    ordered by position and placed by its RAS affine. This script no longer
+    reads the source frames or works out geometry, so each of those rules has
+    one implementation and it is not this file.
+
+    `frames[k]` is the SOURCE frame index the z rank `k` belongs to. A traced
+    contour is indexed by z RANK and the structure set by SOURCE frame, and
+    this is the one mapping between them.
     """
-    import numpy as np
+    path = workdir / "volume.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise SystemExit(f"{path} cannot be read: {error}") from None
+    except ValueError as error:
+        raise SystemExit(f"{path} is not JSON: {error}") from None
+    if not isinstance(document, dict):
+        raise SystemExit(f"{path} is not a JSON object")
 
-    raw = (workdir / "frames" / frame["file"]).read_bytes()
-    if frame.get("signed"):
-        dtype = np.int8 if frame["bits"] == 8 else np.int16
-    else:
-        dtype = np.uint8 if frame["bits"] == 8 else np.uint16
-    values = np.frombuffer(raw, dtype=dtype)
-    return values.reshape(frame["height"], frame["width"])
-
-
-def slice_spacing_of(frames, normal=(0.0, 0.0, 1.0)):
-    """The signed step between frame centres along the slice normal.
-
-    POSITIONS WIN OVER THE DECLARED SPACING. (0018,0088) describes the
-    acquisition: a stack that keeps every twelfth slice still declares the
-    original 0.16 mm step, and trusting it compresses the volume twelvefold
-    in z. The positions describe the stack actually sent, so they are the
-    honest answer whenever at least two of them exist; the declared spacing
-    is the fallback for a manifest that carries no positions at all.
-
-    THE SIGN FOLLOWS THE POSITIONS, NOT THE LIST ORDER. The first-to-last
-    displacement is projected onto the slice normal and divided by the number
-    of intervals, so a stack acquired head-to-foot and one acquired
-    foot-to-head come out with opposite steps. Using the absolute value put
-    the frames in list order regardless of where they actually are, which
-    mirrors every mask on a reverse-acquired series.
-
-    The magnitude is the MEDIAN of the consecutive steps, not the mean: one
-    duplicated or dropped position would drag a mean off, while the median
-    still describes what the stack looks like in the middle of itself.
-    """
-    points = [
-        [float(v) for v in frame["position"]]
-        for frame in frames
-        if frame.get("position")
-    ]
-    if len(points) >= 2:
-        steps = []
-        for first, last in zip(points, points[1:]):
-            # PS3.3 C.7.6.2.1.1 and C.7.6.2.1.2: Image Position (Patient) is
-            # the centre of the first voxel, so the difference between two
-            # frames is a vector along the slice normal. Its sign says
-            # whether the stack was acquired along the normal or against it;
-            # keeping the sign is what lets the affine describe a
-            # reverse-acquired series instead of mirroring it.
-            displacement = sum(
-                (last[axis] - first[axis]) * normal[axis] for axis in range(3)
-            )
-            steps.append(displacement)
-        ordered = sorted(steps)
-        signed = ordered[len(ordered) // 2]
-        if signed != 0:
-            return signed
-        # Every position is at the same z, so the positions describe no
-        # stack at all. That is not the same as having no positions, so it
-        # does not silently fall through to the declared spacing - a
-        # declared value beside identical positions is exactly the
-        # inconsistency this function exists to catch.
+    grid = document.get("grid")
+    if grid != "source":
         raise SystemExit(
-            "every pair of frame positions is at the same z, so the slice "
-            "spacing cannot be derived. Refusing rather than assuming 1 mm."
+            f"{path} declares grid {grid!r}; this producer traces the SOURCE "
+            "grid only, and a volume on any other grid is one it would have to "
+            "resample before its contours fit"
         )
 
-    declared = frames[0].get("slice_spacing")
-    if declared is None:
+    shape = document.get("shape")
+    if (
+        not isinstance(shape, list)
+        or len(shape) != 3
+        or not all(isinstance(axis, int) and axis > 0 for axis in shape)
+    ):
+        raise SystemExit(f"{path} carries no usable shape, found {shape!r}")
+    z, rows, columns = shape
+
+    frames = document.get("frames")
+    if not isinstance(frames, list) or len(frames) != z:
         raise SystemExit(
-            "the manifest carries neither positions (0020,0032) for at least "
-            "two frames nor slice_spacing (0018,0088), so the slice spacing is "
-            "unknown. Refusing rather than assuming 1 mm: on a sparse stack "
-            "that would compress the anatomy in z."
+            f"{path} declares {z} z ranks but "
+            f"{len(frames) if isinstance(frames, list) else 'no'} source frames; "
+            "one frame per rank is what attaches a contour to its image"
         )
-    declared = float(declared)
-    if declared <= 0:
+    if not all(isinstance(index, int) and index > 0 for index in frames):
+        raise SystemExit(f"{path} carries a frame index that is not a frame number")
+
+    values = document.get("affine_ras")
+    if not isinstance(values, list) or len(values) != 16:
         raise SystemExit(
-            f"the manifest declares slice_spacing {declared}, which is not a "
-            "positive distance. Refusing rather than assuming 1 mm."
+            f"{path} carries {len(values) if isinstance(values, list) else 'no'} "
+            "affine components; a 4x4 has sixteen"
         )
-    return declared
+    affine = numpy.asarray(
+        [float(value) for value in values], dtype=numpy.float64
+    ).reshape(4, 4)
 
-
-def volume_and_affine(workdir, manifest):
-    """The frame stack as an LAS volume, plus its nifti affine.
-
-    The engine's own DICOM reader (dicom2nifti) reorients its input to
-    LAS - x toward Left, y toward Anterior, z toward Superior - and the
-    model's training grid is that layout. A volume handed over in any
-    other axis layout or orientation draws all-zero masks without an
-    error (the 24.09 live-run lesson), so this function reproduces the
-    reader's transformation exactly: its `create_affine` (nibabel DICOM
-    convention) followed by the LAS reorientation. The affine states
-    the REAL spacing: when the manifest carries no geometry to build
-    one from, this stops - a fabricated 1 mm z would make the model
-    read a volume compressed in z and return masks that are wrong on a
-    grid that is native in shape - wrong in a way no later check
-    catches. The fourth return value is the inverse orientation
-    transform, so `build` can map the masks back onto the frame grid.
-    """
-    import numpy as np
-    import nibabel as nib
-
-    frames = manifest["frames"]
-    if not frames:
-        raise SystemExit("the manifest lists no frames")
-
-    planes = [read_frame(workdir, frame).astype(np.int16) for frame in frames]
-    rows, cols = planes[0].shape
-    for frame, plane in zip(frames, planes):
-        if plane.shape != (rows, cols):
-            raise SystemExit(
-                f"frame {frame['index']} is {plane.shape[0]}x{plane.shape[1]}, "
-                f"but frame 1 is {rows}x{cols}: one volume cannot hold both. "
-                "A workdir should hold one series."
-            )
-    stack = np.stack(planes)  # (slices, rows, cols)
-
-    spacing = frames[0].get("pixel_spacing")
-    if not spacing:
+    raw_path = workdir / "volume.raw"
+    try:
+        raw = raw_path.read_bytes()
+    except OSError as error:
+        raise SystemExit(f"{raw_path} cannot be read: {error}") from None
+    expected = z * rows * columns * 4
+    if len(raw) != expected:
         raise SystemExit(
-            "the manifest carries no pixel_spacing (0028,0030), so no honest "
-            "affine can be built. Refusing rather than assuming 1 mm."
+            f"{raw_path} is {len(raw)} bytes, {shape} of float32 is {expected}; "
+            "the volume was written for a different run"
         )
-    spacing_x, spacing_y = float(spacing[1]), float(spacing[0])
-
-    row = [1.0, 0.0, 0.0]
-    column = [0.0, 1.0, 0.0]
-    orientation = frames[0].get("orientation")
-    if orientation and len(orientation) == 6:
-        row = [float(value) for value in orientation[:3]]
-        column = [float(value) for value in orientation[3:]]
-    normal = [
-        row[1] * column[2] - row[2] * column[1],
-        row[2] * column[0] - row[0] * column[2],
-        row[0] * column[1] - row[1] * column[0],
-    ]
-    slice_spacing = slice_spacing_of(frames, normal)
-    step = [value * slice_spacing for value in normal]
-    position = frames[0].get("position")
-    pos = [float(value) for value in position] if position else [0.0, 0.0, 0.0]
-    if slice_spacing < 0:
-        # The stack was acquired against the normal, so frame 1 - not frame 0
-        # - is the slice at the normal's origin, and the stack runs the other
-        # way. PS3.3 C.7.6.2.1.1 puts every frame's own Image Position
-        # (Patient) on the object, which is where the origin comes from; the
-        # list order carries no geometry at all.
-        pos = [value - step[axis] for axis, value in enumerate(pos)]
-
-    # The dicom2nifti create_affine form (nibabel DICOM convention): the
-    # x column is -row, the y column -column, the z column step, and the
-    # origin -position. `step` carries the SIGNED spacing along the normal
-    # and is used as-is; its magnitude in the z column put the origin on the
-    # wrong end of the stack and moved every mask one slice off.
-    affine = np.array(
-        [
-            [-row[0] * spacing_x, -column[0] * spacing_y, -step[0], -pos[0]],
-            [-row[1] * spacing_x, -column[1] * spacing_y, -step[1], -pos[1]],
-            [row[2] * spacing_x, column[2] * spacing_y, step[2], pos[2]],
-            [0, 0, 0, 1],
-        ],
-        dtype=float,
-    )
-
-    # The LAS reorientation the engine's reader applies on top of it.
-    xyz = np.transpose(stack, (2, 1, 0))  # (cols, rows, slices)
-    start_ornt = nib.orientations.io_orientation(affine)
-    target_ornt = nib.orientations.axcodes2ornt(("L", "A", "S"))
-    to_las = nib.orientations.ornt_transform(start_ornt, target_ornt)
-    volume = nib.orientations.apply_orientation(xyz, to_las)
-    affine = affine @ nib.orientations.inv_ornt_aff(to_las, xyz.shape)
-    to_stack = nib.orientations.ornt_transform(target_ornt, start_ornt)
-
-    return volume, affine, (rows, cols), to_stack
+    # little-endian is the format's own statement, not the host's: a producer
+    # on a big-endian machine must read the file the same way it was written.
+    volume = numpy.frombuffer(raw, dtype="<f4").reshape(z, rows, columns)
+    return volume, affine, frames
 
 
 def run_engine(run_dir, nifti, task):
@@ -545,7 +427,7 @@ def contours_of(mask, limits):
 
 
 def build(workdir):
-    """The whole producer: one inference pass, two result blocks."""
+    """The whole producer: one inference pass, one rtstruct block."""
     import numpy as np
 
     workdir = pathlib.Path(workdir)
@@ -567,7 +449,12 @@ def build(workdir):
                 "max_components": MAX_COMPONENTS,
                 "max_points": MAX_POINTS,
             }[key]
-    volume, affine, (rows, cols), to_stack = volume_and_affine(workdir, manifest)
+
+    # The volume arrives assembled: rescaled, ordered and placed. This
+    # producer no longer reads the source frames or builds an affine, so it
+    # cannot disagree with clinfer about the slice order, the spacing or the
+    # rescale - there is one implementation of each and it is not this file.
+    volume, affine, source_frames = read_handoff(workdir, np)
 
     # One subdirectory of the workdir per engine run, so the nifti and the
     # tool's report sit beside the result rather than in the frames'
@@ -579,9 +466,12 @@ def build(workdir):
     import nibabel as nib
 
     nifti = run_dir / "ct.nii.gz"
-    # The engine's own reader saves its nifti in millimetre units and
-    # float64; replicating the exact conversion means replicating the
-    # dtype and the header units too, not only the array and the affine.
+    # The handoff array is [z][row][col] and its affine maps a
+    # (slice, row, col) index to a RAS point, so the pair is handed to the
+    # engine as-is: nibabel maps an array index through the affine, and the
+    # engine reorients to its own training grid and resamples the prediction
+    # back onto this input grid. Reorienting here would be this script
+    # re-implementing a transform the engine owns.
     image = nib.Nifti1Image(volume.astype(np.float64), affine)
     image.header.set_slope_inter(1, 0)
     image.header.set_xyzt_units(2)  # millimetres for xyz
@@ -603,13 +493,6 @@ def build(workdir):
             "step here would be this script inventing geometry."
         )
 
-    # The engine answers on the LAS grid. Undo the reorientation and the
-    # transpose so predicted[position] is the mask of frame `position`
-    # on the (slices, rows, cols) grid the loops below read.
-    predicted = np.transpose(
-        nib.orientations.apply_orientation(predicted, to_stack), (2, 1, 0)
-    )
-
     organs = resolve_organs(run_report, task)
 
     # TotalSegmentator's own version, for the producer block: a result that
@@ -620,14 +503,13 @@ def build(workdir):
         or "unknown"
     )
 
-    frames = manifest["frames"]
     contours = {organ["label"]: [] for organ in organs}
-    for position, frame in enumerate(frames):
+    for rank, frame_index in enumerate(source_frames):
         for organ in organs:
-            mask = (predicted[position] == organ["class_id"]).astype(np.uint8)
+            mask = (predicted[rank] == organ["class_id"]).astype(np.uint8)
             for polygon in contours_of(mask, limits):
                 contours[organ["label"]].append(
-                    {"frame": frame["index"], "points": polygon}
+                    {"frame": frame_index, "points": polygon}
                 )
 
     # The result carries an rtstruct block ONLY. The seg half was dropped
@@ -642,7 +524,7 @@ def build(workdir):
     # store_segmentation and SEG-DX-chest.py - is untouched and stays for the
     # DX chest-seg model.
     result = {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "RTSTRUCT-CT-totalseg.py",
             "script_version": "1.0.1",

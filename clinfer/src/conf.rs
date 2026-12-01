@@ -833,6 +833,16 @@ pub const DEFAULT_MAX_RESULT_BYTES: u64 = 64 * 1024 * 1024;
 /// beyond it are typos rather than deployments.
 pub const MAX_RESULT_BYTES_CEILING: u64 = 1024 * 1024 * 1024;
 
+/// The largest `runtime.max_volume_mb` this parser accepts, in MiB.
+///
+/// 16 GiB of f32 samples. The cap exists for the same reason as
+/// [`MAX_RESULT_BYTES_CEILING`]: the volume's size comes from the headers of
+/// the FETCHED data, so a corrupted `Rows`/`Columns` would otherwise reserve
+/// arbitrarily much before anything noticed. A 1024 x 1024 x 4000 volume is
+/// already past any intra-operative series this build sees, so the values
+/// above this are typos rather than deployments.
+pub const MAX_VOLUME_MB_CEILING: u64 = 16 * 1024;
+
 /// Default budget of one processor run, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u32 = 300;
 

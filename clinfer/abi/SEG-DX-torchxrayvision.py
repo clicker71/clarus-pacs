@@ -7,13 +7,13 @@ structures the model predicts, one mask entry per source frame.
 
 THE MASKS COME BACK ON THE SOURCE FRAME'S GRID. PSPNet runs at 512x512
 after a center crop of the long dimension, and this script inverts exactly
-that chain before packing, so every mask is the size and shape of the frame
-it describes. That is not a convenience: the ABI's `seg` block carries NO
-geometry at all (see ../abi/README.md 4.6), and clinfer stamps the object's
-Orientation, Position and spacing from the SOURCE instance. A mask on its
-own 512 grid laid over a 2000x2000 image would be blocky and would need the
-producer to compute geometry - which is the class of bug that put geometry
-inside clinfer in the first place.
+that chain before writing the mask, so every mask is the size and shape of
+the frame it describes. That is not a convenience: the ABI's `seg` block
+carries NO geometry at all (see ../abi/README.md 4.6), and clinfer stamps
+the object's Orientation, Position and spacing from the SOURCE instance. A
+mask on its own 512 grid laid over a 2000x2000 image would be blocky and
+would need the producer to compute geometry - which is the class of bug that
+put geometry inside clinfer in the first place.
 
 DISCLAIMER: no clinical claim is made or implied. PSPNet is a research
 model; clinfer is transport, not a diagnostic device.
@@ -246,17 +246,17 @@ def masks_on_source_grid(probabilities, height, width, threshold):
     return on_grid
 
 
-def pack_masks(binary_masks):
-    """One packed bit plane per segment, in row-major mask order."""
-    packed = []
-    for plane in binary_masks:
-        # Flattened: PS3.5 8.1 packs continuously across row ends with the
-        # padding at the end of the Value Field, so a per-row pad would put
-        # the row boundary in the wrong place whenever width % 8 != 0.
-        packed.append(
-            np.packbits(plane.astype(np.uint8).ravel(), bitorder="little").tobytes()
-        )
-    return b"".join(packed)
+def mask_planes(binary_masks):
+    """One UNPACKED 0/1 plane per segment, in row-major mask order.
+
+    clinfer owns the PS3.5 8.1 bit packing, so this producer writes one byte
+    per pixel per segment and nothing else: the bit order inside a byte, the
+    run across row ends and the end-of-field padding are decided once, by the
+    side that also writes the DICOM object.
+    """
+    return b"".join(
+        plane.astype(np.uint8).tobytes() for plane in binary_masks
+    )
 
 
 def process_batch(workdir):
@@ -318,12 +318,12 @@ def process_batch(workdir):
             )
 
         on_grid = masks_on_source_grid(probabilities, height, width, threshold)
-        payload = pack_masks(on_grid)
+        payload = mask_planes(on_grid)
 
-        expected = len(targets) * ((height * width + 7) // 8)
+        expected = len(targets) * height * width
         if len(payload) != expected:
             raise SystemExit(
-                f"frame {frame['index']}: packed {len(payload)} bytes, but "
+                f"frame {frame['index']}: wrote {len(payload)} bytes, but "
                 f"{len(targets)} segments over {height}x{width} is {expected} "
                 "bytes. Refusing to write a mask file the ABI will reject."
             )
@@ -334,7 +334,7 @@ def process_batch(workdir):
 
     category = table["category"]
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "SEG-DX-torchxrayvision.py",
             "script_version": "1.0.0",

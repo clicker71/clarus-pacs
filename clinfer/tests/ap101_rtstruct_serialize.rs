@@ -200,7 +200,7 @@ fn identity() -> RtIdentity {
 /// The fixed `result.json` for the parser window: two ROIs, one contour
 /// each, with the keys `parse_contour` accepts and no others.
 fn rtstruct_result_json() -> String {
-    r#"{"protocol": {"name": "clinfer-abi", "version": 1},
+    r#"{"protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {"script": "contour_site.py"},
         "rtstruct": {"label": "AI LUNG",
                      "name": "Site Structure Set",

@@ -17,12 +17,13 @@
 //!   RAD) settled on FHIR Questionnaire as the encoding, and
 //!   `procedure_code` / `parameters` are the UPS attributes (0040,4018) and
 //!   (0074,1210) the same service declares;
-//! - `match`, `runtime` and `outputs` are what THIS sidecar needs and no
-//!   other tool has a use for: which study a model is for, how to run it,
-//!   and what objects the run produces.
+//! - `match` and `runtime` are what THIS sidecar needs and no other tool
+//!   has a use for: which study a model is for and how to run it. `outputs`
+//!   is both: `series_description` is capability, served as the result-content
+//!   extension, while `kind` and `profile_version` stay internal.
 //!
-//! Only the first half is ever served, which is why the split is a rule and
-//! not a convention.
+//! Only capability is ever served, which is why the split is a rule and not
+//! a convention.
 //!
 //! # Why a directory
 //!
@@ -46,7 +47,7 @@ pub mod validate;
 
 pub use fhir::Answer;
 pub use schema::{
-    Anatomy, Choice, Code, InputRequirements, Model, Output, OutputCapabilities, Parameter,
+    Anatomy, Choice, Code, Input, InputRequirements, Model, Output, OutputCapabilities, Parameter,
     ParameterType, Provider, Runtime,
 };
 pub use validate::{Diagnostics, Problem};
@@ -428,12 +429,48 @@ fn parse_runtime(root: &mut Section<'_>) -> Result<Option<Runtime>> {
         Some(value) => value,
         None => crate::conf::DEFAULT_MAX_RESULT_BYTES,
     };
+    // Two spellings, no third: anything else is a typo that would otherwise
+    // select one of the two contracts by accident, and the two differ in what
+    // the script is handed rather than in degree.
+    let input = match section.opt_str("input")?.map(str::trim) {
+        None => crate::models::schema::Input::Frames,
+        Some(key) if key.eq_ignore_ascii_case("frames") => crate::models::schema::Input::Frames,
+        Some(key) if key.eq_ignore_ascii_case("volume") => crate::models::schema::Input::Volume,
+        Some(other) => {
+            return Err(ConfError::new(
+                "runtime.input",
+                format!("'{other}' is not an input kind; expected frames or volume"),
+            ));
+        }
+    };
+    let max_volume_mb = match section.opt_mib("max_volume_mb")? {
+        Some(0) => {
+            return Err(ConfError::new(
+                "runtime.max_volume_mb",
+                "0 is not a budget: omit the key to take the default",
+            ));
+        }
+        Some(value) if value > crate::conf::MAX_VOLUME_MB_CEILING => {
+            return Err(ConfError::new(
+                "runtime.max_volume_mb",
+                format!(
+                    "{value} MiB is over the {} MiB ceiling; a volume this large is a \
+                     mistyped header, not a study",
+                    crate::conf::MAX_VOLUME_MB_CEILING
+                ),
+            ));
+        }
+        Some(value) => value,
+        None => crate::abi::volume::DEFAULT_MAX_VOLUME_MB,
+    };
     section.finish("runtime")?;
     Ok(Some(Runtime {
         script,
         interpreter,
         timeout_secs,
         max_result_bytes,
+        input,
+        max_volume_mb,
     }))
 }
 

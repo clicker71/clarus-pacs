@@ -56,12 +56,14 @@ encoding_rs = { version = "0.8", optional = true }
 # All DECODERS stay optional, gated behind `transcode`.
 #
 # jpeg-decoder: pure Rust JPEG decoder (~200 KB to binary). Decode Baseline + Lossless.
+# default-features = false drops its rayon default: single-threaded decode,
+# no hidden thread pool in the transcode build.
 # jpeg-encoder: pure Rust JPEG encoder (~100 KB to binary). Encode Baseline.
 # pure_jpegls: JPEG-LS lossless + near-lossless (~20 KB). Encode + decode.
 # gated behind `transcode` like every other JPEG codec.
 # Decode uses T87-first with LegacyGo fallback; encode stays LegacyGo
 # (single switch point in codec/jpegls.rs).
-jpeg-decoder = { version = "0.3", optional = true }
+jpeg-decoder = { version = "0.3", optional = true, default-features = false }
 jpeg-encoder = "0.6"
 jpegls = { package = "pure_jpegls", version = "2", optional = true }
 
@@ -69,8 +71,20 @@ jpegls = { package = "pure_jpegls", version = "2", optional = true }
 # JPEG 2000 Part 1 + HTJ2K Part 15 via pure-Rust j2k engine.
 # Pure Rust, ~280 KB to binary. Encode + decode + HTJ2K.
 # Actively maintained (unlike the unmaintained openjpeg-sys binding).
-# 0.10 pulls j2k-native itself.
+# 0.10 pulls j2k-native itself. NOTE: j2k enables j2k-native's default
+# `parallel` feature (rayon) and exposes no feature to turn it off - the
+# JPEG2000 decode keeps a codec-internal pool. Not on the uncompressed path.
 j2k = { version = "0.10", optional = true }
+
+# JPEG XL decode (ISO/IEC 18181) - decode-only via jxl-oxide.
+# jxl-oxide is pure Rust and was already RESOLVED in Cargo.lock as an optional
+# dependency of dicom-transfer-syntax-registry (used by cltranscode, feature
+# OFF), so enabling it here resolves 0 new crates. default-features=false drops
+# the rayon thread pool (the WADO decode runs inside the already-bounded
+# TranscodePool permit, single-threaded). The three JXL transfer syntaxes
+# (.110/.111/.112) share the one decode path: jxl-oxide renders VarDCT,
+# Modular and JPEG-recompression codestreams through the same JxlImage entry.
+jxl-oxide = { version = "0.12", optional = true, default-features = false }
 
 # png is no longer a dependency (1310): the /rendered route's RGB8/Gray8
 # preview encoder is the local `src/png.rs` module - stored DEFLATE blocks,
@@ -83,7 +97,7 @@ j2k = { version = "0.10", optional = true }
 # reached through the test-only ferrite-testkit dev-dep, so this is a NORMAL
 # dependency; ap101 is first-party tooling (same copyright holder), locked to
 # a git rev like the existing testkit pins.
-ferrite-core = { git = "https://github.com/clicker71/ap101", rev = "b80ee458fdc6423f966c3a19d9764e772db6fb59" }
+ferrite-core = { git = "https://github.com/clicker71/ap101", rev = "5a02fbc119f5cadd67b2305558144ccb2cfb8426" }
 
 [dev-dependencies]
 walkdir = "2"
@@ -95,7 +109,7 @@ jpegls = { package = "pure_jpegls", version = "2" }
 
 # ap101 zero-heap gate: the A8 cas_rel_path
 # fill_buf gate. Same git source + rev as clarus-core; dev-only.
-ferrite-testkit = { git = "https://github.com/clicker71/ap101", rev = "b80ee458fdc6423f966c3a19d9764e772db6fb59" }
+ferrite-testkit = { git = "https://github.com/clicker71/ap101", rev = "5a02fbc119f5cadd67b2305558144ccb2cfb8426" }
 
 [[bench]]
 name = "jpegls_backend"
@@ -127,7 +141,7 @@ s3 = ["reqwest", "dep:sha2", "dep:bytes"]
 # (dep:jpegls below) - NOT always-on.
 transcode = [
     "j2k",
-    "dep:jpeg-decoder", "dep:jpegls",
+    "dep:jpeg-decoder", "dep:jpegls", "dep:jxl-oxide",
 ]
 
 

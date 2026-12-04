@@ -145,12 +145,15 @@ fn built_workdir(parent: &Path) -> workdir::Workdir {
             width: 2,
             height: 2,
             bits: 8,
+            bits_stored: 8,
             signed: false,
             photometric: "MONOCHROME2",
             pixel_spacing: None,
             slice_spacing: None,
             position: None,
             orientation: None,
+            rescale: None,
+            modality_lut_sequence: false,
         },
         Frame {
             sop_uid: "1.2.3.2",
@@ -158,12 +161,15 @@ fn built_workdir(parent: &Path) -> workdir::Workdir {
             width: 2,
             height: 2,
             bits: 8,
+            bits_stored: 8,
             signed: false,
             photometric: "MONOCHROME2",
             pixel_spacing: None,
             slice_spacing: None,
             position: None,
             orientation: None,
+            rescale: None,
+            modality_lut_sequence: false,
         },
     ];
     workdir::build(
@@ -182,6 +188,102 @@ fn built_workdir(parent: &Path) -> workdir::Workdir {
     .expect("workdir")
 }
 
+#[test]
+fn a_twelve_bit_signed_frame_decodes_from_its_stored_width() {
+    let python = require_python!();
+    // The reader's decode path needs numpy; skip on a machine without it
+    // rather than fail the build.
+    let has_numpy = Command::new(&python)
+        .arg("-c")
+        .arg("import numpy")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !has_numpy {
+        eprintln!("skipping: numpy is not available");
+        return;
+    }
+    let scratch = Scratch::new("bits-stored");
+    let parent = scratch.path().join("state");
+    // One 12-bit signed sample stored as 0x0FFF in a 16-bit word: -1 when
+    // decoded at the STORED width, +4095 at the allocated width. The
+    // manifest is the only place the raw reader can learn the width from.
+    let frames = [Frame {
+        sop_uid: "1.2.3.1",
+        bytes: &[0xFF, 0x0F],
+        width: 1,
+        height: 1,
+        bits: 16,
+        bits_stored: 12,
+        signed: true,
+        photometric: "MONOCHROME2",
+        pixel_spacing: None,
+        slice_spacing: None,
+        position: None,
+        orientation: None,
+        rescale: None,
+        modality_lut_sequence: false,
+    }];
+    let built = workdir::build(
+        &parent,
+        "bits-stored",
+        clinfer::abi::StudyContext {
+            uid: "1.2.3".to_string(),
+            description: None,
+            modalities: vec!["CT".to_string()],
+            body_part: None,
+        },
+        &frames,
+        "0.3.0",
+        1,
+    )
+    .expect("workdir");
+
+    // The decode path the readers share: the manifest's bits_stored plus the
+    // sign-extension in SEG-DX-chest.py. Importing the REAL helper - not a
+    // copy - is what keeps this honest: if the reader's helper regresses,
+    // this test goes red.
+    let abi_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("abi");
+    let script = scratch.script(
+        "decode.py",
+        r#"
+import importlib.util, json, pathlib, sys
+import numpy as np
+
+workdir = pathlib.Path(sys.argv[1])
+abi = pathlib.Path(sys.argv[2])
+manifest = json.loads((workdir / "manifest.json").read_text(encoding="utf-8"))
+frame = manifest["frames"][0]
+assert frame["bits"] == 16, "allocated width must be 16"
+assert frame["bits_stored"] == 12, "the manifest must publish the stored width"
+
+spec = importlib.util.spec_from_file_location("chest_seg", abi / "SEG-DX-chest.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+raw = (workdir / "frames" / frame["file"]).read_bytes()
+image = np.frombuffer(raw, dtype=np.int16).reshape(frame["height"], frame["width"])
+decoded = mod.sign_extend(image, frame["bits"], frame.get("signed", False), frame.get("bits_stored"))
+assert int(decoded[0, 0]) == -1, "0x0FFF at 12 bits stored must decode as -1, not +4095"
+print("OK")
+"#,
+    );
+
+    let output = Command::new(&python)
+        .arg(&script)
+        .arg(&built.path)
+        .arg(&abi_dir)
+        .output()
+        .expect("the decode runs");
+    assert!(
+        output.status.success(),
+        "decode failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "OK");
+}
+
 /// A processor that echoes its own context and writes a valid result.
 const ECHO: &str = r#"
 import json, os, pathlib, sys
@@ -196,7 +298,7 @@ def main():
         )
         files.append({"file": frame["file"]})
     result = {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {"script": "echo.py", "script_version": "9.9.9"},
         "derived": {"files": files},
     }
@@ -295,7 +397,7 @@ for frame in manifest["frames"]:
     (workdir / frame["file"]).write_bytes(b"\x00" * 16)
     files.append({"file": frame["file"], "width": 4, "height": 4, "bits": 8})
 (workdir / "result.json").write_text(json.dumps({
-    "protocol": {"name": "clinfer-abi", "version": 1},
+    "protocol": {"name": "clinfer-abi", "version": 2},
     "producer": {"script": "DERIVED-upscale.py"},
     "derived": {"files": files},
 }))
@@ -337,14 +439,16 @@ import json, pathlib, sys
 
 workdir = pathlib.Path(sys.argv[1])
 manifest = json.loads((workdir / "manifest.json").read_text())
-# A 2x2 mask is one byte per row (2 columns pad to 1), so two bytes a frame.
+# A 2x2 mask is one UNPACKED byte per pixel - four bytes of 0/1. clinfer
+# owns the PS3.5 8.1 packing when it writes the SEG, so the producer never
+# packs.
 files = []
 for index, frame in enumerate(manifest["frames"]):
     name = "mask-%d.raw" % index
-    (workdir / name).write_bytes(bytes([0b1010_0000, 0b0101_0000]))
+    (workdir / name).write_bytes(bytes([0, 1, 0, 1]))
     files.append({"file": name, "frame": index + 1})
 (workdir / "result.json").write_text(json.dumps({
-    "protocol": {"name": "clinfer-abi", "version": 1},
+    "protocol": {"name": "clinfer-abi", "version": 2},
     "producer": {"script": "SEG-threshold.py"},
     "seg": {
         "segments": [{
@@ -392,6 +496,20 @@ fn a_segmentation_result_is_read_back_with_its_segments_and_masks() {
     assert_eq!(seg.files.len(), 2);
     assert_eq!(seg.files[0].frame, 1);
     assert_eq!(seg.files[1].frame, 2);
+    // The read-back must see the BYTES, not only the metadata: a producer
+    // that wrote a packed or wrong payload would still satisfy everything
+    // above. The fixture is 2x2, one unpacked byte per pixel, value 0 or 1
+    // (the producer's contract; the SEG writer packs afterwards).
+    for file in &seg.files {
+        let mask = std::fs::read(built.path.join(&file.file))
+            .unwrap_or_else(|error| panic!("{} is declared but unreadable: {error}", file.file));
+        assert_eq!(
+            mask,
+            [0, 1, 0, 1],
+            "{} must be the unpacked 2x2 0/1 plane",
+            file.file
+        );
+    }
 }
 
 #[test]
@@ -434,7 +552,7 @@ import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 manifest = json.loads((workdir / "manifest.json").read_text())
 # A VALID result, written and even sized correctly...
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "fail.py"},
           "derived": {"files": [{"file": f["file"]} for f in manifest["frames"]]}}
 for frame in manifest["frames"]:
@@ -528,7 +646,7 @@ fn an_oversized_result_is_refused_by_size_and_says_so() {
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 path = workdir / "result.json"
-head = json.dumps({"protocol": {"name": "clinfer-abi", "version": 1},
+head = json.dumps({"protocol": {"name": "clinfer-abi", "version": 2},
                    "producer": {"script": "oversize.py"}}).encode()
 with open(path, "wb") as handle:
     handle.write(head)
@@ -585,7 +703,7 @@ fn a_larger_model_budget_admits_what_the_default_refuses() {
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 (pathlib.Path(workdir) / "result.json").write_bytes(
-    json.dumps({"protocol": {"name": "clinfer-abi", "version": 1},
+    json.dumps({"protocol": {"name": "clinfer-abi", "version": 2},
                 "producer": {"script": "padded.py"}}).encode()
     + b" " * 65536
 )
@@ -650,7 +768,7 @@ workdir = pathlib.Path(sys.argv[1])
 # A MINIMAL result the schema accepts: the point of this test is WHEN the
 # file is read, not what it holds, and an invented key would make it fail
 # for the wrong reason.
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "slow.py"}}
 tmp = workdir / "result.json.tmp"
 # Several pauses, so any early reader has a wide window to catch nothing.
@@ -696,7 +814,7 @@ fn a_result_with_an_unknown_key_is_refused() {
         r#"
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "extra.py"},
           "surprise": {"anything": 1}}
 (workdir / "result.json").write_text(json.dumps(result))
@@ -747,7 +865,17 @@ result = {"protocol": {"name": "clinfer-abi", "version": 99},
     match report.outcome {
         Outcome::NoResult(message) => {
             assert!(message.contains("99"), "the declared version: {message}");
-            assert!(message.contains('1'), "and the supported one: {message}");
+            // The SUPPORTED version, taken from the constant rather than
+            // spelled as a literal: a bare digit stopped being a check the
+            // moment the mask encoding moved this build to version 2, because
+            // "1" then appeared in nothing the message said.
+            assert!(
+                message.contains(&format!(
+                    "version {}",
+                    clinfer::abi::schema::PROTOCOL_VERSION
+                )),
+                "and the supported one: {message}"
+            );
         }
         other => panic!("a version mismatch must be refused, got {other:?}"),
     }
@@ -764,7 +892,7 @@ fn a_result_that_escapes_the_workdir_is_refused_at_the_seam() {
         r#"
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "escape.py"},
           "derived": {"files": [{"file": "../outside.raw"}]}}
 (workdir / "result.json").write_text(json.dumps(result))
@@ -804,7 +932,7 @@ import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 for index in range(3):
     sys.stderr.write("line %d\n" % index)
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "chatty.py"}}
 (workdir / "result.json").write_text(json.dumps(result))
 "#,
@@ -839,7 +967,7 @@ import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 sys.stderr.write("X" * 20000 + "\n")
 sys.stderr.write("after\n")
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "longline.py"}}
 (workdir / "result.json").write_text(json.dumps(result))
 "#,
@@ -889,7 +1017,7 @@ workdir = pathlib.Path(sys.argv[1])
 line = "Y" * 200 + "\n"
 for _ in range(1000):
     sys.stderr.write(line)
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "flood.py"}}
 (workdir / "result.json").write_text(json.dumps(result))
 "#,
@@ -1054,7 +1182,7 @@ fn a_result_written_after_the_process_exits_is_still_read() {
         r#"
 import json, pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
-result = {"protocol": {"name": "clinfer-abi", "version": 1},
+result = {"protocol": {"name": "clinfer-abi", "version": 2},
           "producer": {"script": "delayed.py"},
           "sr": {"text": "read after exit"}}
 (workdir / "result.json").write_text(json.dumps(result))
@@ -1093,6 +1221,75 @@ fn the_shipped_example_scripts_have_the_process_batch_shape() {
             "{name} is runnable by hand, which is the transparency feature"
         );
         assert!(text.contains("result.json"), "{name} writes the result");
+    }
+}
+
+#[test]
+fn the_seg_producers_no_longer_pack_the_masks_themselves() {
+    // The packing twin: three 2-D SEG producers each used to carry their own
+    // `numpy.packbits` copy of PS3.5 8.1. The rule now lives once, in
+    // `clinfer/src/seg.rs`, so a producer that brought its copy back would be
+    // the second implementation the migration removed. Structural rather than
+    // behavioural for the same reason as the monai gate: two copies agree
+    // until one is edited, and no byte comparison catches that.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("abi");
+    for name in [
+        "SEG-threshold.py",
+        "SEG-DX-chest.py",
+        "SEG-DX-torchxrayvision.py",
+    ] {
+        let text = std::fs::read_to_string(root.join(name))
+            .unwrap_or_else(|error| panic!("{name} is shipped: {error}"));
+        assert!(
+            !text.contains("packbits"),
+            "{name} must not pack its own masks"
+        );
+        assert!(
+            !text.contains("pack_mask"),
+            "{name} must not keep a packing helper"
+        );
+        assert!(
+            text.contains("\"version\": 2"),
+            "{name} declares protocol version 2: unpacked masks"
+        );
+    }
+}
+
+#[test]
+fn every_shipped_producer_declares_protocol_version_2() {
+    // `PROTOCOL_VERSION` moved to 2 when the mask layout changed, and
+    // `check_protocol` refuses anything else, so a producer still stamped 1
+    // is refused at run time with "the script implements version 1". This
+    // enumerates the whole shipped set - including the ten that carried the
+    // v1 stamp - so the next producer added or re-stamped back to 1 is
+    // caught here rather than by the first site that configures it.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("abi");
+    for name in [
+        "DERIVED-clahe.py",
+        "DERIVED-upscale.py",
+        "PR-cxr10-detect.py",
+        "PR-openvino-detect.py",
+        "RTSTRUCT-contours.py",
+        "RTSTRUCT-CT-totalseg.py",
+        "SR-DX-SCOORD-torchxrayvision.py",
+        "SR-DX-torchxrayvision-regions.py",
+        "SR-llm.py",
+        "SR-opacity.py",
+        "STL-mesh.py",
+        "SEG-threshold.py",
+        "SEG-DX-chest.py",
+        "SEG-DX-torchxrayvision.py",
+    ] {
+        let text = std::fs::read_to_string(root.join(name))
+            .unwrap_or_else(|error| panic!("{name} is shipped: {error}"));
+        assert!(
+            text.contains("\"version\": 2"),
+            "{name} declares protocol version 2"
+        );
+        assert!(
+            !text.contains("\"version\": 1"),
+            "{name} still declares protocol version 1"
+        );
     }
 }
 

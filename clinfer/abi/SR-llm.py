@@ -114,7 +114,7 @@ def process_batch(workdir):
     text = answer["choices"][0]["message"]["content"].strip()
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "SR-llm.py",
             "script_version": "1.0.0",

@@ -102,8 +102,8 @@ impl Drop for Scratch {
 /// bytes are clearer than an encoder call. Lengths are computed from the
 /// values, so an edit cannot leave a length lying.
 ///
-/// There is NO file meta group, and that is deliberate: `pixels::find_tag`
-/// walks from byte 132 (past the preamble and the `DICM` magic), which is
+/// There is NO file meta group, and that is deliberate: the top-level walk
+/// starts at byte 132 (past the preamble and the `DICM` magic), which is
 /// where a dataset with no meta group starts. The reader is the subject
 /// here, so the fixture is built to the shape it accepts - a meta group
 /// would have to be skipped and this reader does not skip one.
@@ -415,6 +415,23 @@ workdir = pathlib.Path(sys.argv[1])
     )
 }
 
+/// The UNPACKED plane a producer now writes, for a given packed bit pattern.
+///
+/// The producers in these tests used to write the packed bytes themselves and
+/// still must produce the same SEG, so each fixture states the bit pattern it
+/// wants and this expands it to one byte per pixel - oldest bit first, which
+/// is the order `pack_plane` reads back. The assertions on the stored object
+/// are therefore UNCHANGED: they still pin the packed bytes, and they now also
+/// prove the Rust packing reproduces what the producer used to send.
+fn unpacked(packed: &[u8], pixels: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels);
+    for index in 0..pixels {
+        let bit = (packed[index / 8] >> (index % 8)) & 1;
+        out.push(bit);
+    }
+    out
+}
+
 /// The `seg` result body for one segment and one mask per frame.
 fn seg_body(masks: &[(&str, u32)]) -> String {
     let files: Vec<String> = masks
@@ -422,7 +439,7 @@ fn seg_body(masks: &[(&str, u32)]) -> String {
         .map(|(name, frame)| format!(r#"{{"file": "{name}", "frame": {frame}}}"#))
         .collect();
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "SEG-threshold.py"}},
              "seg": {{"segments": [{{"label": "THRESHOLD",
                  "category": {{"code": "M-01000", "scheme": "SRT",
@@ -435,14 +452,19 @@ fn seg_body(masks: &[(&str, u32)]) -> String {
     )
 }
 
-/// The `seg` result body for TWO segments, one frame, one mask file.
+/// The `seg` result body for two segments, with one mask file per source frame.
 ///
 /// The file holds both bit planes one after the other: the schema ties a
 /// file to a FRAME, and the worker splits it into one frame per segment
 /// (C.8.20.3.1: a BINARY frame is one bit plane of one segment).
-fn two_segment_body(mask: &str) -> String {
+fn two_segment_body(masks: &[(&str, u32)]) -> String {
+    let files = masks
+        .iter()
+        .map(|(mask, frame)| format!(r#"{{"file": "{mask}", "frame": {frame}}}"#))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "SEG-DX-chest.py"}},
              "seg": {{"segments": [
                  {{"label": "RIGHT_LUNG",
@@ -452,7 +474,7 @@ fn two_segment_body(mask: &str) -> String {
                    "category": {{"code": "T-D0050", "scheme": "SRT", "meaning": "Anatomical Structure"}},
                    "type": {{"code": "T-32000", "scheme": "SRT", "meaning": "Heart"}},
                    "color": [0, 200, 0]}}],
-               "files": [{{"file": "{mask}", "frame": 1}}]}}}}"#
+               "files": [{files}]}}}}"#
     )
 }
 
@@ -490,7 +512,7 @@ fn rtstruct_body(rois: &[RoiSpec<'_>]) -> String {
         ));
     }
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "contour.py"}},
              "rtstruct": {{"label": "AI LUNG", "name": "AI Structure Set",
                            "rois": [{}]}}}}"#,
@@ -510,7 +532,7 @@ fn boxes_body(entries: &[(&str, u32, f64)]) -> String {
         })
         .collect();
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "boxes.py", "model": "yolo"}},
              "pr": {{"boxes": [{}]}}}}"#,
         boxes.join(",")
@@ -804,7 +826,7 @@ fn contours_body(entries: &[(&str, u32)]) -> String {
         })
         .collect();
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "contours.py"}},
              "pr": {{"contours": [{}]}}}}"#,
         contours.join(",")
@@ -966,7 +988,7 @@ fn the_report_text_is_stored_verbatim() {
     let scratch = Scratch::new("sr");
     let text = "No acute cardiopulmonary process.\nSecond line.";
     let body = format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "report.py"}},
              "sr": {{"text": {text:?}}}}}"#
     );
@@ -1012,7 +1034,7 @@ fn an_empty_report_text_stores_nothing() {
     // study that says nothing.
     let python = require_python!();
     let scratch = Scratch::new("sr-blank");
-    let body = r#"{"protocol": {"name": "clinfer-abi", "version": 1},
+    let body = r#"{"protocol": {"name": "clinfer-abi", "version": 2},
                    "producer": {"script": "report.py"},
                    "sr": {"text": "   "},
                    "pr": {"boxes": [{"label": "A", "x1": 1, "y1": 1, "x2": 2, "y2": 2}]}}"#;
@@ -1219,7 +1241,7 @@ workdir = pathlib.Path(sys.argv[1])
 /// The `stl` result body naming one file.
 fn stl_body(name: &str) -> String {
     format!(
-        r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+        r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
              "producer": {{"script": "STL-mesh.py"}},
              "stl": {{"file": "{name}"}}}}"#
     )
@@ -1454,9 +1476,12 @@ fn a_segmentation_is_stored_with_its_masks_packed_verbatim() {
     let scratch = Scratch::new("seg-happy");
     let first = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
     let second = source_instance("1.2.3.4.5.2", &[5, 6, 7, 8]);
-    // A 2x2 mask is one byte per row, so two bytes a frame.
-    let mask_one: Vec<u8> = vec![0b1010_0000, 0b0101_0000];
-    let mask_two: Vec<u8> = vec![0b1100_0000, 0b0011_0000];
+    // A 2x2 mask is four bits, one byte: PS3.5 8.1 packs the bits straight
+    // across the row ends and pads only at the end of the Value Field. The
+    // producer writes the four PIXELS; `unpacked` expands the pattern it used
+    // to send so the stored object below is asserted on the same bytes.
+    let mask_one: Vec<u8> = unpacked(&[0b1010_1010], 4);
+    let mask_two: Vec<u8> = unpacked(&[0b1100_0011], 4);
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1496,15 +1521,19 @@ fn a_segmentation_is_stored_with_its_masks_packed_verbatim() {
     );
     let object = segments[0];
 
-    // The masks, concatenated in frame order and unchanged.
+    // The masks as ONE continuous bit stream (PS3.5 8.1: "the individual
+    // Frames are not padded ... padding bits (if necessary) applied to the
+    // complete Value Field"). The two planes are four bits each, so the
+    // SECOND frame starts in the middle of the first byte and the whole
+    // Value Field is one byte plus the even-length pad - not two bytes.
     let payload = pixel_data(object).expect("pixel data");
-    let mut expected = mask_one.clone();
-    expected.extend_from_slice(&mask_two);
     assert_eq!(
         payload,
-        expected.as_slice(),
-        "the masks are copied verbatim"
+        [0x3A, 0x00],
+        "frame 1's nibble low (0xA), frame 2's nibble above it (0x3), then the pad"
     );
+    assert_eq!(payload[0] & 0x0F, 0xA, "frame 1 decodes from bits 0..4");
+    assert_eq!(payload[0] >> 4, 0x3, "frame 2 decodes from bits 4..8");
 
     // Bits Allocated 1, and the photometric a segmentation declares.
     let at = find_subslice(object, &[0x28, 0x00, 0x00, 0x01]).expect("(0028,0100)");
@@ -1598,6 +1627,102 @@ fn a_segmentation_is_stored_with_its_masks_packed_verbatim() {
     );
 }
 
+/// The 3x3 example `abi/README.md` documents, written by the real SEG writer.
+///
+/// Two frames of 9 bits each: `101 000 011` then `111 000 000`. Per-file
+/// padding would make 2 bytes per frame, so the README claims 12 bytes under
+/// naive file concatenation (3 segments x ... ) against 3 when the bits are
+/// packed continuously. This gate pins the number the documentation promises,
+/// so the example cannot drift away from the writer while both look plausible.
+#[test]
+fn the_readme_three_by_three_example_is_the_stream_the_writer_emits() {
+    let python = require_python!();
+    let scratch = Scratch::new("seg-3x3");
+    // A 3x3 study: Rows 3, Columns 3, 8 bits, one sample - the same shape the
+    // README's table describes.
+    let instance = |uid: &str| -> Vec<u8> {
+        let mut out = vec![0u8; 128];
+        out.extend_from_slice(b"DICM");
+        out.extend_from_slice(&element(0x0008, 0x0005, b"CS", b"ISO_IR 192"));
+        out.extend_from_slice(&element(
+            0x0008,
+            0x0016,
+            b"UI",
+            b"1.2.840.10008.5.1.4.1.1.1.1\0",
+        ));
+        let padded = if uid.len().is_multiple_of(2) {
+            uid.to_string()
+        } else {
+            format!("{uid}\0")
+        };
+        out.extend_from_slice(&element(0x0008, 0x0018, b"UI", padded.as_bytes()));
+        out.extend_from_slice(&element(0x0008, 0x0060, b"CS", b"DX"));
+        out.extend_from_slice(&element(0x0028, 0x0002, b"US", &1u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0004, b"CS", b"MONOCHROME2"));
+        out.extend_from_slice(&element(0x0028, 0x0010, b"US", &3u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0011, b"US", &3u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0100, b"US", &8u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0101, b"US", &8u16.to_le_bytes()));
+        out.extend_from_slice(&element(0x0028, 0x0103, b"US", &0u16.to_le_bytes()));
+        // 3x3 at 8 bits is nine bytes, padded to even.
+        out.extend_from_slice(&element(0x7FE0, 0x0010, b"OW", &[0u8; 10]));
+        out
+    };
+    let first = instance("1.2.3.4.5.1");
+    let second = instance("1.2.3.4.5.2");
+    // Row-major, LSB first within each byte: the README's `101 000 011` is
+    // bits 0, 2 and 7, so the low byte is 0b1000_0101 and the next is 0x01.
+    let mask_one: Vec<u8> = unpacked(&[0b1000_0101, 0b0000_0001], 9);
+    let mask_two: Vec<u8> = unpacked(&[0b0000_0111, 0b0000_0000], 9);
+    let script = scratch.script(
+        "seg.py",
+        &seg_script(
+            &[
+                ("mask-1.raw", mask_one.clone()),
+                ("mask-2.raw", mask_two.clone()),
+            ],
+            &seg_body(&[("mask-1.raw", 1), ("mask-2.raw", 2)]),
+        ),
+    );
+    let conf = external_conf(scratch.path(), &script, &python);
+    let fake = FakeOrigin::start(
+        Answers::new(&[first, second], &["1.2.3.4.5.1", "1.2.3.4.5.2"]).then(success_tail(1)),
+    );
+    let counters = std::sync::Arc::new(Counters::default());
+    let (channels, models) = topology(&origin(&fake), &conf, &counters);
+    let outcome = worker::process(&origin(&fake), &conf, "1.2.3", &counters, &channels);
+    for handle in models.join() {
+        let _ = handle.join();
+    }
+    assert!(matches!(outcome, worker::Processed::Claimed), "{outcome:?}");
+
+    let stored = stored_objects(&fake);
+    let segments = objects_of_class(&stored, SEG_CLASS);
+    let object = segments.first().expect("one segmentation");
+    let payload = pixel_data(object).expect("pixel data");
+
+    // 18 bits is ceil(18/8) = 3 bytes, and the Value Field must be even, so
+    // the length is 4 and the last byte is the pad.
+    assert_eq!(payload.len(), 4, "18 bits is 3 bytes, padded once to 4");
+    assert_eq!(
+        &payload[..3],
+        [0x85, 0x0F, 0x00],
+        "the README's continuous stream: frame 2 starts at bit 9 (PS3.5 8.1.1), \
+         not at the next byte of its own file"
+    );
+    // And the claim the README makes about reading it back.
+    let mut second_bits = String::new();
+    for at in 9..18 {
+        let byte = payload[at / 8];
+        second_bits.push(if (byte >> (at % 8)) & 1 == 1 {
+            '1'
+        } else {
+            '0'
+        });
+    }
+    assert_eq!(second_bits, "111000000", "frame 2 decodes from bit 9");
+}
+
 #[test]
 fn a_segmentation_copies_the_sources_spacing_and_plane_positions() {
     // The source declares a physical spacing, a slice spacing and a
@@ -1621,8 +1746,8 @@ fn a_segmentation_copies_the_sources_spacing_and_plane_positions() {
         b"1.5\\2.5\\3",
         &[5, 6, 7, 8],
     );
-    let mask_one: Vec<u8> = vec![0b1010_0000, 0b0101_0000];
-    let mask_two: Vec<u8> = vec![0b1100_0000, 0b0011_0000];
+    let mask_one: Vec<u8> = unpacked(&[0b1010_1010], 4);
+    let mask_two: Vec<u8> = unpacked(&[0b1100_0011], 4);
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1675,15 +1800,19 @@ fn a_two_segment_mask_carries_both_bit_planes() {
     let python = require_python!();
     let scratch = Scratch::new("seg-two");
     let only = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
-    // A 2x2 frame is one byte per row, so a plane is 2 bytes and a file
-    // with two segments is 4.
-    let plane_one: Vec<u8> = vec![0b1010_0000, 0b0101_0000];
-    let plane_two: Vec<u8> = vec![0b0000_0011, 0b0000_1100];
+    // A 2x2 frame is four bits, so a plane is ONE byte and a file with two
+    // segments is two (PS3.5 8.1: the padding goes at the end of the Value
+    // Field, not at the end of every row).
+    let plane_one: Vec<u8> = unpacked(&[0b1010_1010], 4);
+    let plane_two: Vec<u8> = unpacked(&[0b0000_1111], 4);
     let mut mask = plane_one.clone();
     mask.extend_from_slice(&plane_two);
     let script = scratch.script(
         "seg.py",
-        &seg_script(&[("both.raw", mask.clone())], &two_segment_body("both.raw")),
+        &seg_script(
+            &[("both.raw", mask.clone())],
+            &two_segment_body(&[("both.raw", 1)]),
+        ),
     );
     let conf = external_conf(scratch.path(), &script, &python);
     let fake = FakeOrigin::start(Answers::new(&[only], &["1.2.3.4.5.1"]).then(success_tail(1)));
@@ -1700,12 +1829,17 @@ fn a_two_segment_mask_carries_both_bit_planes() {
         .into_iter()
         .next()
         .expect("a segmentation");
-    // Both planes reach Pixel Data, in order, unchanged.
+    // Both planes reach Pixel Data, in order, as ONE continuous bit stream:
+    // four bits each, so the second segment's plane continues inside the
+    // same byte and only the Value Field is padded (PS3.5 8.1).
+    let payload = pixel_data(object).expect("pixel data");
     assert_eq!(
-        pixel_data(object).expect("pixel data"),
-        mask.as_slice(),
-        "both bit planes are copied verbatim"
+        payload,
+        [0xFA, 0x00],
+        "segment 1's 0xA low, segment 2's 0xF above it, then the even-length pad"
     );
+    assert_eq!(payload[0] & 0x0F, 0xA, "segment 1 decodes from bits 0..4");
+    assert_eq!(payload[0] >> 4, 0xF, "segment 2 decodes from bits 4..8");
     // One frame per (source, segment): two frames, each naming its
     // segment in its per-frame Segment Identification item.
     assert_eq!(
@@ -1759,8 +1893,8 @@ fn the_declared_frames_decide_which_mask_goes_where() {
     let scratch = Scratch::new("seg-order");
     let first = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
     let second = source_instance("1.2.3.4.5.2", &[5, 6, 7, 8]);
-    let mask_one: Vec<u8> = vec![0xAA, 0xAA];
-    let mask_two: Vec<u8> = vec![0x55, 0x55];
+    let mask_one: Vec<u8> = unpacked(&[0xaa], 4);
+    let mask_two: Vec<u8> = unpacked(&[0x55], 4);
     // Declared second-then-first, so frame 1 must carry mask-one.
     let script = scratch.script(
         "seg.py",
@@ -1790,13 +1924,15 @@ fn the_declared_frames_decide_which_mask_goes_where() {
         .next()
         .expect("a segmentation");
     let payload = pixel_data(object).expect("pixel data");
-    let mut expected = mask_one.clone();
-    expected.extend_from_slice(&mask_two);
+    // One continuous stream: frame 1's 0xA low, frame 2's 0x5 above it.
     assert_eq!(
         payload,
-        expected.as_slice(),
-        "frame 1's mask comes first regardless of the order they were declared"
+        [0x5A, 0x00],
+        "frame 1's mask comes first regardless of the order they were declared, \
+         packed continuously with frame 2's above it"
     );
+    assert_eq!(payload[0] & 0x0F, 0xA, "frame 1 decodes from bits 0..4");
+    assert_eq!(payload[0] >> 4, 0x5, "frame 2 decodes from bits 4..8");
 }
 
 #[test]
@@ -1807,7 +1943,10 @@ fn a_mask_of_the_wrong_size_cancels_the_cycle() {
     let python = require_python!();
     let scratch = Scratch::new("seg-size");
     let only = source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]);
-    // Two bytes is right for a 2x2 frame; three is not.
+    // One byte is right for a 2x2 frame; three is not.
+    // One UNPACKED plane is one byte per pixel of a 2x2 frame, so four;
+    // three is wrong. The expected size in the refusal is four, not the one
+    // byte a bit-packed plane would have been.
     let script = scratch.script(
         "seg.py",
         &seg_script(
@@ -1831,10 +1970,13 @@ fn a_mask_of_the_wrong_size_cancels_the_cycle() {
         worker::Processed::Canceled(reason) => {
             assert!(reason.contains("3 bytes"), "{reason}");
             assert!(
-                reason.contains("2 bytes"),
+                reason.contains("4 bytes"),
                 "names the expected size: {reason}"
             );
-            assert!(reason.contains("1-bit mask"), "{reason}");
+            assert!(
+                reason.contains("0/1 mask"),
+                "and the encoding the size is of: {reason}"
+            );
         }
         other => panic!("expected a cancel, got {other:?}"),
     }
@@ -1857,7 +1999,7 @@ fn a_mask_count_that_disagrees_with_the_study_cancels_the_cycle() {
     let script = scratch.script(
         "seg.py",
         &seg_script(
-            &[("mask.raw", vec![0xAA, 0xAA])],
+            &[("mask.raw", unpacked(&[0xAA, 0xAA], 8))],
             &seg_body(&[("mask.raw", 1)]),
         ),
     );
@@ -1945,7 +2087,7 @@ workdir = pathlib.Path(sys.argv[1])
 (workdir / "result.json").write_text({body:?})
 "#,
         body = format!(
-            r#"{{"protocol": {{"name": "clinfer-abi", "version": 1}},
+            r#"{{"protocol": {{"name": "clinfer-abi", "version": 2}},
                  "producer": {{"script": "DERIVED-upscale.py"}},
                  "derived": {{"files": [{{"file": "0000.raw",
                      "width": {width}, "height": {height}}}]}}}}"#
@@ -2032,7 +2174,7 @@ import pathlib, sys
 workdir = pathlib.Path(sys.argv[1])
 (workdir / "0000.raw").write_bytes(bytes(9))
 (workdir / "result.json").write_text(
-    '{"protocol": {"name": "clinfer-abi", "version": 1},'
+    '{"protocol": {"name": "clinfer-abi", "version": 2},'
     ' "producer": {"script": "filter.py"},'
     ' "derived": {"files": [{"file": "0000.raw"}]}}')
 "#,
@@ -2587,7 +2729,7 @@ fn a_structure_set_with_no_rois_is_not_stored() {
     let script = scratch.script(
         "contour.py",
         &result_script(
-            r#"{"protocol": {"name": "clinfer-abi", "version": 1},
+            r#"{"protocol": {"name": "clinfer-abi", "version": 2},
                 "producer": {"script": "contour.py"}}"#,
         ),
     );
@@ -2769,4 +2911,46 @@ fn patient_polygon(
         }
     }
     values.join("\\")
+}
+
+#[test]
+fn seg_regression_packs_each_sources_segments_before_advancing_to_the_next_source() {
+    let python = require_python!();
+    let scratch = Scratch::new("seg-source-and-segment-order");
+    let sources = [
+        source_instance("1.2.3.4.5.1", &[1, 2, 3, 4]),
+        source_instance("1.2.3.4.5.2", &[5, 6, 7, 8]),
+    ];
+    // Each 2x2 source supplies two distinct four-pixel planes. Declare the
+    // files in reverse order to distinguish frame order from list order.
+    let script = scratch.script(
+        "seg.py",
+        &seg_script(
+            &[
+                ("first.raw", vec![1, 0, 0, 0, 0, 1, 0, 0]),
+                ("second.raw", vec![0, 0, 1, 0, 0, 0, 0, 1]),
+            ],
+            &two_segment_body(&[("second.raw", 2), ("first.raw", 1)]),
+        ),
+    );
+    let conf = external_conf(scratch.path(), &script, &python);
+    let fake = FakeOrigin::start(
+        Answers::new(&sources, &["1.2.3.4.5.1", "1.2.3.4.5.2"]).then(success_tail(1)),
+    );
+    let counters = std::sync::Arc::new(Counters::default());
+    let (channels, models) = topology(&origin(&fake), &conf, &counters);
+    let outcome = worker::process(&origin(&fake), &conf, "1.2.3", &counters, &channels);
+    for handle in models.join() {
+        let _ = handle.join();
+    }
+    assert!(matches!(outcome, worker::Processed::Claimed), "{outcome:?}");
+
+    let stored = stored_objects(&fake);
+    let segments = objects_of_class(&stored, SEG_CLASS);
+    assert_eq!(segments.len(), 1);
+    let object = segments[0];
+    assert_eq!(tag_text(object, 0x0028, 0x0008).as_deref(), Some("4"));
+    // Low nibble first: 1, 2 from source 1, then 4, 8 from source 2.
+    // The stream already has even length, so no pad byte is needed.
+    assert_eq!(pixel_data(object), Some([0x21, 0x84].as_slice()));
 }

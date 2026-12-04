@@ -751,7 +751,8 @@ fn read_scalars_in_range(
             if value_start > end {
                 return;
             }
-            let sq_end = undefined_extent(data, value_start, end, syntax).unwrap_or(end);
+            let sq_end =
+                undefined_extent(data, value_start, end, syntax, OpenKind::Sequence).unwrap_or(end);
             (value_start, sq_end)
         } else {
             let value_end = value_start.saturating_add(length as usize);
@@ -924,7 +925,7 @@ fn collect_referenced_sops_within(
                 }
             };
             let value_end = if length == tags::UNDEFINED_LENGTH {
-                undefined_extent(data, value_start, end, syntax).unwrap_or(end)
+                undefined_extent(data, value_start, end, syntax, OpenKind::Sequence).unwrap_or(end)
             } else {
                 value_start.saturating_add(length as usize).min(end)
             };
@@ -960,7 +961,7 @@ fn collect_referenced_sops_within(
                 }
             };
             let value_end = if length == tags::UNDEFINED_LENGTH {
-                undefined_extent(data, value_start, end, syntax).unwrap_or(end)
+                undefined_extent(data, value_start, end, syntax, OpenKind::Sequence).unwrap_or(end)
             } else {
                 value_start.saturating_add(length as usize).min(end)
             };
@@ -1053,7 +1054,7 @@ fn element_extent_end(
         }
     };
     if length == tags::UNDEFINED_LENGTH {
-        let sq_end = undefined_extent(data, value_start, end, syntax)?;
+        let sq_end = undefined_extent(data, value_start, end, syntax, OpenKind::Sequence)?;
         return Some(sq_end);
     }
     // Include the pad byte of an odd-length value (PS3.5 7.1.1), so the
@@ -1207,7 +1208,8 @@ fn collect_uids_within(
             if value_start > end {
                 return;
             }
-            let sq_end = undefined_extent(data, value_start, end, syntax).unwrap_or(end);
+            let sq_end =
+                undefined_extent(data, value_start, end, syntax, OpenKind::Sequence).unwrap_or(end);
             collect_uids_within(
                 data,
                 value_start,
@@ -1295,6 +1297,16 @@ fn is_extended_vr(vr: [u8; 2]) -> bool {
     )
 }
 
+/// PS3.5 7.5: which undefined-length construct a delimiter closes. An Item
+/// is closed by (FFFE,E00D) and a Sequence by (FFFE,E0DD); tracking the kind
+/// lets a walker refuse a delimiter that does not match the level it would
+/// close, instead of decrementing the wrong nesting.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OpenKind {
+    Item,
+    Sequence,
+}
+
 /// Locate the end (byte position AFTER the delimiter) of the undefined-length
 /// item or sequence whose content starts at `start`.
 ///
@@ -1316,8 +1328,12 @@ fn undefined_extent(
     mut pos: usize,
     end: usize,
     syntax: TransferSyntax,
+    outer: OpenKind,
 ) -> Option<usize> {
-    let mut nesting: u32 = 0;
+    // The construct whose closing delimiter this call looks for is already
+    // open when the walk starts; its kind comes from the caller, which knows
+    // whether `pos` points into an item or a sequence.
+    let mut open_kinds: Vec<OpenKind> = vec![outer];
     while pos + 8 <= end {
         let tag = (
             read_u16_syntax(data, pos, syntax),
@@ -1327,7 +1343,7 @@ fn undefined_extent(
             let length = read_u32_syntax(data, pos + 4, syntax);
             pos += 8;
             if length == tags::UNDEFINED_LENGTH {
-                nesting += 1;
+                open_kinds.push(OpenKind::Item);
             } else {
                 pos = pos.saturating_add(length as usize).min(end);
             }
@@ -1335,10 +1351,18 @@ fn undefined_extent(
         }
         if tag == tags::ITEM_DELIMITATION || tag == tags::SEQUENCE_DELIMITATION {
             pos += 8;
-            if nesting == 0 {
+            let expected = if tag == tags::ITEM_DELIMITATION {
+                OpenKind::Item
+            } else {
+                OpenKind::Sequence
+            };
+            match open_kinds.pop() {
+                Some(kind) if kind == expected => {}
+                _ => return None,
+            }
+            if open_kinds.is_empty() {
                 return Some(pos);
             }
-            nesting = nesting.saturating_sub(1);
             continue;
         }
         // An item delimiter says "this item ended", not "the dataset ended":
@@ -1367,7 +1391,7 @@ fn undefined_extent(
             }
         };
         if length == tags::UNDEFINED_LENGTH {
-            nesting += 1;
+            open_kinds.push(OpenKind::Sequence);
             pos = value_start;
             continue;
         }
@@ -1399,7 +1423,7 @@ fn undefined_extent(
 /// JSON, where a fabricated extent would attribute a sibling item's attributes
 /// to the wrong item and cannot be detected by the client.
 fn item_extent_or_end(data: &[u8], pos: usize, end: usize, syntax: TransferSyntax) -> usize {
-    undefined_extent(data, pos, end, syntax).unwrap_or(end)
+    undefined_extent(data, pos, end, syntax, OpenKind::Item).unwrap_or(end)
 }
 
 /// Append `uid` unless it is already present.
@@ -1788,7 +1812,11 @@ impl<'a> DicomReader<'a> {
     /// SequenceDelimitationItem (FFFE,E0DD). Tracks nesting for
     /// nested undefined-length sequences/items.
     fn skip_undefined_element(&mut self, is_explicit: bool) -> Result<(), DicomError> {
-        let mut nesting: u32 = 0;
+        // The element this call is stepping over is an undefined-length
+        // sequence, already open; only its E0DD may close it. Nested items and
+        // sequences are tracked by kind so a mismatched delimiter is refused
+        // instead of unwinding the wrong level (PS3.5 7.5).
+        let mut open_kinds: Vec<OpenKind> = vec![OpenKind::Sequence];
         loop {
             if self.pos + 8 > self.data.len() {
                 return Err(DicomError::InvalidDicom(
@@ -1802,7 +1830,7 @@ impl<'a> DicomReader<'a> {
                     let item_len = read_u32_le(self.data, self.pos) as usize;
                     self.pos += 4;
                     if item_len == 0xFFFF_FFFF {
-                        nesting += 1;
+                        open_kinds.push(OpenKind::Item);
                     } else if self.pos + item_len > self.data.len() {
                         return Err(DicomError::InvalidDicom(
                             "Unexpected EOF inside sequence item".into(),
@@ -1811,21 +1839,35 @@ impl<'a> DicomReader<'a> {
                         self.pos += item_len;
                     }
                 }
-                (0xFFFE, 0xE00D) => {
-                    // ItemDelimitationItem - end of an item, length is 0x00000000
+                (0xFFFE, 0xE00D) | (0xFFFE, 0xE0DD) => {
+                    // A delimiter closes ITS construct (PS3.5 7.5): E00D an
+                    // Item, E0DD a Sequence. Only the outermost sequence's
+                    // E0DD ends this skip; inner delimiters unwind one level.
+                    let expected = if tag == (0xFFFE, 0xE00D) {
+                        OpenKind::Item
+                    } else {
+                        OpenKind::Sequence
+                    };
                     self.pos += 4;
-                    nesting = nesting.saturating_sub(1);
-                }
-                (0xFFFE, 0xE0DD) => {
-                    // SequenceDelimitationItem - closes ONE undefined-length
-                    // element. Nested undefined-length sequences and items
-                    // each carry their own delimiter, so only the outermost
-                    // one ends this skip; the inner ones just unwind `nesting`.
-                    self.pos += 4;
-                    if nesting == 0 {
+                    match open_kinds.pop() {
+                        Some(kind) if kind == expected => {}
+                        Some(kind) => {
+                            return Err(DicomError::InvalidDicom(format!(
+                                "delimiter ({:04X},{:04X}) closes an open {:?} construct; \
+                                 the delimiter does not match the construct it opened",
+                                tag.0, tag.1, kind
+                            )));
+                        }
+                        None => {
+                            return Err(DicomError::InvalidDicom(format!(
+                                "delimiter ({:04X},{:04X}) has no matching opening construct",
+                                tag.0, tag.1
+                            )));
+                        }
+                    }
+                    if open_kinds.is_empty() {
                         return Ok(());
                     }
-                    nesting -= 1;
                 }
                 _ => {
                     // Regular attribute inside an item - skip its value
@@ -1866,7 +1908,7 @@ impl<'a> DicomReader<'a> {
                         };
                         self.pos += advance;
                         if attr_len == 0xFFFF_FFFF {
-                            nesting += 1;
+                            open_kinds.push(OpenKind::Sequence);
                         } else if self.pos + attr_len > self.data.len() {
                             return Err(DicomError::InvalidDicom(
                                 "Unexpected EOF while skipping attribute value".into(),
@@ -1883,7 +1925,7 @@ impl<'a> DicomReader<'a> {
                         let attr_len = read_u32_le(self.data, self.pos) as usize;
                         self.pos += 4;
                         if attr_len == 0xFFFF_FFFF {
-                            nesting += 1;
+                            open_kinds.push(OpenKind::Sequence);
                         } else if self.pos + attr_len > self.data.len() {
                             return Err(DicomError::InvalidDicom(
                                 "Unexpected EOF while skipping attribute value".into(),
@@ -2046,8 +2088,14 @@ impl<'a> DicomReader<'a> {
                 // coincidence. `undefined_extent` reads only length fields and
                 // advances by them, which is the safe stepping for a value this
                 // walk does not need to understand.
-                let end = undefined_extent(self.data, vs, self.data.len(), self.syntax)
-                    .unwrap_or(self.data.len());
+                let end = undefined_extent(
+                    self.data,
+                    vs,
+                    self.data.len(),
+                    self.syntax,
+                    OpenKind::Sequence,
+                )
+                .unwrap_or(self.data.len());
                 self.pos = end;
                 return Ok(Some(ElementRange {
                     tag,
@@ -2240,6 +2288,15 @@ fn resolve_transfer_syntax(uid: Option<&str>) -> Result<TransferSyntax, DicomErr
         Some("1.2.840.10008.1.2.4.80") => Ok(TransferSyntax::ExplicitVrLE),
         // JPEG-LS Lossy (Near-Lossless)
         Some("1.2.840.10008.1.2.4.81") => Ok(TransferSyntax::ExplicitVrLE),
+        Some("1.2.840.10008.1.2.4.110") => Ok(TransferSyntax::ExplicitVrLE),
+        Some("1.2.840.10008.1.2.4.111") => Ok(TransferSyntax::ExplicitVrLE),
+        Some("1.2.840.10008.1.2.4.112") => Ok(TransferSyntax::ExplicitVrLE),
+        // JPEG XL Lossless (Modular), JPEG XL JPEG Recompression and JPEG XL
+        // (VarDCT). PS3.5 A.4.12 governs their encapsulation and the dataset
+        // outside Pixel Data is Explicit VR Little Endian, the same rule the
+        // JPEG 2000 entries above use. These three were absent, so STOW
+        // refused every JPEG XL instance with "Unsupported transfer syntax"
+        // while the conformance statement claimed ingress for all three.
         // RLE Lossless
         Some("1.2.840.10008.1.2.5") => Ok(TransferSyntax::ExplicitVrLE),
         Some(other) => Err(DicomError::InvalidDicom(format!(
@@ -3388,7 +3445,7 @@ fn write_sq_items_json_native(
                 // that - unlike the collectors, the renderer publishes what it
                 // finds. An unterminated item is malformed input, and saying so
                 // is the only answer that cannot be mistaken for data.
-                match undefined_extent(data, pos, end, syntax) {
+                match undefined_extent(data, pos, end, syntax, OpenKind::Item) {
                     Some(item_end) => item_end,
                     None => {
                         return Err(DicomError::InvalidDicom(format!(
@@ -3495,7 +3552,8 @@ fn write_sq_dataset_json_native(
             if value_start > end {
                 return Ok(());
             }
-            let sq_end = undefined_extent(data, value_start, end, syntax).unwrap_or(end);
+            let sq_end =
+                undefined_extent(data, value_start, end, syntax, OpenKind::Sequence).unwrap_or(end);
             (sq_end.saturating_sub(8), sq_end)
         } else {
             let ve = value_start.saturating_add(length as usize);
@@ -4141,6 +4199,77 @@ mod tests {
         buf.extend_from_slice(&tags::SEQUENCE_DELIMITATION.0.to_le_bytes());
         buf.extend_from_slice(&tags::SEQUENCE_DELIMITATION.1.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    /// PS3.5 7.5: a delimiter closes ITS construct, never the other kind.
+    ///
+    /// An item closed by (FFFE,E0DD) instead of its own (FFFE,E00D) is a
+    /// mismatch. A bare nesting counter let the E0DD unwind the item level and
+    /// the next E0DD close the sequence, so the walk returned an end position
+    /// from inside the item stream.
+    #[test]
+    fn a_sequence_delimiter_does_not_close_an_open_item_in_the_extent_walk() {
+        let mut data = Vec::new();
+        // Item (FFFE,E000), undefined length.
+        data.extend_from_slice(&tags::ITEM.0.to_le_bytes());
+        data.extend_from_slice(&tags::ITEM.1.to_le_bytes());
+        data.extend_from_slice(&tags::UNDEFINED_LENGTH.to_le_bytes());
+        // (FFFE,E0DD) - a Sequence delimiter, but an Item is open.
+        data.extend_from_slice(&tags::SEQUENCE_DELIMITATION.0.to_le_bytes());
+        data.extend_from_slice(&tags::SEQUENCE_DELIMITATION.1.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        // (FFFE,E0DD) - would close the sequence, but the Item never closed.
+        data.extend_from_slice(&tags::SEQUENCE_DELIMITATION.0.to_le_bytes());
+        data.extend_from_slice(&tags::SEQUENCE_DELIMITATION.1.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(
+            undefined_extent(
+                &data,
+                0,
+                data.len(),
+                TransferSyntax::ExplicitVrLE,
+                OpenKind::Sequence,
+            ),
+            None,
+            "a mismatched delimiter is refused, not absorbed"
+        );
+    }
+
+    /// PS3.5 7.5: a delimiter closes ITS construct, never the other kind.
+    ///
+    /// The reader's item-stream skip walks the same grammar as the extent walk,
+    /// and the same mismatch must surface as an error rather than a successful
+    /// skip at a shifted position.
+    #[test]
+    fn a_sequence_delimiter_does_not_close_an_open_item_in_the_reader_walk() {
+        let mut data = Vec::new();
+        // Item (FFFE,E000), undefined length.
+        data.extend_from_slice(&tags::ITEM.0.to_le_bytes());
+        data.extend_from_slice(&tags::ITEM.1.to_le_bytes());
+        data.extend_from_slice(&tags::UNDEFINED_LENGTH.to_le_bytes());
+        // (FFFE,E0DD) - a Sequence delimiter, but an Item is open.
+        data.extend_from_slice(&tags::SEQUENCE_DELIMITATION.0.to_le_bytes());
+        data.extend_from_slice(&tags::SEQUENCE_DELIMITATION.1.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        // (FFFE,E0DD) - would close the sequence, but the Item never closed.
+        data.extend_from_slice(&tags::SEQUENCE_DELIMITATION.0.to_le_bytes());
+        data.extend_from_slice(&tags::SEQUENCE_DELIMITATION.1.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut reader = DicomReader {
+            data: &data,
+            pos: 0,
+            syntax: TransferSyntax::ExplicitVrLE,
+            charset: None,
+            transfer_syntax_uid: None,
+            stop_at_pixel_data: false,
+            big_endian: false,
+        };
+        assert!(
+            reader.skip_undefined_element(true).is_err(),
+            "a mismatched delimiter is refused, not absorbed"
+        );
     }
 
     // -- Nested-SQ metadata rendering (WADO-RS /metadata) ---------------
@@ -5349,8 +5478,14 @@ mod tests {
         sq.extend_from_slice(&0xE0DD_u16.to_le_bytes());
         sq.extend_from_slice(&0_u32.to_le_bytes());
 
-        let extent = undefined_extent(&sq, 0, sq.len(), TransferSyntax::ImplicitVrLE)
-            .expect("the sequence delimiter must be found");
+        let extent = undefined_extent(
+            &sq,
+            0,
+            sq.len(),
+            TransferSyntax::ImplicitVrLE,
+            OpenKind::Sequence,
+        )
+        .expect("the sequence delimiter must be found");
         assert_eq!(
             extent,
             sq.len(),
@@ -5378,7 +5513,8 @@ mod tests {
                 &sq_second_only,
                 0,
                 sq_second_only.len(),
-                TransferSyntax::ImplicitVrLE
+                TransferSyntax::ImplicitVrLE,
+                OpenKind::Sequence,
             ),
             Some(sq_second_only.len()),
             "an 8-byte scalar must be stepped over, not entered"

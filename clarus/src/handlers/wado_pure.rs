@@ -165,6 +165,7 @@ pub struct FramePixelModule {
     pub rows: u16,
     pub columns: u16,
     pub bits_allocated: u16,
+    pub bits_stored: u16,
     pub samples_per_pixel: u16,
 }
 
@@ -176,10 +177,18 @@ impl FramePixelModule {
     /// Guessing Rows/Columns would mislabel the body, which is worse than
     /// not transcoding at all (PS3.18 8.7.3 lets an origin server decline).
     pub fn from_head(head: &[u8]) -> Option<Self> {
+        let bits_allocated = extract_u16(head, (0x0028, 0x0100))?;
         Some(Self {
             rows: extract_u16(head, (0x0028, 0x0010))?,
             columns: extract_u16(head, (0x0028, 0x0011))?,
-            bits_allocated: extract_u16(head, (0x0028, 0x0100))?,
+            bits_allocated,
+            // BitsStored (0028,0101) is optional (PS3.3 C.7.6.3.1.2): an absent
+            // value means BitsAllocated is the precision, which is the only
+            // defensible default for the synthesized header. A PRESENT 12 in a
+            // 16-bit container must be carried, or the synthesized dataset
+            // claims 16 significant bits and the codec's precision check
+            // refuses the very decode this header is built for.
+            bits_stored: extract_u16(head, (0x0028, 0x0101)).unwrap_or(bits_allocated),
             samples_per_pixel: extract_u16(head, (0x0028, 0x0002))?,
         })
     }
@@ -311,18 +320,19 @@ fn evrle_single_frame_dataset(
         0x0028,
         0x0101,
         b"US",
-        &pixel_module.bits_allocated.to_le_bytes(),
+        &pixel_module.bits_stored.to_le_bytes(),
     );
-    // HighBit must be bits_allocated - 1 (PS3.3 C.7.6.3:
+    // HighBit must be bits_stored - 1 (PS3.3 C.7.6.3:
     // bits_allocated >= highBit+1 >= bitsStored). A 12-in-16 source decodes
     // into 16-bit samples but only 12 are meaningful, so HighBit is 11, not
-    // the constant 7 that only fits an 8-bit source.
+    // the constant 7 that only fits an 8-bit source; deriving it from
+    // BitsAllocated wrote 15 and told the reader the low four bits are signal.
     elem(
         &mut d,
         0x0028,
         0x0102,
         b"US",
-        &pixel_module.bits_allocated.saturating_sub(1).to_le_bytes(),
+        &pixel_module.bits_stored.saturating_sub(1).to_le_bytes(),
     );
     elem(&mut d, 0x0028, 0x0103, b"US", &0u16.to_le_bytes());
     // Encapsulated PixelData: undefined length, empty BOT, one Item.
@@ -391,9 +401,42 @@ pub fn transcode_frame_to_evrle(
                 "Stored transfer syntax '{stored_ts}' is not conformant: {reason}"
             )))
         }
+        // A conformant image the server declines to decode for capacity is a
+        // 413, NOT a 406 and NOT a fallback. Falling back here would serve the
+        // very bytes the budget exists to keep out of the response, and calling
+        // it non-conformant would tell the operator to re-encode a file that is
+        // correct.
+        Err(clarus_adapters::codec::CodecError::ResourceLimit(reason)) => {
+            Err(WadoError::PayloadTooLarge(format!(
+                "Stored transfer syntax '{stored_ts}' exceeds this server's decode budget: \
+                 {reason}"
+            )))
+        }
         // Transient: the stored bytes remain a valid answer.
         Err(_) => Ok(None),
     }
+}
+
+/// Whether a frame under `stored_ts` would actually be handed to a decoder,
+/// and therefore whether its megapixel budget must be pre-refused for a frame
+/// LIST before the 200 head is written.
+///
+/// Mirrors the guards at the top of [`transcode_frame_to_evrle`] in the same
+/// order: an EVRLE stored tile is served as-is, a syntax without a registered
+/// decoder passes through, and a colour tile passes through because the decode
+/// target is monochrome (v1). Only a monochrome tile under a decodable syntax
+/// reaches the budget check, so only that case may 413 early - a colour tile
+/// above the limit would otherwise be refused here while the per-frame path
+/// (`transcode_frame_to_evrle`) serves its stored bytes unchanged.
+#[cfg(feature = "transcode")]
+pub(crate) fn frame_list_reaches_budget(
+    registry: &clarus_adapters::codec::CodecRegistry,
+    stored_ts: &str,
+    pixel_module: &FramePixelModule,
+) -> bool {
+    stored_ts != EVRLE_TS
+        && registry.get(stored_ts).is_some()
+        && pixel_module.samples_per_pixel == 1
 }
 
 /// PS3.18 8.7.3 bans Implicit VR Little Endian and Explicit VR Big Endian
@@ -544,6 +587,22 @@ pub fn maybe_transcode(
                         "Refusing transcode of non-conformant codestream ({stored_ts} -> {target_ts}: {msg}) - 406"
                     );
                     return Err(WadoError::NotAcceptable(msg));
+                }
+                // A conformant image this server declines to decode for capacity
+                // is a 413, NOT the transient fallback: falling back would serve
+                // the very bytes the decode budget exists to keep out of the
+                // response, and calling it non-conformant would tell the
+                // operator to re-encode a file that is correct.
+                clarus_adapters::codec::CodecError::ResourceLimit(reason) => {
+                    crate::clog_warn!(
+                        error = %reason,
+                        target_ts = %target_ts,
+                        "Refusing transcode over the decode budget ({stored_ts} -> {target_ts}: {reason}) - 413"
+                    );
+                    return Err(WadoError::PayloadTooLarge(format!(
+                        "Transcoding '{stored_ts}' to '{target_ts}' exceeds this server's decode \
+                         budget: {reason}"
+                    )));
                 }
                 other => {
                     crate::clog_warn!(
@@ -3203,15 +3262,17 @@ mod tests {
         panic!("tag ({group:04x},{element:04x}) not found in EVRLE stream");
     }
 
-    /// HighBit must be bits_allocated - 1 (PS3.3 C.7.6.3:
+    /// HighBit must be bits_stored - 1 (PS3.3 C.7.6.3:
     /// bits_allocated >= highBit+1 >= bitsStored), not the constant 7. A
-    /// 16-bit source decodes into 16-bit samples, so HighBit is 15.
+    /// 16-bit source decodes into 16-bit samples, so HighBit is 15 when
+    /// BitsStored equals BitsAllocated.
     #[test]
-    fn evrle_dataset_highbit_is_bits_allocated_minus_one() {
+    fn evrle_dataset_highbit_is_bits_stored_minus_one() {
         let m16 = FramePixelModule {
             rows: 2,
             columns: 2,
             bits_allocated: 16,
+            bits_stored: 16,
             samples_per_pixel: 1,
         };
         let ds = evrle_single_frame_dataset(&m16, &[0u8; 4], "1.2.840.10008.1.2.4.50");
@@ -3219,13 +3280,14 @@ mod tests {
         assert_eq!(
             u16::from_le_bytes([v[0], v[1]]),
             15,
-            "HighBit must be bits_allocated - 1 for a 16-bit source"
+            "HighBit must be bits_stored - 1 for a 16-bit source"
         );
 
         let m8 = FramePixelModule {
             rows: 2,
             columns: 2,
             bits_allocated: 8,
+            bits_stored: 8,
             samples_per_pixel: 1,
         };
         let ds8 = evrle_single_frame_dataset(&m8, &[0u8; 4], "1.2.840.10008.1.2.4.50");
@@ -3233,7 +3295,52 @@ mod tests {
         assert_eq!(
             u16::from_le_bytes([v8[0], v8[1]]),
             7,
-            "HighBit must be bits_allocated - 1 for an 8-bit source"
+            "HighBit must be bits_stored - 1 for an 8-bit source"
+        );
+    }
+
+    /// PS3.3 C.7.6.3: BitsStored (0028,0101) must be carried into the
+    /// synthesized header and HighBit (0028,0102) follows from BitsStored -
+    /// not from BitsAllocated. A 12-bit source in a 16-bit container writes
+    /// BitsStored=12 / HighBit=11; deriving HighBit from BitsAllocated wrote
+    /// 15 and told the reader the low four bits are signal. The equal-width
+    /// 16/16 case is the control: its HighBit is 15, so the two cannot
+    /// collapse into one constant.
+    #[test]
+    fn evrle_dataset_carries_bits_stored_for_a_12_in_16_source() {
+        let m = FramePixelModule {
+            rows: 2,
+            columns: 2,
+            bits_allocated: 16,
+            bits_stored: 12,
+            samples_per_pixel: 1,
+        };
+        let ds = evrle_single_frame_dataset(&m, &[0u8; 4], "1.2.840.10008.1.2.4.50");
+        let stored = element_value_at(&ds, 132, 0x0028, 0x0101);
+        assert_eq!(
+            u16::from_le_bytes([stored[0], stored[1]]),
+            12,
+            "BitsStored is carried, not defaulted to BitsAllocated"
+        );
+        let high = element_value_at(&ds, 132, 0x0028, 0x0102);
+        assert_eq!(
+            u16::from_le_bytes([high[0], high[1]]),
+            11,
+            "HighBit must be BitsStored - 1 for a 12-in-16 source"
+        );
+
+        // Equal-width control: the same container at BitsStored=16 keeps
+        // HighBit at 15, proving the 12/16 answer is derived, not constant.
+        let m16 = FramePixelModule {
+            bits_stored: 16,
+            ..m
+        };
+        let ds16 = evrle_single_frame_dataset(&m16, &[0u8; 4], "1.2.840.10008.1.2.4.50");
+        let high16 = element_value_at(&ds16, 132, 0x0028, 0x0102);
+        assert_eq!(
+            u16::from_le_bytes([high16[0], high16[1]]),
+            15,
+            "the equal-width control keeps HighBit at 15"
         );
     }
 
@@ -3246,6 +3353,7 @@ mod tests {
             rows: 2,
             columns: 2,
             bits_allocated: 8,
+            bits_stored: 8,
             samples_per_pixel: 1,
         };
         let ds = evrle_single_frame_dataset(&m, &[0u8; 4], "1.2.840.10008.1.2.4.70");
@@ -3254,6 +3362,55 @@ mod tests {
             v, b"1.2.840.10008.1.2.4.70",
             "(0002,0010) must carry the stored syntax"
         );
+    }
+
+    /// The list-path pre-refusal gate must mirror `transcode_frame_to_evrle`'s
+    /// decode-eligibility guards. A colour tile above the megapixel limit is
+    /// NOT decoded (the target is monochrome), so it must not be refused by the
+    /// budget here while the per-frame path serves its stored bytes unchanged.
+    #[cfg(feature = "transcode")]
+    #[test]
+    fn frame_list_budget_gate_skips_colour_and_undecodable_syntaxes() {
+        let registry = clarus_adapters::codec::CodecRegistry::default();
+        let colour = FramePixelModule {
+            rows: 10_000,
+            columns: 10_000,
+            bits_allocated: 8,
+            bits_stored: 8,
+            samples_per_pixel: 3,
+        };
+        let mono = FramePixelModule {
+            rows: 10_000,
+            columns: 10_000,
+            bits_allocated: 8,
+            bits_stored: 8,
+            samples_per_pixel: 1,
+        };
+
+        // Colour under a decodable syntax: pass-through, no budget gate.
+        assert!(!frame_list_reaches_budget(
+            &registry,
+            clarus_adapters::codec::ts_uid::JPEG_BASELINE,
+            &colour
+        ));
+        // Monochrome under a decodable syntax: would decode, the gate applies.
+        assert!(frame_list_reaches_budget(
+            &registry,
+            clarus_adapters::codec::ts_uid::JPEG_BASELINE,
+            &mono
+        ));
+        // A syntax with no registered decoder: pass-through.
+        assert!(!frame_list_reaches_budget(
+            &registry,
+            "1.2.840.10008.1.2.4.999",
+            &mono
+        ));
+        // Already the target syntax: no transcode, no gate.
+        assert!(!frame_list_reaches_budget(
+            &registry,
+            clarus_adapters::codec::ts_uid::EXPLICIT_VR_LE,
+            &mono
+        ));
     }
 
     /// A 1x1 thumbnail of a large bright image averages EVERY source pixel.

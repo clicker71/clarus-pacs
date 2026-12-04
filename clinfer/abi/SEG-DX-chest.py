@@ -48,6 +48,28 @@ import sys
 
 import numpy as np
 
+
+def sign_extend(image, bits, signed, bits_stored=None):
+    """Decode a signed sample at its STORED width, not the allocated word.
+
+    PS3.5 8.1.1: Bits Stored (0028,0101) is the number of significant bits,
+    and the bits above it are not significant (and may be dirty). A 12-bit
+    signed sample of -1 stored as 0x0FFF reads as +4095 when the 16-bit word
+    is decoded at the allocated width; sign-extending from the stored width's
+    high bit recovers -1. The manifest publishes `bits_stored` for exactly
+    this; an absent key means the full allocated width.
+    """
+    if not signed:
+        return image
+    stored = bits_stored if bits_stored is not None else bits
+    if stored >= bits:
+        return image
+    sign = 1 << (stored - 1)
+    mask = (1 << stored) - 1
+    narrowed = np.asarray(image, dtype=np.int64) & mask
+    return np.where((narrowed & sign) != 0, narrowed - (1 << stored), narrowed)
+
+
 # Where the site put the model. No default: a path this script invented
 # would be a path that silently loads the wrong file on someone's machine.
 MODEL_ENV = "CHEST_SEG_MODEL"
@@ -154,15 +176,19 @@ def predict(model, image):
     return mask
 
 
-def pack_masks(segments, frame):
-    """One packed bit plane per segment, in row-major mask order."""
-    import numpy as np
+def mask_planes(segments):
+    """One UNPACKED 0/1 plane per segment, in row-major mask order.
 
-    packed = []
+    clinfer owns the PS3.5 8.1 bit packing, so this producer writes one byte
+    per pixel per segment and nothing else: the bit order inside a byte, the
+    run across row ends and the end-of-field padding are decided once, by the
+    side that also writes the DICOM object.
+    """
+    planes = []
     for number in range(1, len(CLASSES) + 1):
         plane = (segments == number).astype(np.uint8)
-        packed.append(np.packbits(plane, axis=1).tobytes())
-    return packed
+        planes.append(plane.tobytes())
+    return planes
 
 
 def process_batch(workdir):
@@ -172,11 +198,11 @@ def process_batch(workdir):
     manifest = json.loads((workdir / "manifest.json").read_text())
     model = load_model()
 
-    # The ABI packs ONE bit plane per segment into a single mask file per
-    # frame, so each frame's file holds the segment planes one after the
-    # other: the first plane is segment 1, the second segment 2, and so on.
-    # clinfer then emits ONE FRAME PER SEGMENT (PS3.3 C.8.20.3.1), naming
-    # each frame's segment in its per-frame functional group.
+    # One mask file per frame holds the segment planes one after the other:
+    # the first plane is segment 1, the second segment 2, and so on, each
+    # UNPACKED (one byte per pixel). clinfer then emits ONE FRAME PER SEGMENT
+    # (PS3.3 C.8.20.3.1), naming each frame's segment in its per-frame
+    # functional group.
     files = []
     for index, frame in enumerate(manifest["frames"]):
         raw = (workdir / "frames" / frame["file"]).read_bytes()
@@ -190,16 +216,22 @@ def process_batch(workdir):
         image = np.frombuffer(raw, dtype=dtype).reshape(
             frame["height"], frame["width"]
         )
+        # A signed NARROW sample (12 bits in a 16-bit word) decodes at the
+        # allocated width as a large positive number; sign-extend from the
+        # stored width's high bit so 0x0FFF reads -1, not +4095.
+        image = sign_extend(
+            image, frame["bits"], frame.get("signed", False), frame.get("bits_stored")
+        )
 
         segments = predict(model, image)
-        planes = pack_masks(segments, frame)
+        planes = mask_planes(segments)
 
         name = f"seg-{index:04d}.raw"
         (workdir / name).write_bytes(b"".join(planes))
         files.append({"file": name, "frame": index + 1})
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "SEG-DX-chest.py",
             "script_version": "0.2.0-demo",

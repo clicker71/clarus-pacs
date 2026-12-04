@@ -1,0 +1,49 @@
+{
+  "protocol": {
+    "name": "clinfer-abi",
+    "version": 2
+  },
+  "clinfer_version": "0.3.5-beta",
+  "profile_version": 1,
+  "parameters": {},
+  "study": {
+    "uid": "1.2.840.113857.2.2",
+    "description": "DEMO SPLEEN",
+    "modalities": [
+      "CT"
+    ],
+    "body_part": "ABDOMEN"
+  },
+  "frames": [
+    {
+      "index": 1,
+      "file": "0000.raw",
+      "sop_uid": "1.2.840.113857.2.2.1",
+      "width": 4,
+      "height": 4,
+      "bits": 16,
+      "photometric": "MONOCHROME2",
+      "bytes": 32
+    },
+    {
+      "index": 2,
+      "file": "0001.raw",
+      "sop_uid": "1.2.840.113857.2.2.2",
+      "width": 4,
+      "height": 4,
+      "bits": 16,
+      "photometric": "MONOCHROME2",
+      "bytes": 32
+    },
+    {
+      "index": 3,
+      "file": "0002.raw",
+      "sop_uid": "1.2.840.113857.2.2.3",
+      "width": 4,
+      "height": 4,
+      "bits": 16,
+      "photometric": "MONOCHROME2",
+      "bytes": 32
+    }
+  ]
+}

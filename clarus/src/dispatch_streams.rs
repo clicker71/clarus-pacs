@@ -304,6 +304,22 @@ fn write_resp_with_header(
     conn.write_all_configured(body)
 }
 
+/// The CAS roots probed for `tier`, in order, as a fixed two-slot array.
+///
+/// `StorageTier::S3` deliberately degrades to the local CAS chain (hot ->
+/// cold) - the sync transport has no S3 download yet. One definition of the
+/// order is what keeps [`resolve_file`] (open) and [`resolve_size`] (stat)
+/// from resolving the same key to DIFFERENT files; the two must never drift.
+fn cas_roots(
+    state: &crate::state::AppState,
+    tier: StorageTier,
+) -> [Option<&clarus_adapters::storage::ContentAddressedStorage>; 2] {
+    match tier {
+        StorageTier::Hot | StorageTier::S3 => [Some(&state.cas), state.cold_cas.as_ref()],
+        StorageTier::Cold => [state.cold_cas.as_ref(), Some(&state.cas)],
+    }
+}
+
 /// Open a stored CAS file synchronously for `blake3` (CAS key).
 ///
 /// The declared tier is tried first, then the opposite local CAS - exactly the
@@ -312,32 +328,18 @@ fn write_resp_with_header(
 /// canonical two-level BLAKE3 layout is used. The core `sendfile_response`
 /// handles the EINVAL/ENOSYS fallback to `copy_loop`, so this wrapper never
 /// inspects errno.
+///
+/// Only `NotFound` continues the probe (the object may live in the other
+/// tier). Every other `File::open` failure - `EMFILE`/`ENFILE` descriptor
+/// exhaustion, `EACCES`, `EIO` - is returned to the caller instead of being
+/// re-labelled `NotFound`: a 404 would tell the client the object is gone when
+/// in fact the server is the one that could not open it.
 fn resolve_file(
     state: &crate::state::AppState,
     blake3: &str,
     tier: StorageTier,
 ) -> io::Result<std::fs::File> {
-    // Probe order per tier; `StorageTier::S3` deliberately degrades to the
-    // local CAS chain (hot -> cold). Known gap: production downloads from S3
-    // on `s3` builds; the sync S3 download lands once the minio matrix
-    // is wired.
-    let mut cas_order: Vec<&clarus_adapters::storage::ContentAddressedStorage> = Vec::new();
-    match tier {
-        StorageTier::Hot | StorageTier::S3 => {
-            cas_order.push(&state.cas);
-            if let Some(ref cold) = state.cold_cas {
-                cas_order.push(cold);
-            }
-        }
-        StorageTier::Cold => {
-            if let Some(ref cold) = state.cold_cas {
-                cas_order.push(cold);
-            }
-            cas_order.push(&state.cas);
-        }
-    }
-
-    for cas in cas_order {
+    for cas in cas_roots(state, tier).into_iter().flatten() {
         // A8: the canonical two-level layout rendered into a stack buffer -
         // no `format!` per open (the PathBuf join stays, one allocation).
         let mut rel_buf = [0u8; 128];
@@ -345,21 +347,49 @@ fn resolve_file(
         else {
             continue;
         };
-        if let Ok(f) = std::fs::File::open(cas.root_dir().join(rel)) {
+        match std::fs::File::open(cas.root_dir().join(rel)) {
             // 0210 storage-read throughput is accounted by the READERS
             // (`read_cas_head`, `read_cas_bytes`, `read_cas_range`, and the
             // streaming send loop), not here. Charging `md.len()` at open time
             // booked the WHOLE object for a bounded prefix read: a 4 MiB
             // metadata head of a 4 GiB instance added 4 GiB to the counter,
             // and a later budget refusal had already been counted as traffic.
-            return Ok(f);
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         }
     }
 
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("CAS object not found: {blake3}"),
-    ))
+    Err(io::Error::from(io::ErrorKind::NotFound))
+}
+
+/// Stat a stored CAS object's on-disk length without holding a descriptor.
+///
+/// The multipart `Content-Length` pre-pass must know every part's size before
+/// the head goes out, but it must NOT hold one `File` per part open until the
+/// stream pass - peak descriptors would grow with the instance count. `stat`
+/// answers the size with zero descriptors; the single `open` per part happens
+/// later, immediately before that part's `sendfile_response`, and is dropped
+/// right after. Same error contract as [`resolve_file`]: `NotFound` continues
+/// the tier probe, anything else surfaces to the caller.
+fn resolve_size(
+    state: &crate::state::AppState,
+    blake3: &str,
+    tier: StorageTier,
+) -> io::Result<u64> {
+    for cas in cas_roots(state, tier).into_iter().flatten() {
+        let mut rel_buf = [0u8; 128];
+        let Some(rel) = clarus_adapters::storage::cas_rel_path_fill_buf(blake3, &mut rel_buf)
+        else {
+            continue;
+        };
+        match std::fs::metadata(cas.root_dir().join(rel)) {
+            Ok(m) => return Ok(m.len()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::NotFound))
 }
 
 /// Resolve a stored object to its CAS PATH (not an open handle).
@@ -372,22 +402,7 @@ fn resolve_path(
     blake3: &str,
     tier: StorageTier,
 ) -> io::Result<std::path::PathBuf> {
-    let mut cas_order: Vec<&clarus_adapters::storage::ContentAddressedStorage> = Vec::new();
-    match tier {
-        StorageTier::Hot | StorageTier::S3 => {
-            cas_order.push(&state.cas);
-            if let Some(ref cold) = state.cold_cas {
-                cas_order.push(cold);
-            }
-        }
-        StorageTier::Cold => {
-            if let Some(ref cold) = state.cold_cas {
-                cas_order.push(cold);
-            }
-            cas_order.push(&state.cas);
-        }
-    }
-    for cas in cas_order {
+    for cas in cas_roots(state, tier).into_iter().flatten() {
         let mut rel_buf = [0u8; 128];
         let Some(rel) = clarus_adapters::storage::cas_rel_path_fill_buf(blake3, &mut rel_buf)
         else {
@@ -398,10 +413,7 @@ fn resolve_path(
             return Ok(path);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("CAS object not found: {blake3}"),
-    ))
+    Err(io::Error::from(io::ErrorKind::NotFound))
 }
 
 /// Read a stored object fully into memory (buffered paths: thumbnail, frame
@@ -443,8 +455,10 @@ pub(crate) fn read_cas_bytes(
 ///
 /// A budget refusal is `InvalidInput`, which the wire answers as 413: the
 /// object exists and the archive will not buffer it, and reporting 404 would
-/// claim the instance is missing. Every other failure keeps the existing
-/// FileNotFound mapping.
+/// claim the instance is missing. `NotFound` is the honest 404 (the object
+/// really is gone). Anything else - a descriptor-exhausted or permission
+/// `open`, an `EIO` mid-read - is a server-side fault that a 404 would lie
+/// about, so it is a 500.
 pub(crate) fn buffered_read_error(
     e: &io::Error,
     blake3: &str,
@@ -453,8 +467,51 @@ pub(crate) fn buffered_read_error(
         crate::handlers::wado::error::WadoError::PayloadTooLarge(
             "the stored object is larger than the archive's buffered-read budget".to_string(),
         )
-    } else {
+    } else if e.kind() == io::ErrorKind::NotFound {
         crate::handlers::wado::error::WadoError::FileNotFound(blake3.to_string())
+    } else {
+        crate::handlers::wado::error::WadoError::Internal(format!(
+            "stored object read failed: {blake3}"
+        ))
+    }
+}
+
+/// Is `err` the kernel's "no more file descriptors" signal?
+///
+/// POSIX `EMFILE`/`ENFILE` (process / system descriptor ceiling) and the
+/// Win32 `ERROR_TOO_MANY_OPEN_FILES` are the codes the kernel reports when a
+/// descriptor table is exhausted. `io::ErrorKind` has no variant for them
+/// (they surface as `Other`), so the raw code is matched; these numbers are
+/// the kernel ABI, not a DICOM conformance constant that can drift with a
+/// standard revision.
+fn fd_exhaustion(err: &io::Error) -> bool {
+    match err.raw_os_error() {
+        #[cfg(unix)]
+        Some(24) | Some(23) => true,
+        #[cfg(windows)]
+        Some(4) => true,
+        _ => false,
+    }
+}
+
+/// Map a [`resolve_file`]/[`resolve_size`] failure to the WADO status the
+/// client should see.
+///
+/// `NotFound` is the honest 404 (the object is not in either tier);
+/// `PermissionDenied` is a server-side fault, never a missing object, so it
+/// is a 500; descriptor exhaustion is a transient resource ceiling, also 500
+/// rather than a 404 that would send every viewer into "study deleted".
+/// Anything else is an unexpected I/O fault: 500.
+fn resolve_file_wado_error(e: &io::Error, blake3: &str) -> WadoError {
+    match e.kind() {
+        io::ErrorKind::NotFound => WadoError::FileNotFound(blake3.to_string()),
+        io::ErrorKind::PermissionDenied => {
+            WadoError::Internal(format!("CAS object not readable: {blake3}"))
+        }
+        _ if fd_exhaustion(e) => {
+            WadoError::Internal(format!("CAS open failed: descriptor exhaustion ({blake3})"))
+        }
+        _ => WadoError::Internal(format!("CAS open failed: {blake3}")),
     }
 }
 
@@ -657,7 +714,7 @@ fn serve_single_object(
 
     let file = match resolve_file(ctx.state, &oref.sha256, oref.storage_tier) {
         Ok(f) => f,
-        Err(_) => return wado_err_response(ctx, WadoError::FileNotFound(oref.sha256)),
+        Err(e) => return wado_err_response(ctx, resolve_file_wado_error(&e, &oref.sha256)),
     };
     // N2: the length comes from the file actually opened, not from the
     // manifest. `oref.file_size` is a manifest record, and this file itself
@@ -1069,7 +1126,7 @@ pub(crate) fn h_wado_instance(ctx: &mut RequestContext<'_>) -> io::Result<()> {
     // after a canonicalization rewrite) + the fixed framing.
     let file = match resolve_file(ctx.state, &oref.sha256, oref.storage_tier) {
         Ok(f) => f,
-        Err(_) => return wado_err_response(ctx, WadoError::FileNotFound(oref.sha256)),
+        Err(e) => return wado_err_response(ctx, resolve_file_wado_error(&e, &oref.sha256)),
     };
     let real_size = match file.metadata() {
         Ok(m) => m.len(),
@@ -1166,8 +1223,55 @@ pub(crate) fn h_wado_uri(ctx: &mut RequestContext<'_>) -> io::Result<()> {
 }
 
 // -------------------------------------------------------------------------
-// 2. WADO study/series multipart -> chunked
+// 2. WADO study/series multipart
 // -------------------------------------------------------------------------
+
+/// Build one MIME part header block as raw wire bytes:
+///
+/// ```text
+/// --BOUNDARY\r\n  (first part) | \r\n--BOUNDARY\r\n (later parts)
+/// Content-Type: application/dicom; transfer-syntax=<part_ts>\r\n
+/// [Content-Location: <cl_path>\r\n]
+/// Content-Length: <size>\r\n
+/// \r\n
+/// ```
+///
+/// Single source for the part-header bytes across the chunked and the
+/// Content-Length framings: the two must be byte-identical modulo the framing
+/// that surrounds them, and three hand-rolled copies had already drifted
+/// toward it (architectural #1, one primitive in several copies).
+fn part_headers(
+    boundary: &str,
+    is_first: bool,
+    part_ts: &str,
+    cl_path: Option<&str>,
+    size: u64,
+) -> Vec<u8> {
+    let boundary_header = crate::handlers::wado_pure::part_boundary_header(boundary, is_first);
+    let cl_line = cl_path.map_or(String::new(), |p| format!("Content-Location: {p}\r\n"));
+    format!(
+        "{boundary_header}Content-Type: {}; transfer-syntax={part_ts}\r\n{cl_line}Content-Length: {size}\r\n\r\n",
+        String::from_utf8_lossy(DICOM_CT)
+    )
+    .into_bytes()
+}
+
+/// The per-part `Content-Location` URL path (the DICOMweb instance path).
+///
+/// Emitted at series- AND study-level multipart (study-level since 2908). The
+/// series slot comes from the plan because a study-level request has no series
+/// UID among its captured `ctx.uids`.
+fn content_location_path(
+    ctx: &RequestContext<'_>,
+    plan: &crate::handlers::wado_pure::PartPlan,
+) -> String {
+    format!(
+        "/dicomweb/studies/{}/series/{}/instances/{}",
+        ctx.uid(0),
+        plan.series_uid,
+        plan.sop_uid
+    )
+}
 
 /// Build a chunked multipart/related response for a study or series.
 ///
@@ -1237,7 +1341,6 @@ fn serve_multipart_chunked(
             }
         };
 
-        let boundary_header = crate::handlers::wado_pure::part_boundary_header(&boundary, is_first);
         // Step 0 (3008 stored-first): the part header names the ACTUAL
         // transfer syntax of the part bytes - the stored TS for as-is parts,
         // the transcode target for transcoded parts.
@@ -1245,25 +1348,14 @@ fn serve_multipart_chunked(
             crate::handlers::wado_pure::PartKind::StreamAsIs => plan.source_ts.as_str(),
             crate::handlers::wado_pure::PartKind::TranscodeTo(ts) => ts.as_str(),
         };
-        let ct_line = format!(
-            "Content-Type: {}; transfer-syntax={part_ts}\r\n",
-            String::from_utf8_lossy(DICOM_CT)
-        );
         // Per-part `Content-Location` (DICOMweb path) - emitted at series-
         // AND study-level multipart. The series slot comes from the plan: a
         // study-level request has no series UID among ctx.uids.
-        let cl_line = if plan.with_content_location {
-            format!(
-                "Content-Location: /dicomweb/studies/{}/series/{}/instances/{}\r\n",
-                ctx.uid(0),
-                plan.series_uid,
-                plan.sop_uid
-            )
-        } else {
-            String::new()
-        };
+        let cl_path = plan
+            .with_content_location
+            .then(|| content_location_path(ctx, plan));
 
-        let (part_headers, body_mode) = match &kind {
+        let (headers, body_mode) = match &kind {
             crate::handlers::wado_pure::PartKind::StreamAsIs => {
                 // The part Content-Length must match the bytes actually sent:
                 // take the REAL on-disk length of the opened CAS file. The
@@ -1285,9 +1377,10 @@ fn serve_multipart_chunked(
                         continue;
                     }
                 };
-                let headers =
-                    format!("{boundary_header}{ct_line}{cl_line}Content-Length: {size}\r\n\r\n");
-                (headers, BodyMode::File(size))
+                (
+                    part_headers(&boundary, is_first, part_ts, cl_path.as_deref(), size),
+                    BodyMode::File(size),
+                )
             }
             crate::handlers::wado_pure::PartKind::TranscodeTo(ts) => {
                 let bytes = match read_cas_bytes(ctx.state, &plan.sha256, plan.storage_tier) {
@@ -1327,15 +1420,16 @@ fn serve_multipart_chunked(
                 // The part header must name the syntax of THESE bytes: a
                 // transient decode failure serves the original bytes, so the
                 // requested target would be a lie about the part body.
-                let ct_line = format!(
-                    "Content-Type: {}; transfer-syntax={out_ts}\r\n",
-                    String::from_utf8_lossy(DICOM_CT)
-                );
-                let headers = format!(
-                    "{boundary_header}{ct_line}{cl_line}Content-Length: {}\r\n\r\n",
-                    out.len()
-                );
-                (headers, BodyMode::Bytes(out))
+                (
+                    part_headers(
+                        &boundary,
+                        is_first,
+                        out_ts.as_str(),
+                        cl_path.as_deref(),
+                        out.len() as u64,
+                    ),
+                    BodyMode::Bytes(out),
+                )
             }
         };
 
@@ -1343,17 +1437,18 @@ fn serve_multipart_chunked(
         // non-first part this single write also carries the PREVIOUS part's
         // chunk terminator `\r\n` (S3), so the boundary costs one write /
         // set_timeouts instead of two.
-        let chunk_len = part_headers.len() as u64
+        let chunk_len = headers.len() as u64
             + match &body_mode {
                 BodyMode::File(n) => *n,
                 BodyMode::Bytes(b) => b.len() as u64,
             };
-        let prefix = if pending_trailer {
-            format!("\r\n{chunk_len:x}\r\n{part_headers}")
-        } else {
-            format!("{chunk_len:x}\r\n{part_headers}")
-        };
-        ctx.conn.write_all_configured(prefix.as_bytes())?;
+        let mut prefix = Vec::with_capacity(headers.len() + 24);
+        if pending_trailer {
+            prefix.extend_from_slice(b"\r\n");
+        }
+        prefix.extend_from_slice(format!("{chunk_len:x}\r\n").as_bytes());
+        prefix.extend_from_slice(&headers);
+        ctx.conn.write_all_configured(&prefix)?;
 
         match body_mode {
             BodyMode::File(size) => {
@@ -1408,6 +1503,136 @@ fn serve_multipart_chunked(
     ctx.conn.chunked_end()
 }
 
+/// Serve a study/series `multipart/related` response, choosing the framing.
+///
+/// When every part is served as-is the whole body size is known before any
+/// byte goes out: the part headers are fixed-shape strings and the body is the
+/// real on-disk file length. The response can therefore carry one
+/// `Content-Length` and keep-alive with no per-part chunk framing. Any part
+/// that needs a transcode has an output size that is only known after the
+/// transcode runs, so that case keeps the chunked path unchanged.
+///
+/// The serving decision is resolved for every part BEFORE a head is committed:
+/// committing a `Content-Length` and only then discovering a transcode part
+/// would desynchronise the connection.
+fn serve_multipart(
+    ctx: &mut RequestContext<'_>,
+    plans: Vec<crate::handlers::wado_pure::PartPlan>,
+    target_ts: Option<&str>,
+) -> io::Result<()> {
+    let any_transcode = plans.iter().any(|plan| {
+        matches!(
+            crate::handlers::wado_pure::resolve_part_kind(
+                &plan.sop_class_uid,
+                &plan.source_ts,
+                target_ts,
+            ),
+            crate::handlers::wado_pure::PartKind::TranscodeTo(_)
+        )
+    });
+    if any_transcode {
+        return serve_multipart_chunked(ctx, plans, target_ts);
+    }
+    serve_multipart_content_length(ctx, plans)
+}
+
+/// Serve an all-`StreamAsIs` multipart body under one `Content-Length`.
+///
+/// The caller has already verified every part is `StreamAsIs`, so the part
+/// bytes are the stored bytes and the part `transfer-syntax` is the stored TS.
+fn serve_multipart_content_length(
+    ctx: &mut RequestContext<'_>,
+    plans: Vec<crate::handlers::wado_pure::PartPlan>,
+) -> io::Result<()> {
+    let boundary = clarus_adapters::boundary_id();
+    let ka = ctx.keep_alive == KeepAlive::On;
+    let content_type =
+        format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\"");
+
+    // Pre-pass: stat every part and build its part headers BEFORE any byte
+    // goes on the wire. A single Content-Length head promises the whole body,
+    // so a part that cannot be resolved here cannot be skipped later the way
+    // the chunked loop does: that would leave the promised byte count short
+    // and desynchronise a keep-alive connection. A missing or unstatable part
+    // is therefore a whole-request error, not a skip.
+    //
+    // No `File` is kept open across this pass: `resolve_size` stats the
+    // object, and the single `open` per part happens in the stream pass below,
+    // immediately before that part's `sendfile_response`. Peak descriptors is
+    // 1, not the number of instances (architectural #3, bounded resources).
+    let mut total: u64 = 0;
+    let mut parts: Vec<(Vec<u8>, u64)> = Vec::with_capacity(plans.len());
+    for (i, plan) in plans.iter().enumerate() {
+        // The part Content-Length must name the bytes actually sent: the REAL
+        // on-disk length of the stored CAS object, not `plan.file_size` (N2:
+        // the manifest record is documented stale after a canonicalization
+        // rewrite). A mismatched length desynchronises a Content-Length-framed
+        // consumer exactly as it did the bridge on the 02.09 field incident.
+        let size = match resolve_size(ctx.state, &plan.sha256, plan.storage_tier) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::clog_warn!(sha256 = %plan.sha256, error = %e, "Multipart pre-pass cannot stat part");
+                return wado_err_response(ctx, resolve_file_wado_error(&e, &plan.sha256));
+            }
+        };
+        let cl_path = plan
+            .with_content_location
+            .then(|| content_location_path(ctx, plan));
+        // Reuse the SAME header helper as the chunked path so the wire bytes
+        // are identical modulo framing.
+        let headers = part_headers(&boundary, i == 0, &plan.source_ts, cl_path.as_deref(), size);
+        total += headers.len() as u64 + size;
+        parts.push((headers, size));
+    }
+    let closing = crate::handlers::wado_pure::closing_delimiter(&boundary);
+    total += closing.len() as u64;
+
+    // The head is committed only AFTER every part resolved, so the
+    // Content-Length it promises is the exact body byte count that follows.
+    clarus_core::http::response::build_head(
+        &mut ctx.conn.header,
+        200,
+        reason_phrase(200),
+        Some(content_type.as_bytes()),
+        Some(total),
+        ka,
+        &[],
+    );
+    ctx.conn.write_head_configured()?;
+    // RFC 9110 9.3.2: a HEAD response carries the header fields only. The
+    // Content-Length above describes the GET body; no part bytes follow.
+    if ctx.conn.suppress_body() {
+        return Ok(());
+    }
+
+    for (plan, (headers, size)) in plans.iter().zip(parts.iter()) {
+        ctx.conn.write_all_configured(headers)?;
+        // One open per part, dropped as soon as sendfile_response returns: the
+        // peak descriptor count stays 1 across the whole stream pass. A part
+        // that vanished between the pre-pass stat and this open is the same
+        // TOCTOU class the chunked path already documents (N2/bad225db): the
+        // head has committed a Content-Length, so the only honest outcome is
+        // to abort the connection, never to finish short.
+        let file = match resolve_file(ctx.state, &plan.sha256, plan.storage_tier) {
+            Ok(f) => f,
+            Err(_) => {
+                crate::clog_warn!(sha256 = %plan.sha256, "Multipart part vanished after pre-pass; aborting");
+                ctx.conn.mark_unread_body();
+                return Err(io::Error::other(
+                    "multipart part vanished between pre-pass stat and stream open",
+                ));
+            }
+        };
+        // sendfile_response writes the body straight to the raw stream,
+        // bypassing Conn::response_bytes - credit it here exactly as the
+        // chunked path does, so the access log `bytes=` stays honest.
+        clarus_core::http::response::sendfile_response(ctx.conn.stream(), &[], &file, *size)?;
+        ctx.conn.add_response_bytes(*size);
+        crate::metrics::count_storage_read(*size);
+    }
+    ctx.conn.write_all_configured(closing.as_bytes())
+}
+
 /// How a planned part delivers its body.
 enum BodyMode {
     /// `StreamAsIs` - bytes come from the already-open CAS file.
@@ -1416,7 +1641,7 @@ enum BodyMode {
     Bytes(Vec<u8>),
 }
 
-/// `GET /dicomweb/studies/{study}` - whole study as chunked multipart, or the
+/// `GET /dicomweb/studies/{study}` - whole study as multipart, or the
 /// QIDO-RS study JSON when the client prefers `application/dicom+json`.
 ///
 /// PS3.18 overloads this path: 8.7 `RetrieveStudy` is the JSON transaction,
@@ -1445,7 +1670,7 @@ pub(crate) fn h_wado_study(ctx: &mut RequestContext<'_>) -> io::Result<()> {
             Ok(p) => p,
             Err(e) => return wado_err_response(ctx, e),
         };
-    serve_multipart_chunked(ctx, plans, target_ts.as_deref())
+    serve_multipart(ctx, plans, target_ts.as_deref())
 }
 
 /// `GET /dicomweb/studies/{study}/series/{series}` - one series multipart, or
@@ -1474,7 +1699,7 @@ pub(crate) fn h_wado_series(ctx: &mut RequestContext<'_>) -> io::Result<()> {
         Ok(p) => p,
         Err(e) => return wado_err_response(ctx, e),
     };
-    serve_multipart_chunked(ctx, plans, target_ts.as_deref())
+    serve_multipart(ctx, plans, target_ts.as_deref())
 }
 
 /// The QIDO-RS `RetrieveStudy` answer: the study as a DICOM JSON **object**,
@@ -3377,6 +3602,40 @@ fn serve_frame_list(
                 return wado_err_response(ctx, WadoError::RangeNotSatisfiable);
             }
         }
+    }
+
+    // Deterministic decode limits are decided BEFORE the 200 head is written, so
+    // a codec refusal (the per-frame megapixel budget) is a 413 with no
+    // multipart body behind it. The list is all-or-none (PS3.18 10.4.3.1) and a
+    // refusal discovered mid-body can only abort a 200 that has already
+    // announced the frame list. The single-frame path resolves the target
+    // inside `frame_part_body`; mirroring just the budget gate here keeps the
+    // list honest without duplicating the transcode itself.
+    //
+    // The gate runs ONLY for frames that would actually be decoded:
+    // `frame_list_reaches_budget` applies the same decoder-availability and
+    // monochrome guards `transcode_frame_to_evrle` applies BEFORE its budget
+    // check. Without them a colour frame above the limit was refused here with
+    // 413 even though the per-frame path returns the stored bytes unchanged
+    // for colour tiles - the list and the single-frame answer disagreed.
+    #[cfg(feature = "transcode")]
+    if crate::handlers::wado_pure::resolve_target_ts(&wado_query(ctx), ctx.accept())
+        == Some(crate::handlers::wado_pure::EVRLE_TS.to_string())
+        && let Ok(head) = read_cas_head(
+            ctx.state,
+            &oref.sha256,
+            oref.storage_tier,
+            ctx.state.config.max_part_header,
+        )
+        && let Some(pm) = crate::handlers::wado_pure::FramePixelModule::from_head(&head)
+        && crate::handlers::wado_pure::frame_list_reaches_budget(
+            &ctx.state.codec_registry,
+            &oref.transfer_syntax,
+            &pm,
+        )
+        && let Err(e) = pm.check_budget(ctx.state.config.transcode.max_megapixels)
+    {
+        return wado_err_response(ctx, e);
     }
 
     // A per-response boundary: the single-part constant is fine for one part,
@@ -6081,5 +6340,41 @@ mod tests {
                 "the two sides disagree about {header}"
             );
         }
+    }
+
+    // -- resolve_file error classification (W1) --------------------------
+
+    #[test]
+    fn fd_exhaustion_detects_the_platform_codes() {
+        // EMFILE/ENFILE on POSIX, ERROR_TOO_MANY_OPEN_FILES on Win32. The
+        // codes are the kernel ABI; `io::ErrorKind` folds them into `Other`,
+        // so the raw code is the only discriminator.
+        #[cfg(unix)]
+        {
+            assert!(fd_exhaustion(&io::Error::from_raw_os_error(24))); // EMFILE
+            assert!(fd_exhaustion(&io::Error::from_raw_os_error(23))); // ENFILE
+            assert!(!fd_exhaustion(&io::Error::from_raw_os_error(2))); // ENOENT
+        }
+        #[cfg(windows)]
+        {
+            assert!(fd_exhaustion(&io::Error::from_raw_os_error(4))); // TOO_MANY_OPEN_FILES
+            assert!(!fd_exhaustion(&io::Error::from_raw_os_error(2))); // FILE_NOT_FOUND
+        }
+    }
+
+    #[test]
+    fn resolve_file_error_distinguishes_not_found_from_faults() {
+        // A missing object is the honest 404; permission and descriptor
+        // exhaustion are server faults that a 404 would lie about.
+        let nf = io::Error::from(io::ErrorKind::NotFound);
+        assert!(matches!(
+            resolve_file_wado_error(&nf, "key"),
+            WadoError::FileNotFound(_)
+        ));
+        let perm = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            resolve_file_wado_error(&perm, "key"),
+            WadoError::Internal(_)
+        ));
     }
 }

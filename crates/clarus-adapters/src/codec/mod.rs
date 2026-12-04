@@ -25,7 +25,19 @@ pub mod implicit_vr_le;
 pub mod jpeg_baseline;
 #[cfg(feature = "transcode")]
 pub mod jpeg_lossless;
+/// Shared DICOM metadata reader (the checked walker). Not feature-gated: RLE
+/// needs it in the default build, and the `transcode` codecs share the same
+/// reader - it lived in `jpegls` (gated behind `transcode`) until `rle` reached
+/// across the gate and broke the default build.
+pub(crate) mod meta;
 pub mod non_image_sop_classes;
+/// The Photometric Interpretation decision table shared by every decoder.
+///
+/// Gated behind `transcode` in production, but compiled under `test` so its
+/// unit tests run in the default `cargo test` build. The decoders that
+/// consume it are all behind `transcode`.
+#[cfg(any(feature = "transcode", test))]
+pub(crate) mod photometric;
 pub mod pixel_data;
 pub mod rle;
 pub mod vr_dict;
@@ -57,6 +69,10 @@ pub mod jpeg2000_native;
 // pure_jpegls from the default build).
 #[cfg(feature = "transcode")]
 pub mod jpegls;
+
+// JPEG XL codec (decode-only via jxl-oxide) - gated behind `transcode`.
+#[cfg(feature = "transcode")]
+pub mod jxl;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -116,6 +132,12 @@ pub mod ts_uid {
     pub const HTJ2K_LOSSLESS_RPCL: &str = "1.2.840.10008.1.2.4.202";
     /// HTJ2K Lossy (`HTJ2K`). Decode-only.
     pub const HTJ2K_LOSSY: &str = "1.2.840.10008.1.2.4.203";
+    /// JPEG XL Lossless (PS3.6 keyword `JPEGXLLossless`). Decode-only.
+    pub const JXL_LOSSLESS: &str = "1.2.840.10008.1.2.4.110";
+    /// JPEG XL JPEG Recompression (PS3.6 keyword `JPEGXLJPEGRecompression`). Decode-only.
+    pub const JXL_JPEG_RECOMPRESSION: &str = "1.2.840.10008.1.2.4.111";
+    /// JPEG XL (`JPEGXL`). Decode-only.
+    pub const JXL: &str = "1.2.840.10008.1.2.4.112";
 }
 
 // ===========================================================================
@@ -237,7 +259,24 @@ pub struct DicomMeta {
     pub columns: u16,
     pub samples_per_pixel: u8,
     pub bits_allocated: u8,
+    /// Bits Stored (0028,0101): the number of bits that carry signal.
+    ///
+    /// When the attribute is ABSENT this holds BitsAllocated, because that is
+    /// the only defensible default, and [`Self::bits_stored_from_source`] is
+    /// false. A checker that compares a codestream's precision against this
+    /// value has to know the difference: comparing against a DEFAULTED
+    /// BitsAllocated rejects every 12-bit source whose file simply omits the
+    /// attribute, which is a refusal of a legal image.
     pub bits_stored: u8,
+    /// True when the Bits Stored value in this struct is an ASSERTED value
+    /// rather than a default filled in because the attribute was absent.
+    ///
+    /// For a decoder reading a source object that means "the source declared
+    /// it". For the encoder-facing metadata the transcode pipeline builds it
+    /// means "this is the BitsStored the encoder will write", which is equally
+    /// asserted: a checker comparing a codestream's precision against this
+    /// value may rely on it in both directions.
+    pub bits_stored_from_source: bool,
     pub photometric_interpretation: String,
     pub planar_configuration: Option<u16>,
     /// PixelRepresentation (0028,0103): 0 = unsigned, 1 = signed.
@@ -270,6 +309,15 @@ pub enum CodecError {
     /// permanent: the receiver must refuse the transcode (406), not fall
     /// back to serving original bytes.
     NonConformantCodestream(String),
+    /// The image is LEGAL but larger than this server is willing to decode
+    /// (aggregate output bytes, or one frame above the per-instance budget).
+    ///
+    /// Distinct from `NonConformantCodestream` on purpose: a 20000 x 20000
+    /// grayscale JPEG is a perfectly conformant DICOM object, so calling it
+    /// non-conformant tells the operator to re-encode a file that is not
+    /// broken. It is a capacity decision, and the caller answers it with a
+    /// resource-limit status rather than a conformance refusal.
+    ResourceLimit(String),
 }
 
 impl std::fmt::Display for CodecError {
@@ -284,11 +332,126 @@ impl std::fmt::Display for CodecError {
             CodecError::NonConformantCodestream(msg) => {
                 write!(f, "Non-conformant codestream: {msg}")
             }
+            CodecError::ResourceLimit(msg) => {
+                write!(f, "Resource limit: {msg}")
+            }
         }
     }
 }
 
 impl std::error::Error for CodecError {}
+
+/// PS3.5 6.2 Table 6.2-1: the binary VRs, whose odd-length values pad with
+/// NUL (00H) rather than SPACE (20H).
+#[cfg(test)]
+fn is_binary_vr(vr: &str) -> bool {
+    matches!(vr, "OB" | "OD" | "OF" | "OL" | "OV" | "OW" | "UN")
+}
+
+/// Append one Explicit VR Little Endian element to `out`, with the VR taken
+/// from the data dictionary for `(group, element)`.
+///
+/// The encapsulated transfer syntaxes fix their encoding to Explicit VR Little
+/// Endian (PS3.5 A.4), so only the VR has to be decided - and it is decided by
+/// [`vr_dict::vr_for_tag`] rather than by a literal at the call site. Fixtures
+/// that typed `b"US"` next to a tag by hand are how a test comes to prove
+/// something about a header the format does not use: (0028,0008) is IS, not US,
+/// and (0028,0010) is US, not whatever the last edit assumed.
+///
+/// Long-form VRs get the reserved two bytes and a 32-bit length (PS3.5 6.2).
+/// The value is padded to an even length per PS3.5 6.2 Table 6.2-1: SPACE for
+/// every text VR (AE, AS, CS, DA, DS, DT, IS, LO, LT, PN, SH, ST, TM, UC, UI
+/// keeps NUL, UR, UT) and NUL otherwise.
+///
+/// Test-only: the codec fixtures use it to build the dataset around a stored
+/// codestream, and nothing in the product build writes elements this way. It is
+/// therefore `#[cfg(test)]`, which makes it invisible to a lib-only clippy run;
+/// the gate for this crate must be `--all-targets` so the helper is compiled and
+/// its call sites are checked rather than reported as dead.
+///
+/// # Panics
+/// Panics when the value cannot be expressed in the element's header: a
+/// short-form VR is limited to 65,535 bytes and every VR to 2^32-1 (PS3.5 6.2).
+/// Writing the length through an unchecked cast wrapped a 65,536-byte value to
+/// 0 and appended the bytes anyway, producing an element whose declared length
+/// described nothing.
+#[cfg(test)]
+pub(crate) fn append_explicit_le_element(out: &mut Vec<u8>, tag: (u16, u16), value: &[u8]) {
+    let vr = vr_dict::vr_for_tag(tag.0, tag.1);
+    let vr_bytes: [u8; 2] = vr.as_bytes().try_into().unwrap_or(*b"UN");
+    let mut value = value.to_vec();
+    if !value.len().is_multiple_of(2) {
+        // PS3.5 6.2 Table 6.2-1: character-string VRs pad with SPACE (20H)
+        // except UI, which pads with NUL (00H); the binary VRs
+        // (OB/OD/OF/OL/OV/OW/UN) are not character strings and pad with NUL.
+        // Padding every non-UI VR with SPACE wrote a SPACE into the middle of
+        // an OB value, which a reader that trusts the pad rule then treated as
+        // data.
+        let pad = if vr == "UI" || is_binary_vr(vr) {
+            0x00
+        } else {
+            b' '
+        };
+        value.push(pad);
+    }
+    let long_form = is_long_form_vr(&vr_bytes);
+    if long_form {
+        let length = u32::try_from(value.len()).unwrap_or_else(|_| {
+            panic!(
+                "({:04X},{:04X}) value of {} bytes exceeds the 32-bit length field",
+                tag.0,
+                tag.1,
+                value.len()
+            )
+        });
+        out.extend_from_slice(&tag.0.to_le_bytes());
+        out.extend_from_slice(&tag.1.to_le_bytes());
+        out.extend_from_slice(&vr_bytes);
+        out.extend_from_slice(&[0x00, 0x00]);
+        out.extend_from_slice(&length.to_le_bytes());
+    } else {
+        // PS3.5 6.2 Table 6.2-1: a short-form VR's length is 16 bits, so a
+        // longer value simply cannot be written in that VR.
+        let length = u16::try_from(value.len()).unwrap_or_else(|_| {
+            panic!(
+                "({:04X},{:04X}) is a short-form VR but the value is {} bytes; the limit is \
+                 65535 (PS3.5 6.2)",
+                tag.0,
+                tag.1,
+                value.len()
+            )
+        });
+        out.extend_from_slice(&tag.0.to_le_bytes());
+        out.extend_from_slice(&tag.1.to_le_bytes());
+        out.extend_from_slice(&vr_bytes);
+        out.extend_from_slice(&length.to_le_bytes());
+    }
+    out.extend_from_slice(&value);
+}
+
+/// PS3.5 8.2.4 (and 8.2.15 for JPEG XL): the codestream's own dimensions must
+/// equal the instance's Rows (0028,0010) and Columns (0028,0011).
+///
+/// A mismatch has no conformant reading: treating either pair as authoritative
+/// truncates a larger image or fabricates samples for a smaller one. Every
+/// decoder therefore calls this at the point where it learns its codestream
+/// dimensions and BEFORE it allocates or decodes a frame-sized buffer - the
+/// ordering is the protection, not the comparison, because a stream that
+/// declares a gigapixel frame must be refused before anyone allocates for it.
+pub fn verify_codestream_dims(
+    cs_width: u32,
+    cs_height: u32,
+    meta_columns: u16,
+    meta_rows: u16,
+) -> Result<(), CodecError> {
+    if cs_width == u32::from(meta_columns) && cs_height == u32::from(meta_rows) {
+        return Ok(());
+    }
+    Err(CodecError::NonConformantCodestream(format!(
+        "codestream is {cs_width}x{cs_height} but DICOM metadata is {meta_columns}x{meta_rows} \
+         (Columns x Rows)"
+    )))
+}
 
 // ===========================================================================
 // PixelData element builders - shared by codecs
@@ -781,6 +944,22 @@ impl Default for CodecRegistry {
             registry.register(Box::new(jpeg2000_native::Htj2kLosslessCodec));
             registry.register(Box::new(jpeg2000_native::Htj2kLosslessRpclCodec));
             registry.register(Box::new(jpeg2000_native::Htj2kLossyCodec));
+
+            // JPEG XL (decode-only via jxl-oxide). .110 Lossless, .111 JPEG
+            // Recompression, .112 JPEG XL.
+            //
+            // PS3.5 A.4.12 does NOT make .112 "the lossy VarDCT syntax": it is
+            // the general JPEG XL syntax and may carry a lossless (Modular) or a
+            // JPEG-recompression codestream as well as a lossy VarDCT one. The
+            // UID narrows nothing about the codestream, only the permitted
+            // Photometric Interpretation set (Table 8.2.15-1), which the shared
+            // resolver applies. One decode path serves all three: jxl-oxide
+            // renders VarDCT, Modular and JPEG-recompression codestreams through
+            // the same JxlImage entry point. Decode-only because no JPEG XL
+            // encoder exists in this build.
+            registry.register(Box::new(jxl::JxlLosslessCodec));
+            registry.register(Box::new(jxl::JxlJpegRecompressionCodec));
+            registry.register(Box::new(jxl::JxlCodec));
         }
         registry
     }
@@ -971,14 +1150,18 @@ fn first_us_outcome(data: &[u8], target: (u16, u16)) -> FieldOutcome<u16> {
 /// stream is truncated or the delimiter is missing, which the caller treats as
 /// "no more attributes" - the same conservative answer as reaching EOF.
 fn skip_undefined_sequence(data: &[u8], pos: &mut usize, implicit: bool, be: bool) -> bool {
-    // Two independent nesting counts. `item_depth` counts undefined-length
-    // Items, which close at (FFFE,E00D); `sq_depth` counts undefined-length
-    // Sequences, which close at (FFFE,E0DD). One counter for both made a nested
-    // sequence's E0DD decrement the item level as well, so the outer sequence
-    // appeared to end at the inner delimiter and the walk resumed inside the
-    // item stream - where the next four bytes were read as a tag.
-    let mut item_depth: u32 = 0;
-    let mut sq_depth: u32 = 1; // this call is stepping over one sequence
+    // PS3.5 7.5: an undefined-length construct is closed by ITS delimiter -
+    // an Item by (FFFE,E00D) and a Sequence by (FFFE,E0DD). Two independent
+    // counters still let an E0DD decrement the item level (and vice versa),
+    // because they tracked counts, not WHICH construct was open at each depth.
+    // The kind of every open level is tracked, so a mismatched delimiter is
+    // refused instead of silently unwinding the wrong level.
+    #[derive(Clone, Copy, PartialEq)]
+    enum OpenKind {
+        Item,
+        Sequence,
+    }
+    let mut open_kinds: Vec<OpenKind> = vec![OpenKind::Sequence];
     loop {
         if *pos + 8 > data.len() {
             return false;
@@ -991,21 +1174,25 @@ fn skip_undefined_sequence(data: &[u8], pos: &mut usize, implicit: bool, be: boo
                 let item_len = read_u32_grammar(data, *pos, be) as usize;
                 *pos += 4;
                 if item_len == 0xFFFF_FFFF {
-                    item_depth += 1;
+                    open_kinds.push(OpenKind::Item);
                 } else if *pos + item_len > data.len() {
                     return false;
                 } else {
                     *pos += item_len;
                 }
             }
-            (0xFFFE, 0xE00D) => {
+            (0xFFFE, 0xE00D) | (0xFFFE, 0xE0DD) => {
                 *pos += 4;
-                item_depth = item_depth.saturating_sub(1);
-            }
-            (0xFFFE, 0xE0DD) => {
-                *pos += 4;
-                sq_depth -= 1;
-                if sq_depth == 0 {
+                let expected = if e == 0xE00D {
+                    OpenKind::Item
+                } else {
+                    OpenKind::Sequence
+                };
+                match open_kinds.pop() {
+                    Some(kind) if kind == expected => {}
+                    _ => return false,
+                }
+                if open_kinds.is_empty() {
                     return true;
                 }
             }
@@ -1021,7 +1208,7 @@ fn skip_undefined_sequence(data: &[u8], pos: &mut usize, implicit: bool, be: boo
                     if l == 0xFFFF_FFFF {
                         // An undefined-length element here is a sequence; its
                         // own E0DD closes it, one level deeper than ours.
-                        sq_depth += 1;
+                        open_kinds.push(OpenKind::Sequence);
                     } else if *pos + l > data.len() {
                         return false;
                     } else {
@@ -1050,7 +1237,7 @@ fn skip_undefined_sequence(data: &[u8], pos: &mut usize, implicit: bool, be: boo
                         l
                     };
                     if l == 0xFFFF_FFFF {
-                        sq_depth += 1;
+                        open_kinds.push(OpenKind::Sequence);
                     } else if *pos + l > data.len() {
                         return false;
                     } else {
@@ -1181,6 +1368,60 @@ fn syntax_grammar(data: &[u8]) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PS3.5 6.2 Table 6.2-1: every character VR pads an odd-length value with
+    /// SPACE, except UI which pads with NUL.
+    ///
+    /// The helper used to pad anything outside a short hand-written list with
+    /// NUL, so an odd-length PN gained a trailing NUL - which a reader then
+    /// carried as part of the name.
+    #[test]
+    fn a_text_value_is_padded_with_the_byte_its_vr_requires() {
+        // (0010,0010) PN, odd length (7 bytes).
+        let mut out = Vec::new();
+        append_explicit_le_element(&mut out, (0x0010, 0x0010), b"DOE^JOH");
+        assert_eq!(
+            *out.last().expect("value written"),
+            b' ',
+            "PN pads with SPACE"
+        );
+        assert_eq!(out.len(), 8 + 8, "header plus the even-length value");
+
+        // (0008,0018) UI, odd length: NUL, to keep the UID's trailing padding
+        // outside the value.
+        let mut out = Vec::new();
+        append_explicit_le_element(&mut out, (0x0008, 0x0018), b"1.2.3");
+        assert_eq!(
+            *out.last().expect("value written"),
+            0x00,
+            "UI pads with NUL"
+        );
+    }
+
+    /// PS3.5 6.2 Table 6.2-1: the binary VRs (OB/OD/OF/OL/OV/OW/UN) pad an
+    /// odd-length value with NUL, not SPACE - a SPACE pad would be read back
+    /// as part of the byte stream.
+    #[test]
+    fn a_binary_value_is_padded_with_nul() {
+        let mut out = Vec::new();
+        append_explicit_le_element(&mut out, (0x7FE0, 0x0010), b"\x01\x02\x03");
+        assert_eq!(
+            *out.last().expect("value written"),
+            0x00,
+            "OB pads with NUL"
+        );
+    }
+
+    /// PS3.5 6.2: the short-form length field is 16 bits. A longer value cannot
+    /// be written in that header, and the unchecked cast wrote the length as 0
+    /// and appended 65,536 bytes anyway.
+    #[test]
+    #[should_panic(expected = "short-form VR")]
+    fn an_oversized_short_form_value_is_refused() {
+        // (0028,0004) is CS, a short-form VR.
+        let mut out = Vec::new();
+        append_explicit_le_element(&mut out, (0x0028, 0x0004), &vec![b'A'; 65_536]);
+    }
 
     /// PS3.5 A.4.2: a colour frame is one codestream per component, so a
     /// 3-fragment single-frame RGB image is three WHOLE codestreams. Joining
@@ -1324,6 +1565,32 @@ mod tests {
             pixel_representation_checked(&d).expect("readable"),
             1,
             "the nested delimiter is consumed, not mistaken for the outer end"
+        );
+    }
+
+    /// PS3.5 7.5: a delimiter closes ITS construct, never the other kind.
+    ///
+    /// A sequence delimiter (FFFE,E0DD) arriving while an Item is the innermost
+    /// open construct is a mismatch, not a close of the Item. The two counters
+    /// let the E0DD bring `sq_depth` to zero and return success from inside the
+    /// item stream, so the next read started at a value byte.
+    #[test]
+    fn a_sequence_delimiter_does_not_close_an_open_item() {
+        let mut data = Vec::new();
+        // Item (FFFE,E000), undefined length.
+        data.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        data.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (FFFE,E0DD) - a Sequence delimiter, but an Item is open.
+        data.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        // (FFFE,E0DD) - would close the sequence, but the Item never closed.
+        data.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut pos = 0;
+        assert!(
+            !skip_undefined_sequence(&data, &mut pos, false, false),
+            "a mismatched delimiter is refused, not absorbed"
         );
     }
 

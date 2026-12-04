@@ -1,0 +1,26 @@
+# Periodic probe of the MONAI worker health endpoint.
+#
+# A [Timer] has no ExecStart of its own; it activates the companion
+# monai-worker-health.service at the cadence below. The first probe waits
+# five minutes so a cold model load finishes before the endpoint is asked
+# about; after that it is probed every 30 seconds.
+#
+# The delay is OnActiveSec, measured from when the TIMER UNIT is activated,
+# not OnBootSec: a timer enabled more than five minutes after boot would run
+# its first probe immediately under OnBootSec, defeating the model-load grace
+# period. A timer that starts with the daemon gets the full window either way.
+#
+# Repeated activation is not a failure policy: a timer carries no strike
+# count, and a failed probe puts the SERVICE - never the timer - into the
+# failed state. The restart decision belongs in monai-worker-health.service's
+# own [Unit], where it fires when the probe fails and only then.
+[Unit]
+Description=Probe the MONAI worker health endpoint
+
+[Timer]
+OnActiveSec=5min
+OnUnitActiveSec=30s
+Unit=monai-worker-health.service
+
+[Install]
+WantedBy=timers.target

@@ -86,6 +86,27 @@ The work directory is left on disk for exactly this reason, and the
 audit line printed at run time tells you which directory it was. By-hand
 runnability is a feature, not a side effect.
 
+### 2.1 A resident processor (thin client + daemon)
+
+A processor is normally one process per study. It MAY instead be a thin
+client that forwards the work directory to a **resident daemon** already
+holding the model in memory: the daemon pays import and weight load once
+instead of per study. clinfer still starts and supervises only the client
+- the exit-status rule (section 7) and the timeout and process-tree kill
+(section 8) apply to the client exactly as to any script - and still
+reads the same `result.json` the daemon writes into the work directory.
+
+The daemon is a second, operator-managed process clinfer does not start
+or watch. The client and the daemon must therefore agree on liveness
+(the client keepalives, the daemon gives up on silence) and on who writes
+`result.json` (the daemon, atomically - section 6). This is a generic ABI
+shape, not specific to any model: `monai/README.md` is the reference
+example and documents the socket contract and the rules that follow from
+it.
+
+The contract in this document is unchanged: `<interpreter> <script>
+<workdir>`, exit 0 plus a schema-valid `result.json`.
+
 ---
 
 ## 3. The work directory
@@ -181,6 +202,17 @@ spacing - one building a volume, for instance - has to **stop and say
 so** rather than substitute a value: a fabricated spacing produces a
 result that is wrong in a way no later check catches, and a wrong result
 stored is worse than a cancelled workitem.
+
+**`position` and `orientation` are DICOM LPS** - they are the
+(0020,0032) and (0020,0037) values copied verbatim, and so is every
+geometry clinfer writes back out. MONAI's `MetaTensor` defaults to **RAS**
+("right-anterior-superior"), and its own DICOM readers bridge the two with
+`affine_lps_to_ras=True`, which is `diag(-1,-1,1,1) @ affine` (MONAI
+`orientation_ras_lps`, "flipping the first two spatial dimensions"). A 3-D
+producer building an affine from these keys must do the same before
+handing it to MONAI; the conversion touches the **affine only** and never
+reorders the array. `monai/monai_worker.py` does exactly that in
+`to_ras_affine` / `from_ras_affine`, and the operation is its own inverse.
 
 If you need geometry a frame does not carry, the fix belongs in the
 source data or in the configuration. Editing a manifest to add it is
@@ -470,18 +502,66 @@ Stores one BINARY Segmentation object per study (PS3.3 A.51).
   The list may name them in any order - the frame number, not the array
   position, is what associates a mask with an image.
 
-**Mask layout.** A mask file is bit-packed, one bit per pixel, with each
-row padded to a byte boundary - exactly what `numpy.packbits(mask, axis=1)`
-produces for a 2-D array. A **frame** carries one plane per declared
-segment, one after the other, so its size is `segments * rows * ceil(cols/8)`
-bytes; the object's Pixel Data is the frames concatenated in frame order.
-With one segment this is the `ceil(W*H/8)` shape the threshold filter
-produces.
+**Mask layout.** A mask file is UNPACKED: one byte per pixel, value 0 for
+background and 1 for the segment, in `[z][row][column]` order. A **plane**
+is `rows * cols` bytes and a **frame** carries one plane per declared
+segment, one after the other, so its size is `segments * rows * cols`
+bytes. A byte IS a pixel: no bit packing, no per-row padding and no
+endianness on the producer's side. `numpy.asarray(mask,
+dtype=numpy.uint8)` written raw is exactly the contract.
 
-A file whose size is not exactly that is a **named cancel**: a mask that
-is not the shape of the frame it describes cannot be laid over it. The
-masks are copied into Pixel Data **verbatim** - there is no unpack/repack
-step, so the bytes clinfer stores are the bytes the processor wrote.
+**Bit packing is clinfer's, not the producer's.** The SEG writer owns the
+PS3.5 8.1 step. It packs the unpacked planes into one bit stream - the
+FIRST pixel is the LEAST significant bit, the rows run into each other
+inside a byte, and the bits run continuously across the Value Field with
+the padding applied once, at its end, never at the end of a row. PS3.5 8.1:
+"the individual Frames are not padded", so a frame may start inside a byte.
+Two implementations of that one rule is exactly the defect the seam exists
+to remove, so `numpy.packbits`, bit order and the even-length pad all live
+in clinfer, never in a producer.
+
+The producer is still checked on the way in. A file whose size is not
+exactly `segments * rows * cols` bytes is a **named cancel**: a mask that is
+not the shape of the frame it describes cannot be laid over it. A byte that
+is neither 0 nor 1 is refused with the pixel named, because a "non-zero
+means set" reading would silently turn a 2 or a 255 into foreground.
+
+The 3x3 two-frame example shows what the WRITER does with two unpacked
+files. Each frame is 9 pixels, so 9 bytes per FILE, and the writer packs the
+9 bits of each frame into one stream:
+
+| frame | mask bits (row-major) | unpacked file bytes          | stream bits |
+|-------|-----------------------|------------------------------|-------------|
+| 1     | `101 000 011`         | `01 00 01 00 00 00 00 01 01` | 0..8        |
+| 2     | `111 000 000`         | `01 01 01 00 00 00 00 00 00` | 9..17       |
+
+The 18 significant bits are `ceil(18/8) = 3` bytes, and the Value Field
+must be even, so one zero byte is appended: `0x85, 0x0F, 0x00, 0x00`. The
+three SIGNIFICANT bytes are `0x85, 0x0F, 0x00`; the fourth is the
+even-length pad and holds nothing. Frame 2 begins at bit 9 - the first bit
+of byte 1 - which is exactly what "a frame may start inside a byte"
+permits, and reading those nine bits back out of the stream yields
+`111 000 000` again.
+
+The packing only shrinks the file when the column count is not a multiple
+of 8: a 100x100 frame is 10000 unpacked bytes, and the writer packs them
+into 1250, while a row-aligned reading would need 1300 and shift the
+following frame by 50. A producer must not help by packing: clinfer packs
+exactly once, and a producer that packed too would hand over bytes clinfer
+reads as the wrong pixels.
+
+**Modality units.** The manifest publishes the source instance's linear
+Modality LUT as `rescale_slope` (0028,1053), `rescale_intercept`
+(0028,1052) and `rescale_type` (0028,1054) - see the `FrameEntry` fields.
+A producer MUST apply them (`output = slope * stored + intercept`) and hand
+the model **modality units named by Rescale Type, HU for CT**, not stored
+samples. A bundle that expects HU and rescales again applies the transform
+twice and windows a range the source never defined. A frame with none of
+the three declared is the identity case (PS3.3 C.11-1) and carries no keys.
+A frame carrying `"modality_lut_sequence": true` uses the SEQUENCE form,
+which has no slope to stand in for it: refuse the run rather than treat
+stored samples as modality units.
+
 
 ### 4.7 `stl` (optional): one surface mesh
 
@@ -749,6 +829,7 @@ without the script changing.
 | `SEG-DX-chest.py` | a real model reaching the same `seg` key (DEMO-ONLY, see below) |
 | `SR-opacity.py` | pure arithmetic, reported as `sr.text` measurements |
 | `RTSTRUCT-CT-totalseg.py` | a real CT model emitting `seg` AND `rtstruct` from ONE run |
+| `monai/worker_client.py` | a thin client forwarding the workdir to a resident daemon (section 2.1) |
 | `params.py` | the shared reader every example uses for `manifest["parameters"]` |
 | `manifest.example.json` | a manifest as clinfer writes it |
 | `requirements.txt` | one virtualenv for the demos |

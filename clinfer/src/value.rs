@@ -259,6 +259,31 @@ impl<'a> Section<'a> {
         }
     }
 
+    /// A size read in MEBIBYTES, for keys whose contract is MiB rather than
+    /// bytes.
+    ///
+    /// A bare integer and an unsuffixed string are MiB as written; only a
+    /// `k`/`m` suffix switches the unit to bytes (the [`Self::opt_size`]
+    /// convention), and that count is converted up with `div_ceil`. The
+    /// three spellings `512`, `"512"` and `"512m"` are therefore the same
+    /// budget rather than the quoted count silently re-meaning 512 bytes
+    /// and rounding to one MiB.
+    pub fn opt_mib(&mut self, key: &str) -> Result<Option<u64>> {
+        let at = self.child_at(key);
+        let Some(value) = self.value(key) else {
+            return Ok(None);
+        };
+        match value {
+            Yaml::Int(number) => {
+                let unsigned = u64::try_from(*number)
+                    .map_err(|_| ConfError::new(&at, format!("{number} is not a size in MiB")))?;
+                Ok(Some(unsigned))
+            }
+            Yaml::Str(text) => Ok(Some(parse_mib(text, &at)?)),
+            other => Err(ConfError::type_error(&at, "a size in MiB", other)),
+        }
+    }
+
     pub fn opt_float(&mut self, key: &str) -> Result<Option<f64>> {
         let at = self.child_at(key);
         match self.value(key) {
@@ -392,6 +417,29 @@ fn parse_size(text: &str, at: &str) -> Result<u64> {
     }
     let count: u64 = digits.parse().map_err(|_| malformed())?;
     count.checked_mul(multiplier).ok_or_else(malformed)
+}
+
+/// Decode a `<n>` / `<n>k` / `<n>m` mebibyte count.
+///
+/// The bare form is MiB, exactly like a bare integer; only a `k`/`m`
+/// suffix switches the unit to bytes, which are converted up with
+/// `div_ceil`. `parse_size` still refuses fractions and trailing junk, so
+/// `"512mb"` is a typo rather than a value, and `"512k"` rounds up to one
+/// MiB rather than to a silent zero.
+fn parse_mib(text: &str, at: &str) -> Result<u64> {
+    let suffixed = matches!(
+        text.as_bytes().last(),
+        Some(b'k') | Some(b'K') | Some(b'm') | Some(b'M')
+    );
+    if suffixed {
+        return Ok(parse_size(text, at)?.div_ceil(1024 * 1024));
+    }
+    text.parse::<u64>().map_err(|_| {
+        ConfError::new(
+            at,
+            format!("expected a size in MiB like \"512\" or \"512m\", got \"{text}\""),
+        )
+    })
 }
 
 #[cfg(test)]

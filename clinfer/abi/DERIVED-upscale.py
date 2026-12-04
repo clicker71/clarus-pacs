@@ -30,7 +30,6 @@ import sys
 
 import cv2
 import numpy as np
-
 import params
 
 # The site's super-resolution model file. No default: a path this script
@@ -121,7 +120,7 @@ def process_batch(workdir):
         files.append(declared)
 
     return {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "DERIVED-upscale.py",
             "script_version": "1.0.0",

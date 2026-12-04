@@ -32,11 +32,11 @@ libc = "0.2"
 # `subdir` was dropped: newer Cargo warns it is an unused manifest key, yet it
 # still resolves ferrite-testkit's package from the ap101 git workspace via
 # the `package` name auto-discovery.
-ferrite-testkit = { git = "https://github.com/clicker71/ap101", rev = "b80ee458fdc6423f966c3a19d9764e772db6fb59" }
+ferrite-testkit = { git = "https://github.com/clicker71/ap101", rev = "5a02fbc119f5cadd67b2305558144ccb2cfb8426" }
 # AP101B-101 cache-line macros (cache_line_fields!/.crosses_line()). Needs to
 # be a DIRECT dev-dependency (a macro is not re-exported through testkit);
 # same ap101 git source already in the tree.
-ferrite-core = { git = "https://github.com/clicker71/ap101", rev = "b80ee458fdc6423f966c3a19d9764e772db6fb59" }
+ferrite-core = { git = "https://github.com/clicker71/ap101", rev = "5a02fbc119f5cadd67b2305558144ccb2cfb8426" }
 
 tempfile = "3"
 # property-based shadow-read comparison. Dev-only, never linked into

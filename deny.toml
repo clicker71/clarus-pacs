@@ -74,10 +74,6 @@ ignore = [
     #{ id = "RUSTSEC-0000-0000", reason = "you can specify a reason the advisory is ignored" },
     #"a-crate-that-is-yanked@0.1.1", # you can also ignore yanked crate versions if you wish
     #{ crate = "a-crate-that-is-yanked@0.1.1", reason = "you can specify why you are ignoring the yanked crate" },
-    # 2026-07-07: quick-xml 0.38.4 — transitive via rust-s3 0.37.2 (latest).
-    # rust-s3 pins quick-xml <0.41. Blocked on upstream update.
-    # S3 feature is off by default — only affects users who opt in.
-    { crate = "quick-xml", reason = "transitive via rust-s3 0.37.2 (latest) — blocked on upstream" },
     # 2026-07-24: encoding 0.2.33 unmaintained (last release 2017).
     # Transitive via dicom-encoding -> dicom-object -> cltranscode.
     # Replacement is encoding_rs, but dicom-rs 0.10.0 hasn't migrated.
@@ -85,6 +81,12 @@ ignore = [
     # Complexity to fork: ~200 lines in dicom-encoding/src/codec/*.rs
     #                      (replace encoding::label() with encoding_rs::Encoding)
     "RUSTSEC-2021-0153",
+    # 2026-12-01: chrono unmaintained (RUSTSEC-2026-0543, chronotope/chrono#1768).
+    # Maintenance-status advisory, NOT a vulnerability. Paths: direct in
+    # clarus + cltranscode, transitive via dicom-core (dicom-rs 0.10.0).
+    # Full removal needs a clarus migration (76 call-sites) AND dicom-rs to
+    # drop chrono. Tracked: migrate clarus/cltranscode to jiff.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration to jiff tracked, dicom-rs transitive path blocked upstream" },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
@@ -223,9 +225,6 @@ deny = [
 # Certain crates/versions that will be skipped when doing duplicate detection.
 skip = [
     # P35 (2026-06-26): jpeg-encoder unified to 0.6 across all crates. No duplicate — skip removed.
-    # getrandom 0.2 vs 0.4: bcrypt 0.16 pulls getrandom 0.2, uuid/rand pull 0.4.
-    # Harmless — bcrypt uses getrandom only for salt generation at startup.
-    { crate = "getrandom@0.2.17", reason = "bcrypt 0.16 dependency — salt gen only, harmless duplicate" },
     # cpufeatures 0.2 vs 0.3: pulled by sha2 through different feature paths.
     # Harmless — CPU feature detection, tiny crate.
     { crate = "cpufeatures@0.2.17", reason = "sha2 dependency branch — harmless CPU detection" },

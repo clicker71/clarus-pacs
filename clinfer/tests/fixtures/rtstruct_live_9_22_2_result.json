@@ -1,7 +1,7 @@
 {
   "protocol": {
     "name": "clinfer-abi",
-    "version": 1
+    "version": 2
   },
   "producer": {
     "script": "rtstruct_contours.py",

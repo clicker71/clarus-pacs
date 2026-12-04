@@ -73,6 +73,29 @@ impl std::fmt::Display for FrameExtractionError {
 
 impl std::error::Error for FrameExtractionError {}
 
+/// PS3.5 7.5: which undefined-length construct a delimiter closes. An Item
+/// is closed by (FFFE,E00D) and a Sequence by (FFFE,E0DD); tracking the kind
+/// lets a walker refuse a delimiter that does not match the level it would
+/// close, instead of decrementing the wrong nesting.
+#[derive(Clone, Copy, PartialEq)]
+enum OpenKind {
+    Item,
+    Sequence,
+}
+
+/// Depth bound shared by the undefined-length walkers.
+///
+/// Eight bytes of crafted input buy one level, so a 1 MiB payload buys ~130k
+/// levels and the stack dies - under `panic=abort` that aborts the process.
+/// frame.rs is reachable from STOW (`find_tag_range` ->
+/// `compute_frame_chunks_capped`), so the depth must be bounded the way the
+/// metadata parser already bounds its own walk (parser.rs
+/// `MAX_UID_WALK_DEPTH`, same value): one rule, two files. Real objects nest a
+/// handful of levels, so 64 is past anything PS3.5/PS3.3 produces. The stack
+/// is a fixed array because these walkers run on the STOW frame-scan path and
+/// must not heap-allocate (ap101).
+const MAX_UNDEFINED_NESTING: usize = 64;
+
 /// A hard cap on the number of frames a single instance may declare/hold.
 ///
 /// F5 (0310): the amplification surface is DISK + reload RAM, not the walk
@@ -1840,14 +1863,20 @@ fn stream_undefined_end_bounded(
     enc: DatasetEncoding,
     max_value: usize,
 ) -> Result<u64, WalkStop> {
-    const MAX_NESTING: u32 = 64;
     let file_len = file.metadata().map_err(|_| WalkStop::Malformed)?.len();
     // PS3.5 7.1.1: a value that ends EXACTLY at the budget is inside it, so the
     // bound is inclusive of the delimiter's final byte.
     let limit = pos
         .checked_add(max_value as u64)
         .ok_or(WalkStop::Malformed)?;
-    let mut nesting: u32 = 0;
+    // The value being walked is an undefined-length Sequence's item stream: it
+    // is closed by ITS (FFFE,E0DD), and each undefined Item by (FFFE,E00D). The
+    // kind of every open level is tracked so a mismatched delimiter is refused
+    // (PS3.5 7.5) - a bare `saturating_sub` counter let one delimiter close
+    // the other kind.
+    let mut open_kinds: [OpenKind; MAX_UNDEFINED_NESTING] =
+        [OpenKind::Sequence; MAX_UNDEFINED_NESTING];
+    let mut nesting: usize = 1; // the outer Sequence is open
     let mut p = pos;
     while p + 8 <= file_len {
         if p > limit {
@@ -1869,10 +1898,11 @@ fn stream_undefined_end_bounded(
             let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
             p += 8;
             if len == 0xFFFF_FFFF {
-                nesting += 1;
-                if nesting > MAX_NESTING {
+                if nesting >= MAX_UNDEFINED_NESTING {
                     return Err(WalkStop::Malformed);
                 }
+                open_kinds[nesting] = OpenKind::Item;
+                nesting += 1;
             } else {
                 p = p.checked_add(len as u64).ok_or(WalkStop::Malformed)?;
             }
@@ -1884,10 +1914,18 @@ fn stream_undefined_end_bounded(
             if p > limit {
                 return Err(WalkStop::OverBudget);
             }
+            let expected = if element == 0xE00D {
+                OpenKind::Item
+            } else {
+                OpenKind::Sequence
+            };
+            if nesting == 0 || open_kinds[nesting - 1] != expected {
+                return Err(WalkStop::Malformed);
+            }
+            nesting -= 1;
             if nesting == 0 {
                 return Ok(p);
             }
-            nesting -= 1;
             continue;
         }
         match read_element_header(file, p, enc).ok_or(WalkStop::Malformed)? {
@@ -1896,10 +1934,11 @@ fn stream_undefined_end_bounded(
                 value_start,
                 ..
             } => {
-                nesting += 1;
-                if nesting > MAX_NESTING {
+                if nesting >= MAX_UNDEFINED_NESTING {
                     return Err(WalkStop::Malformed);
                 }
+                open_kinds[nesting] = OpenKind::Sequence;
+                nesting += 1;
                 p = value_start;
             }
             StreamHeader {
@@ -1929,11 +1968,16 @@ fn stream_undefined_end_bounded(
 fn stream_undefined_end(file: &mut File, pos: u64, enc: DatasetEncoding) -> Option<u64> {
     // Iterative, not recursive: the doc comment above this walk promises that
     // nesting costs no stack, and a crafted upload can nest undefined-length
-    // items until the stack runs out. One counter tracks the depth and the
-    // loop never calls itself.
-    const MAX_NESTING: u32 = 64;
+    // items until the stack runs out. A fixed-array kind stack tracks the depth
+    // and the loop never calls itself. The value being walked is an
+    // undefined-length Sequence's item stream, closed by ITS (FFFE,E0DD); each
+    // undefined Item closes on (FFFE,E00D) (PS3.5 7.5), and a mismatched
+    // delimiter is refused - a bare `saturating_sub` counter let one delimiter
+    // close the other kind.
     let file_len = file.metadata().ok()?.len();
-    let mut nesting: u32 = 0;
+    let mut open_kinds: [OpenKind; MAX_UNDEFINED_NESTING] =
+        [OpenKind::Sequence; MAX_UNDEFINED_NESTING];
+    let mut nesting: usize = 1; // the outer Sequence is open
     let mut p = pos;
     while p + 8 <= file_len {
         let mut h = [0u8; 8];
@@ -1948,10 +1992,11 @@ fn stream_undefined_end(file: &mut File, pos: u64, enc: DatasetEncoding) -> Opti
             let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
             p += 8;
             if len == 0xFFFF_FFFF {
-                nesting += 1;
-                if nesting > MAX_NESTING {
+                if nesting >= MAX_UNDEFINED_NESTING {
                     return None;
                 }
+                open_kinds[nesting] = OpenKind::Item;
+                nesting += 1;
             } else {
                 p = p.checked_add(len as u64)?;
             }
@@ -1959,10 +2004,18 @@ fn stream_undefined_end(file: &mut File, pos: u64, enc: DatasetEncoding) -> Opti
         }
         if group == 0xFFFE && (element == 0xE00D || element == 0xE0DD) {
             p += 8;
+            let expected = if element == 0xE00D {
+                OpenKind::Item
+            } else {
+                OpenKind::Sequence
+            };
+            if nesting == 0 || open_kinds[nesting - 1] != expected {
+                return None;
+            }
+            nesting -= 1;
             if nesting == 0 {
                 return Some(p);
             }
-            nesting -= 1;
             continue;
         }
         // A nested element: skip by its extent, or enter it when undefined.
@@ -1975,10 +2028,11 @@ fn stream_undefined_end(file: &mut File, pos: u64, enc: DatasetEncoding) -> Opti
                 value_start,
                 ..
             } => {
-                nesting += 1;
-                if nesting > MAX_NESTING {
+                if nesting >= MAX_UNDEFINED_NESTING {
                     return None;
                 }
+                open_kinds[nesting] = OpenKind::Sequence;
+                nesting += 1;
                 p = value_start;
             }
             StreamHeader {
@@ -2782,36 +2836,18 @@ fn element_extent(data: &[u8], pos: usize, enc: DatasetEncoding) -> Option<(usiz
 /// what happened on a real XA file whose (0029,1200) private sequence is
 /// undefined-length.
 ///
-/// Walks item headers, counting nesting, and returns the position just past
-/// the delimitation that closes the OUTERMOST element.
+/// Iterative, not recursive: one loop turn per level, so a crafted upload can
+/// nest undefined-length items and elements until `MAX_UNDEFINED_NESTING` is
+/// hit without ever growing the call stack. The value being walked is an
+/// undefined-length Sequence's item stream, closed by ITS (FFFE,E0DD); each
+/// undefined Item closes on (FFFE,E00D) (PS3.5 7.5). Tracking the kind
+/// refuses a mismatched delimiter - a bare `saturating_sub` counter let one
+/// delimiter close the other kind. The stack is a fixed array because this
+/// walker runs on the STOW frame-scan path and must not heap-allocate (ap101).
 fn undefined_length_end(data: &[u8], pos: usize, enc: DatasetEncoding) -> Option<usize> {
-    undefined_length_end_at(data, pos, 0, enc)
-}
-
-/// Depth bound for [`undefined_length_end`]'s recursion.
-///
-/// Eight bytes of crafted input buy one level, so a 1 MiB payload buys ~130k
-/// levels and the stack dies - under `panic=abort` that aborts the process.
-/// frame.rs is reachable from STOW (`find_tag_range` ->
-/// `compute_frame_chunks_capped`), so the depth must be bounded the way the
-/// metadata parser already bounds its own walk (parser.rs
-/// `MAX_UID_WALK_DEPTH`, same value): one rule, two files. Real objects nest a
-/// handful of levels, so 64 is past anything PS3.5/PS3.3 produces.
-const MAX_UNDEFINED_NESTING: usize = 64;
-
-/// [`undefined_length_end`] with the depth explicitly counted.
-fn undefined_length_end_at(
-    data: &[u8],
-    pos: usize,
-    depth: usize,
-    enc: DatasetEncoding,
-) -> Option<usize> {
-    // Fail closed: an over-deep walk yields "cannot measure", so the caller
-    // keeps the whole-blob path instead of building a partial table.
-    if depth >= MAX_UNDEFINED_NESTING {
-        return None;
-    }
-    let mut nesting: u32 = 0;
+    let mut open_kinds: [OpenKind; MAX_UNDEFINED_NESTING] =
+        [OpenKind::Sequence; MAX_UNDEFINED_NESTING];
+    let mut nesting: usize = 1; // the outer Sequence is open
     let mut p = pos;
     while p + 8 <= data.len() {
         // PS3.5 7.5: the 0xFFFE item header is Implicit VR, hence little-endian
@@ -2823,6 +2859,10 @@ fn undefined_length_end_at(
             let len = read_u32_at(data, p + 4);
             p += 8;
             if len == 0xFFFF_FFFF {
+                if nesting >= MAX_UNDEFINED_NESTING {
+                    return None;
+                }
+                open_kinds[nesting] = OpenKind::Item;
                 nesting += 1;
             } else {
                 p = p.saturating_add(len as usize);
@@ -2832,24 +2872,39 @@ fn undefined_length_end_at(
         if group == 0xFFFE && (element == 0xE00D || element == 0xE0DD) {
             // Item / Sequence Delimitation Item.
             p += 8;
+            let expected = if element == 0xE00D {
+                OpenKind::Item
+            } else {
+                OpenKind::Sequence
+            };
+            if nesting == 0 || open_kinds[nesting - 1] != expected {
+                return None;
+            }
+            nesting -= 1;
             if nesting == 0 {
                 return Some(p);
             }
-            nesting -= 1;
             continue;
         }
-        // A nested element: skip it by its own extent, or descend again when
-        // it is itself undefined-length.
+        // A nested element: skip it by its own extent, or enter it when it is
+        // itself undefined-length. Entering is just another turn of this loop
+        // with `nesting` one deeper, which is what the file walkers express by
+        // continuing their own loop.
         match element_extent(data, p, enc) {
             Some((len, _vs, ve)) => p = ve + (len % 2),
             None => {
+                if nesting >= MAX_UNDEFINED_NESTING {
+                    return None;
+                }
+                open_kinds[nesting] = OpenKind::Sequence;
+                nesting += 1;
                 let vr = [data[p + 4], data[p + 5]];
                 let value_start = if is_extended_vr_bytes(vr) {
                     p + 12
                 } else {
                     p + 8
                 };
-                p = undefined_length_end_at(data, value_start, depth + 1, enc)?;
+                p = value_start;
             }
         }
     }
@@ -3237,6 +3292,97 @@ mod tests {
             "a Big Endian data set still has a little-endian item header"
         );
         assert_eq!(unbounded, Some(value.len() as u64));
+    }
+
+    /// An undefined-length Sequence's item stream whose single undefined Item
+    /// is closed by an (FFFE,E0DD) - a Sequence delimiter where the Item's
+    /// (FFFE,E00D) belongs - followed by the real (FFFE,E0DD).
+    ///
+    /// A bare `saturating_sub` counter reads the first E0DD as closing the
+    /// Item and the second as closing the Sequence, so every walker reports a
+    /// clean end; the kind stack refuses the first E0DD because the level it
+    /// would close is an Item.
+    fn mismatched_delimiter_stream() -> Vec<u8> {
+        let mut buf = Vec::new();
+        // (FFFE,E000) undefined-length Item.
+        buf.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (FFFE,E0DD) - a Sequence delimiter where the Item's E00D belongs.
+        buf.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // A second E0DD a bare counter would read as closing the Sequence.
+        buf.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf
+    }
+
+    /// PS3.5 7.5: an Item closes at (FFFE,E00D) and a Sequence at
+    /// (FFFE,E0DD), so a delimiter that does not match the level it would close
+    /// is a refusal, not a depth decrement.
+    #[test]
+    fn undefined_length_end_refuses_a_mismatched_delimiter() {
+        let stream = mismatched_delimiter_stream();
+        let enc = DatasetEncoding {
+            explicit_vr: true,
+            big_endian: false,
+        };
+        assert_eq!(
+            undefined_length_end(&stream, 0, enc),
+            None,
+            "an E0DD that would close an open Item must be refused"
+        );
+    }
+
+    /// The unbounded file walk refuses the same mismatched delimiter.
+    #[test]
+    fn stream_undefined_end_refuses_a_mismatched_delimiter() {
+        let stream = mismatched_delimiter_stream();
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "clarus-frame-mismatch-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &stream).expect("write fixture");
+        let mut file = File::open(&path).expect("open fixture");
+        let enc = DatasetEncoding {
+            explicit_vr: true,
+            big_endian: false,
+        };
+        let end = stream_undefined_end(&mut file, 0, enc);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            end, None,
+            "an E0DD that would close an open Item must be refused"
+        );
+    }
+
+    /// The bounded file walk refuses the same mismatched delimiter.
+    #[test]
+    fn stream_undefined_end_bounded_refuses_a_mismatched_delimiter() {
+        let stream = mismatched_delimiter_stream();
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "clarus-frame-mismatch-bounded-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &stream).expect("write fixture");
+        let mut file = File::open(&path).expect("open fixture");
+        let enc = DatasetEncoding {
+            explicit_vr: true,
+            big_endian: false,
+        };
+        let end = stream_undefined_end_bounded(&mut file, 0, enc, stream.len());
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            matches!(end, Err(WalkStop::Malformed)),
+            "an E0DD that would close an open Item must be refused, got {end:?}"
+        );
     }
 
     /// A skipped value that runs past EOF is a read failure, not an absent tag.

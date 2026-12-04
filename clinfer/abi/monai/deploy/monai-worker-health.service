@@ -1,0 +1,23 @@
+# Oneshot probe for the MONAI worker's health endpoint.
+#
+# The daemon does not link libsystemd, so it cannot sd_notify a watchdog;
+# this service is the systemd-only stand-in. A timer activates it at an
+# interval, it asks the health endpoint once, and a non-zero exit is the
+# signal the operator acts on.
+#
+# `curl -f` exits non-zero on 500 and 503, so a wedged daemon fails the unit.
+# A failed probe does NOT restart the daemon here: one failed probe is not a
+# reason to reload the model. The failure this unit can enter is what its own
+# OnFailure= (below, in [Unit]) reacts to - a successful probe never triggers
+# it, and a [Timer] has no such state of its own.
+[Unit]
+Description=Probe the MONAI worker health endpoint once
+After=network.target
+# OnFailure= belongs HERE, in [Unit]: it fires when THIS unit fails (curl
+# exited non-zero), never on a successful probe. Point it at the unit that
+# restarts the wedged daemon, e.g.
+#   OnFailure=monai-worker-restart.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/curl -fs --max-time 5 http://127.0.0.1:8758/healthz

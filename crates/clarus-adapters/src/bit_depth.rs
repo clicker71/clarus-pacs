@@ -664,13 +664,20 @@ fn skip_element(data: &[u8], pos: &mut usize, grammar: Grammar) -> bool {
 
 /// Step past an undefined-length element's item stream.
 ///
-/// `pos` points at the first item tag. `depth` counts the undefined-length
-/// elements still open, so a NESTED sequence's (FFFE,E0DD) closes the nested
-/// element rather than the one being skipped - the same rule
-/// `transcode::skip_undefined_element` follows.
+/// `pos` points at the first item tag. The element being stepped over is an
+/// open Sequence, and every undefined Item / Sequence inside opens one more
+/// level. PS3.5 7.5: an Item closes at (FFFE,E00D) and a Sequence at
+/// (FFFE,E0DD), so the kind of every open level is tracked and a mismatched
+/// delimiter is refused instead of unwinding the wrong level - a bare counter
+/// let an E00D `saturating_sub` read as a no-op and an E0DD close an Item.
 fn skip_undefined_item_stream(data: &[u8], pos: &mut usize, grammar: Grammar) -> bool {
     let end = data.len();
-    let mut depth: u32 = 0;
+    #[derive(Clone, Copy, PartialEq)]
+    enum OpenKind {
+        Item,
+        Sequence,
+    }
+    let mut open_kinds: Vec<OpenKind> = vec![OpenKind::Sequence];
     loop {
         if *pos + 8 > end {
             return false;
@@ -683,23 +690,27 @@ fn skip_undefined_item_stream(data: &[u8], pos: &mut usize, grammar: Grammar) ->
                 let len = grammar.u32(data, *pos) as usize;
                 *pos += 4;
                 if len == 0xFFFF_FFFF {
-                    depth += 1;
+                    open_kinds.push(OpenKind::Item);
                 } else if *pos + len > end {
                     return false;
                 } else {
                     *pos += len + (len % 2);
                 }
             }
-            (0xFFFE, 0xE00D) => {
+            (0xFFFE, 0xE00D) | (0xFFFE, 0xE0DD) => {
                 *pos += 4;
-                depth = depth.saturating_sub(1);
-            }
-            (0xFFFE, 0xE0DD) => {
-                *pos += 4;
-                if depth == 0 {
+                let expected = if e == 0xE00D {
+                    OpenKind::Item
+                } else {
+                    OpenKind::Sequence
+                };
+                match open_kinds.pop() {
+                    Some(kind) if kind == expected => {}
+                    _ => return false,
+                }
+                if open_kinds.is_empty() {
                     return true;
                 }
-                depth -= 1;
             }
             _ => {
                 // A plain element inside an item: the tag has already been
@@ -709,7 +720,7 @@ fn skip_undefined_item_stream(data: &[u8], pos: &mut usize, grammar: Grammar) ->
                     Some((len, vstart)) => {
                         if len == 0xFFFF_FFFF {
                             *pos = vstart;
-                            depth += 1;
+                            open_kinds.push(OpenKind::Sequence);
                         } else {
                             *pos = vstart;
                             skip_value(pos, len);
@@ -1233,5 +1244,37 @@ mod tests {
             .expect("PixelData tag");
         ob[at + 4..at + 6].copy_from_slice(b"OB");
         assert_eq!(pixel_data_vr(&ob), Some(*b"OB"));
+    }
+
+    /// A mismatched delimiter must refuse the stream, not unwind the wrong
+    /// level.
+    ///
+    /// PS3.5 7.5: an Item closes at (FFFE,E00D) and a Sequence at
+    /// (FFFE,E0DD). The stream here is the outer Sequence's item stream: one
+    /// undefined Item, then an (FFFE,E0DD) where an (FFFE,E00D) belongs. A bare
+    /// `saturating_sub` counter reads that E0DD as closing the Item, the next
+    /// E0DD as closing the Sequence and returns `true`; tracking the kind
+    /// refuses the first E0DD because the level it would close is an Item.
+    #[test]
+    fn skip_undefined_item_stream_refuses_a_mismatched_delimiter() {
+        let mut buf = Vec::new();
+        // (FFFE,E000) undefined-length Item.
+        buf.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        buf.extend_from_slice(&0xE000u16.to_le_bytes());
+        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (FFFE,E0DD) - a Sequence delimiter where the Item's is required.
+        buf.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        buf.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // A second E0DD that a bare counter would read as closing the Sequence.
+        buf.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        buf.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut pos = 0;
+        assert!(
+            !skip_undefined_item_stream(&buf, &mut pos, Grammar::ExplicitVrLe),
+            "an E0DD that would close an open Item must be refused"
+        );
     }
 }

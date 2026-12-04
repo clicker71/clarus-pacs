@@ -19,10 +19,26 @@
 
 use jpegls;
 
+use super::{CodecError, DecodedPixels, DicomCodec, DicomMeta, TAG_PIXEL_DATA};
+
+// The shared metadata reader moved to `meta` (not feature-gated) so the default
+// build keeps the parser without pulling in `pure_jpegls`. The decode path still
+// reads metadata through it, and `find_tag_position` keeps its walk helpers here
+// via the re-export.
+pub(crate) use super::meta::{dicom_start, parse_jpegls_meta, skip_explicit};
+
+// The US/text readers are only needed by the test fixtures (the decode path
+// reads through `parse_jpegls_meta`), so they are test-gated to keep the lib
+// build free of dead imports.
+#[cfg(test)]
+use super::meta::{find_tag_str, find_tag_us_checked};
+
+// The pixel-module tag constants are only referenced by the test fixtures now
+// that the metadata reader moved to `meta`.
+#[cfg(test)]
 use super::{
-    CodecError, DecodedPixels, DicomCodec, DicomMeta, TAG_BITS_ALLOCATED, TAG_BITS_STORED,
-    TAG_COLUMNS, TAG_NUMBER_OF_FRAMES, TAG_PHOTOMETRIC_INTERPRETATION, TAG_PIXEL_DATA,
-    TAG_PIXEL_REPRESENTATION, TAG_ROWS, TAG_SAMPLES_PER_PIXEL,
+    TAG_BITS_ALLOCATED, TAG_BITS_STORED, TAG_COLUMNS, TAG_NUMBER_OF_FRAMES,
+    TAG_PHOTOMETRIC_INTERPRETATION, TAG_PIXEL_REPRESENTATION, TAG_ROWS, TAG_SAMPLES_PER_PIXEL,
 };
 
 /// Transfer Syntax UID for JPEG-LS Lossless.
@@ -47,7 +63,7 @@ impl DicomCodec for JpeglsLosslessCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        jpegls_decode(dicom_bytes)
+        jpegls_decode(dicom_bytes, TS_JPEGLS_LOSSLESS)
     }
 
     fn encode(&self, pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -93,7 +109,7 @@ impl DicomCodec for JpeglsLegacyGoCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        jpegls_decode(dicom_bytes)
+        jpegls_decode(dicom_bytes, TS_JPEGLS_LOSSLESS)
     }
 
     fn encode(&self, pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -146,7 +162,7 @@ impl DicomCodec for JpeglsNearLosslessCodec {
     }
 
     fn decode(&self, dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
-        jpegls_decode(dicom_bytes)
+        jpegls_decode(dicom_bytes, TS_JPEGLS_NEAR_LOSSLESS)
     }
 
     fn encode(&self, pixels: &DecodedPixels, meta: &DicomMeta) -> Result<Vec<u8>, CodecError> {
@@ -206,9 +222,9 @@ fn jpegls_decode_component(
 /// Handles both single-component (grayscale) and multi-component (color)
 /// images. Each component is a separate JPEG-LS fragment in the encapsulated
 /// PixelData sequence.
-fn jpegls_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
+fn jpegls_decode(dicom_bytes: &[u8], uid: &str) -> Result<DecodedPixels, CodecError> {
     let meta = parse_jpegls_meta(dicom_bytes)?;
-    let fragments = extract_encapsulated_fragments(dicom_bytes)?;
+    let fragments = extract_encapsulated_fragments(dicom_bytes, usize::MAX)?;
 
     if fragments.is_empty() {
         return Err(CodecError::DecodeFailed(
@@ -262,8 +278,51 @@ fn jpegls_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
             meta.frames, frames
         )));
     }
-    let mut planar_data: Vec<u8> =
-        Vec::with_capacity(pixel_count * num_components * bytes_per_sample * frames);
+    // Aggregate decoded-output budget, checked BEFORE the buffer is reserved.
+    //
+    // Rows, Columns and NumberOfFrames are all attacker-controlled metadata and
+    // none of them has been compared to the codestream yet, so the reserve below
+    // is a request the file makes rather than one its content justifies: a
+    // declared 65535 x 65535 x 3 x 2-byte x 1000-frame instance asks for 25 TiB
+    // in one `with_capacity`. Every such instance is legal DICOM, so the answer
+    // is ResourceLimit (413), not a conformance refusal - the same class and the
+    // same 1 GiB ceiling the JPEG Baseline codec applies, and the same aggregate
+    // rule: the budget is over ALL frames, because a legal 512 x 512 stack of a
+    // million frames is just as unallocatable as one huge frame.
+    //
+    // The multiplies are checked, and an overflow is the same class: a size that
+    // cannot be expressed is certainly above the budget.
+    let frame_bytes = pixel_count
+        .checked_mul(num_components)
+        .and_then(|n| n.checked_mul(bytes_per_sample))
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG-LS: decoded size overflow".into()))?;
+    let total_bytes = frame_bytes
+        .checked_mul(frames)
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG-LS: decoded size overflow".into()))?;
+    // `jpegls_decode_component` materialises ONE intermediate u16 buffer per
+    // component (pixel_count samples, 2 bytes each) that lives alongside the
+    // reserved planar output while it is copied in. The budget below charged
+    // only the FINAL output, so an instance whose output sat just under the
+    // ceiling could still ask for the intermediate on top of it. Both are
+    // driven by attacker-controlled metadata and both are allocated before any
+    // codestream byte is verified, so the peak belongs in the budget.
+    let intermediate = pixel_count
+        .checked_mul(2)
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG-LS: decoded size overflow".into()))?;
+    let peak_bytes = total_bytes
+        .checked_add(intermediate)
+        .ok_or_else(|| CodecError::ResourceLimit("JPEG-LS: decoded size overflow".into()))?;
+    if peak_bytes > super::jpeg_baseline::JPEG_DECODE_BUDGET_BYTES {
+        return Err(CodecError::ResourceLimit(format!(
+            "JPEG-LS: {frames} frame(s) of {}x{}x{num_components} at {bytes_per_sample} byte(s) \
+             per sample need {peak_bytes} bytes of decoded output plus the per-component u16 \
+             intermediate, above the {}-byte decode budget",
+            meta.columns,
+            meta.rows,
+            super::jpeg_baseline::JPEG_DECODE_BUDGET_BYTES
+        )));
+    }
+    let mut planar_data: Vec<u8> = Vec::with_capacity(total_bytes);
 
     // `DecodedPixels` is WHOLE-IMAGE channel planes: all frames of plane R, then
     // all frames of plane G, and so on. The fragment stream is frame-major (one
@@ -337,7 +396,19 @@ fn jpegls_decode(dicom_bytes: &[u8]) -> Result<DecodedPixels, CodecError> {
         columns: meta.columns,
         samples_per_pixel: meta.samples_per_pixel,
         bits_allocated: meta.bits_allocated,
-        photometric_interpretation: meta.photometric_interpretation,
+        // PS3.5 Table 8.2.3-1 via the shared resolver. JPEG-LS carries no
+        // component transform (pure_jpegls decodes each single-component
+        // codestream exactly as stored), so a YBR_FULL object yields raw Y,Cb,Cr
+        // and must keep that label; the pipeline converts it. PALETTE COLOR is
+        // legal for .80 only, which is another per-UID cell no branch on the
+        // interpretation could express.
+        photometric_interpretation: super::photometric::resolve_pi_untransformed(
+            super::photometric::CodecFamily::Jpegls,
+            uid,
+            &meta.photometric_interpretation,
+            meta.samples_per_pixel,
+        )?
+        .to_string(),
     })
 }
 
@@ -505,7 +576,16 @@ pub(crate) fn extract_basic_offset_table(data: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-pub(crate) fn extract_encapsulated_fragments(data: &[u8]) -> Result<Vec<Vec<u8>>, CodecError> {
+/// Extract all data fragments from an encapsulated PixelData element.
+///
+/// `max_fragment_bytes` bounds one fragment BEFORE its payload is copied into
+/// an owned `Vec`: the copy is where the memory is committed, so a caller that
+/// caps fragments (the JPEG XL codec's per-fragment budget) must be able to
+/// refuse without ever holding the bytes. Callers with no cap pass `usize::MAX`.
+pub(crate) fn extract_encapsulated_fragments(
+    data: &[u8],
+    max_fragment_bytes: usize,
+) -> Result<Vec<Vec<u8>>, CodecError> {
     let pix_pos = find_tag_position(data, TAG_PIXEL_DATA)
         .ok_or_else(|| CodecError::DecodeFailed("PixelData (7FE0,0010) not found".into()))?;
 
@@ -616,6 +696,15 @@ pub(crate) fn extract_encapsulated_fragments(data: &[u8]) -> Result<Vec<Vec<u8>>
                         "JPEG-LS: fragment extends past data".into(),
                     ));
                 }
+                // Refuse an over-budget fragment BEFORE `to_vec` commits the
+                // payload: the copy is the allocation, so the cap must sit
+                // ahead of it rather than in the caller's post-copy loop.
+                if item_len > max_fragment_bytes {
+                    return Err(CodecError::ResourceLimit(format!(
+                        "encapsulated fragment is {item_len} bytes, above the \
+                         {max_fragment_bytes}-byte per-fragment limit"
+                    )));
+                }
                 fragments.push(data[pos..pos + item_len].to_vec());
                 pos += item_len;
             }
@@ -663,83 +752,8 @@ fn build_encapsulated_pixeldata(fragments: &[Vec<u8>]) -> Vec<u8> {
 }
 
 // ===========================================================================
-// DICOM metadata parsing
-// ===========================================================================
-
-pub(crate) fn parse_jpegls_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
-    let rows = find_tag_u16(data, TAG_ROWS)
-        .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
-    let columns = find_tag_u16(data, TAG_COLUMNS)
-        .ok_or_else(|| CodecError::InvalidMetadata("Missing Columns (0028,0011)".into()))?;
-    // PS3.3 C.7.6.3.1.1: SamplesPerPixel is 1 (grayscale) or 3 (colour).
-    // Reading it as `u16 as u8` truncated before it was ever checked, so a
-    // declared 259 narrowed to 3 and decoded as a colour image instead of
-    // being refused.
-    let samples_per_pixel: u8 = match find_tag_u16(data, TAG_SAMPLES_PER_PIXEL) {
-        None => 1,
-        Some(1) => 1,
-        Some(3) => 3,
-        Some(other) => {
-            return Err(CodecError::InvalidMetadata(format!(
-                "JPEG-LS: SamplesPerPixel must be 1 or 3, got {other}"
-            )));
-        }
-    };
-    let bits_allocated: u8 = match find_tag_u16(data, TAG_BITS_ALLOCATED) {
-        None => 8,
-        // PS3.5 8.1.1 Table 8.1-2: BitsAllocated is 1 or a multiple of 8 for
-        // the sample widths this codec handles; anything above 16 is not a
-        // JPEG-LS sample width and must not wrap.
-        Some(v @ 8..=16) if v.is_multiple_of(8) => v as u8,
-        Some(other) => {
-            return Err(CodecError::InvalidMetadata(format!(
-                "JPEG-LS: unsupported BitsAllocated {other}"
-            )));
-        }
-    };
-    // PS3.5 8.1.1: BitsStored (0028,0101) is the count of bits that actually
-    // carry signal and shall never exceed BitsAllocated (0028,0100). Reading
-    // BitsAllocated here declared a 12-bit-in-16 CT as 16-bit, so the
-    // re-encoded output carried BitsStored=16 / HighBit=15.
-    let bits_stored: u8 = find_tag_u16(data, TAG_BITS_STORED)
-        .map(|v| v as u8)
-        .filter(|v| *v > 0 && *v <= bits_allocated)
-        .unwrap_or(bits_allocated);
-    let photometric_interpretation = find_tag_str(data, TAG_PHOTOMETRIC_INTERPRETATION)
-        .unwrap_or_else(|| "MONOCHROME2".to_string());
-    let frames: u32 = find_tag_str(data, TAG_NUMBER_OF_FRAMES)
-        .and_then(|s| s.trim().trim_end_matches('\0').parse().ok())
-        .unwrap_or(1);
-
-    Ok(DicomMeta {
-        rows,
-        columns,
-        samples_per_pixel,
-        bits_allocated,
-        bits_stored,
-        photometric_interpretation,
-        planar_configuration: None,
-        pixel_representation: find_tag_u16(data, TAG_PIXEL_REPRESENTATION).unwrap_or(0),
-        frames,
-    })
-}
-
-// ===========================================================================
 // Low-level DICOM binary parsing
 // ===========================================================================
-
-fn dicom_start(data: &[u8]) -> Option<usize> {
-    if data.len() < 132 {
-        return None;
-    }
-    // Skip 128-byte preamble + "DICM"
-    if &data[128..132] == b"DICM" {
-        Some(132)
-    } else {
-        // Try starting from 0 (no preamble)
-        Some(0)
-    }
-}
 
 fn find_tag_position(data: &[u8], target: (u16, u16)) -> Option<usize> {
     let mut pos = dicom_start(data)?;
@@ -763,6 +777,18 @@ fn find_tag_position(data: &[u8], target: (u16, u16)) -> Option<usize> {
     // Image Sequence (0088,0200) of PS3.3 C.7.6.1.1.5 holds a complete
     // thumbnail - so a walk that enters the item stream returns the icon's
     // attributes as if they described the image.
+    //
+    // PS3.5 7.5: an Item closes at (FFFE,E00D) and a Sequence at
+    // (FFFE,E0DD). The kind of every open level is tracked so a mismatched
+    // delimiter is refused instead of decrementing the wrong level - a bare
+    // `saturating_sub` counter let one delimiter close the other kind and then
+    // report a nested attribute as top level.
+    #[derive(Clone, Copy, PartialEq)]
+    enum OpenKind {
+        Item,
+        Sequence,
+    }
+    let mut open_kinds: Vec<OpenKind> = Vec::new();
     let mut depth: usize = 0;
     while pos + 4 <= end {
         let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
@@ -780,14 +806,23 @@ fn find_tag_position(data: &[u8], target: (u16, u16)) -> Option<usize> {
             match (e, len) {
                 (0xE000, 0xFFFF_FFFF) => {
                     depth += 1;
+                    open_kinds.push(OpenKind::Item);
                     pos += 8;
                 }
                 (0xE000, _) => pos = pos.saturating_add(8).saturating_add(len),
                 // PS3.5 7.5.1: a sequence closes on (FFFE,E0DD) and an item on
                 // (FFFE,E00D); each undefined-length item or sequence opened
-                // one level, so both close one.
+                // one level, so both close one - of the RIGHT kind.
                 (0xE00D | 0xE0DD, _) => {
-                    depth = depth.saturating_sub(1);
+                    let expected = if e == 0xE00D {
+                        OpenKind::Item
+                    } else {
+                        OpenKind::Sequence
+                    };
+                    match open_kinds.pop() {
+                        Some(kind) if kind == expected => depth -= 1,
+                        _ => return None,
+                    }
                     pos += 8;
                 }
                 _ => pos += 8,
@@ -808,151 +843,9 @@ fn find_tag_position(data: &[u8], target: (u16, u16)) -> Option<usize> {
         if value.len == super::vr_widths::UNDEFINED_LENGTH {
             pos = pos.saturating_add(header_len);
             depth += 1;
+            open_kinds.push(OpenKind::Sequence);
         } else {
             pos = pos.saturating_add(header_len).saturating_add(value.len);
-            if !value.len.is_multiple_of(2) {
-                pos = pos.saturating_add(1); // PS3.5 7.1 pad byte
-            }
-        }
-    }
-
-    None
-}
-
-fn skip_explicit(data: &[u8], pos: &mut usize) -> bool {
-    let Some(vr_bytes) = data.get(*pos..*pos + 2) else {
-        return false;
-    };
-    // PS3.5 6.2 Table 6.2-1 via `vr_widths`, the one table that states the
-    // width class - a list copied per file drifts.
-    let long = super::vr_widths::is_long_form_vr(vr_bytes);
-    *pos += 2;
-    match long {
-        true => {
-            if *pos + 6 > data.len() {
-                return false;
-            }
-            *pos += 2; // reserved
-            let len =
-                u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]])
-                    as usize;
-            *pos += 4;
-            if len == 0xFFFF_FFFF {
-                return true; // undefined -- caller walks items
-            }
-            *pos = pos.saturating_add(len);
-            if !len.is_multiple_of(2) {
-                *pos += 1; // PS3.5 7.1 pad byte
-            }
-            true
-        }
-        false => {
-            if *pos + 2 > data.len() {
-                return false;
-            }
-            let len = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as usize;
-            *pos += 2;
-            if len == 0xFFFF {
-                return true; // undefined
-            }
-            *pos = pos.saturating_add(len);
-            if !len.is_multiple_of(2) {
-                *pos += 1; // PS3.5 7.1 pad byte
-            }
-            true
-        }
-    }
-}
-
-fn find_tag_u16(data: &[u8], target: (u16, u16)) -> Option<u16> {
-    find_tag_bytes(data, target).and_then(|bytes| {
-        if bytes.len() >= 2 {
-            Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-        } else {
-            None
-        }
-    })
-}
-
-fn find_tag_str(data: &[u8], target: (u16, u16)) -> Option<String> {
-    find_tag_bytes(data, target).map(|bytes| {
-        String::from_utf8_lossy(&bytes)
-            .trim_end_matches([' ', '\0'])
-            .to_string()
-    })
-}
-
-fn find_tag_bytes(data: &[u8], target: (u16, u16)) -> Option<Vec<u8>> {
-    let mut pos = dicom_start(data)?;
-    let end = data.len();
-
-    // Skip meta-header (group 0002)
-    while pos + 4 <= end {
-        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
-        if g != 0x0002 {
-            break;
-        }
-        pos += 4;
-        if !skip_explicit(data, &mut pos) {
-            return None;
-        }
-    }
-
-    // Walk dataset. PS3.5 7.1: the attributes this function serves are
-    // TOP-LEVEL, and an Icon Image Sequence (PS3.3 C.7.6.1.1.5) carries its
-    // own copy of them, so the walk must not enter the item stream.
-    let mut depth: usize = 0;
-    while pos + 4 <= end {
-        let g = u16::from_le_bytes([data[pos], data[pos + 1]]);
-        let e = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
-
-        // PS3.5 7.5: group FFFE carries no VR, so the four bytes after the tag
-        // are a length.
-        if g == 0xFFFE {
-            if pos + 8 > end {
-                return None;
-            }
-            let len =
-                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-                    as usize;
-            match (e, len) {
-                (0xE000, 0xFFFF_FFFF) => {
-                    depth += 1;
-                    pos += 8;
-                }
-                (0xE000, _) => pos = pos.saturating_add(8).saturating_add(len),
-                (0xE00D | 0xE0DD, _) => {
-                    depth = depth.saturating_sub(1);
-                    pos += 8;
-                }
-                _ => pos += 8,
-            }
-            continue;
-        }
-
-        pos += 4;
-
-        if depth == 0 && (g, e) == target {
-            // PS3.5 6.2 Table 6.2-1 via `vr_widths`.
-            let value = super::vr_widths::explicit_value(data, pos, false)?;
-            if value.len == super::vr_widths::UNDEFINED_LENGTH {
-                return Some(Vec::new()); // encapsulated: not a value to return
-            }
-            return data
-                .get(value.start..value.start + value.len)
-                .map(<[u8]>::to_vec);
-        }
-
-        // PS3.5 7.1.2 with 6.2 Table 6.2-1: the width class decides the
-        // header shape, and an undefined length is not a length to step over.
-        let value = super::vr_widths::explicit_value(data, pos, false)?;
-        if value.len == super::vr_widths::UNDEFINED_LENGTH {
-            pos = pos.saturating_add(value.header_len);
-            depth += 1;
-        } else {
-            pos = pos
-                .saturating_add(value.header_len)
-                .saturating_add(value.len);
             if !value.len.is_multiple_of(2) {
                 pos = pos.saturating_add(1); // PS3.5 7.1 pad byte
             }
@@ -979,6 +872,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: bits,
             bits_stored: bits,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1103,7 +997,7 @@ mod tests {
         out.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
         out.extend_from_slice(&0u32.to_le_bytes());
 
-        let fragments = extract_encapsulated_fragments(&out).expect("fragments");
+        let fragments = extract_encapsulated_fragments(&out, usize::MAX).expect("fragments");
         assert_eq!(fragments.len(), 1, "BOT must not become a fragment");
         assert_eq!(fragments[0], frag.to_vec());
     }
@@ -1147,7 +1041,7 @@ mod tests {
         out.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
         out.extend_from_slice(&0u32.to_le_bytes());
 
-        let fragments = extract_encapsulated_fragments(&out).expect("fragments");
+        let fragments = extract_encapsulated_fragments(&out, usize::MAX).expect("fragments");
         assert_eq!(fragments.len(), 2, "the table is not a fragment");
         assert_eq!(fragments[0], frame0.to_vec());
         assert_eq!(fragments[1], frame1.to_vec());
@@ -1159,6 +1053,111 @@ mod tests {
         out.extend_from_slice(b"US"); // VR
         out.extend_from_slice(&2u16.to_le_bytes()); // length
         out.extend_from_slice(&val.to_le_bytes());
+    }
+
+    /// The decoded-output budget is charged from the DECLARED geometry, before
+    /// the output buffer is reserved.
+    ///
+    /// Rows, Columns and NumberOfFrames are all metadata the file chooses, and
+    /// none of them is compared to the codestream at this point. A 65535 x
+    /// 65535 three-component 16-bit instance asks for about 25 GiB in one
+    /// `with_capacity`, and building it costs the sender a few hundred bytes.
+    ///
+    /// The fixture carries a tiny REAL codestream so that any path which gets
+    /// past the guard fails on the geometry, not on a missing fragment: the test
+    /// is about the refusal, not about decoding.
+    #[test]
+    fn a_declared_geometry_above_the_budget_is_a_resource_limit() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 65535);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 65535);
+        append_dicom_tag_u16(&mut out, TAG_SAMPLES_PER_PIXEL, 3);
+        append_dicom_tag_u16(&mut out, TAG_BITS_ALLOCATED, 16);
+        // (0028,0008) IS NumberOfFrames; one frame is already far past 1 GiB,
+        // which keeps the fixture small and the refusal unambiguous.
+        append_dicom_tag_str(&mut out, TAG_NUMBER_OF_FRAMES, "IS", "1");
+        // (7FE0,0010) OB undefined length, empty BOT, then THREE data Items -
+        // one codestream per component, which is the layout the decoder expects
+        // for a three-component frame. The fragment-count check runs BEFORE the
+        // budget, so a fixture with the wrong Item count would be refused for
+        // the wrong reason.
+        out.extend_from_slice(&TAG_PIXEL_DATA.0.to_le_bytes());
+        out.extend_from_slice(&TAG_PIXEL_DATA.1.to_le_bytes());
+        out.extend_from_slice(b"OB");
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..3 {
+            out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            out.extend_from_slice(&0xE000u16.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&[1u8, 2, 3, 4]);
+        }
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let err = jpegls_decode(&out, TS_JPEGLS_LOSSLESS)
+            .expect_err("65535 x 65535 x 3 x 2 bytes is far above the decode budget");
+        assert!(
+            matches!(err, CodecError::ResourceLimit(_)),
+            "a legal but oversized instance must be a capacity answer, not a \
+             conformance refusal: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("decode budget"),
+            "the refusal names the budget: {err}"
+        );
+    }
+
+    /// The decoded-output budget charges the per-component u16 intermediate on
+    /// top of the final planar output. A 20000x20000 16-bit monochrome frame
+    /// is 800 MiB of final output (under the 1 GiB ceiling) but its decode also
+    /// materialises an 800 MiB u16 intermediate, so the peak is over budget and
+    /// the instance must be refused BEFORE the intermediate is reserved.
+    #[test]
+    fn the_per_component_u16_intermediate_counts_against_the_decode_budget() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 20000);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 20000);
+        append_dicom_tag_u16(&mut out, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut out, TAG_BITS_ALLOCATED, 16);
+        append_dicom_tag_str(&mut out, TAG_NUMBER_OF_FRAMES, "IS", "1");
+        // (7FE0,0010) OB undefined length, empty BOT, then one data Item -
+        // a placeholder the decode never reaches (the budget is checked first).
+        out.extend_from_slice(&TAG_PIXEL_DATA.0.to_le_bytes());
+        out.extend_from_slice(&TAG_PIXEL_DATA.1.to_le_bytes());
+        out.extend_from_slice(b"OB");
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&[1u8, 2, 3, 4]);
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let err = jpegls_decode(&out, TS_JPEGLS_LOSSLESS).expect_err(
+            "800 MiB of final output plus the 800 MiB intermediate is over the decode budget",
+        );
+        assert!(
+            matches!(err, CodecError::ResourceLimit(_)),
+            "the intermediate must be charged as a capacity answer, not decoded: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("decode budget"),
+            "the refusal names the budget: {err}"
+        );
     }
 
     fn append_dicom_tag_str(out: &mut Vec<u8>, tag: (u16, u16), vr: &str, val: &str) {
@@ -1218,6 +1217,166 @@ mod tests {
         roundtrip_mono(&data, w, h, 8, &JpeglsLosslessCodec);
     }
 
+    /// PS3.3 C.7.6.3.1.4: NumberOfFrames is IS. A PRESENT value that will not
+    /// parse used to fall back to one frame, so "abc" decoded as a single-frame
+    /// image with no complaint - and this helper is shared by the JPEG-LS,
+    /// JPEG 2000 and JPEG XL decoders, so the silence reached all three.
+    #[test]
+    fn a_present_but_unparsable_frame_count_is_refused() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut out, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 2);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 2);
+        append_dicom_tag_u16(&mut out, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut out, TAG_BITS_ALLOCATED, 8);
+        append_dicom_tag_str(&mut out, TAG_NUMBER_OF_FRAMES, "IS", "abc");
+
+        let err = parse_jpegls_meta(&out).expect_err("a present \"abc\" must be refused");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("NumberOfFrames"),
+            "the refusal names the attribute: {err}"
+        );
+
+        // Zero frames is equally impossible to honour.
+        let zero = {
+            let mut z = Vec::new();
+            z.extend_from_slice(&[0u8; 128]);
+            z.extend_from_slice(b"DICM");
+            append_dicom_tag_str(&mut z, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+            append_dicom_tag_u16(&mut z, TAG_ROWS, 2);
+            append_dicom_tag_u16(&mut z, TAG_COLUMNS, 2);
+            append_dicom_tag_u16(&mut z, TAG_SAMPLES_PER_PIXEL, 1);
+            append_dicom_tag_u16(&mut z, TAG_BITS_ALLOCATED, 8);
+            append_dicom_tag_str(&mut z, TAG_NUMBER_OF_FRAMES, "IS", "0");
+            z
+        };
+        let err = parse_jpegls_meta(&zero).expect_err("zero frames is refused");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+
+        // An ABSENT NumberOfFrames still means one frame (PS3.3 C.7.6.3.1.4).
+        let mut absent = Vec::new();
+        absent.extend_from_slice(&[0u8; 128]);
+        absent.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut absent, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        append_dicom_tag_u16(&mut absent, TAG_ROWS, 2);
+        append_dicom_tag_u16(&mut absent, TAG_COLUMNS, 2);
+        append_dicom_tag_u16(&mut absent, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut absent, TAG_BITS_ALLOCATED, 8);
+        let meta = parse_jpegls_meta(&absent).expect("metadata");
+        assert_eq!(meta.frames, 1, "absent means one frame");
+    }
+
+    /// PS3.5 6.2: Rows/Columns are US with a length of exactly 2. The shared
+    /// reader used to take the first two bytes whatever the VR said, so an SS
+    /// element was read as an unsigned count.
+    #[test]
+    fn an_ss_rows_element_is_refused() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut out, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        // (0028,0010) declared SS instead of US.
+        out.extend_from_slice(&0x0028u16.to_le_bytes());
+        out.extend_from_slice(&0x0010u16.to_le_bytes());
+        out.extend_from_slice(b"SS");
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&(-4i16).to_le_bytes());
+        let err = find_tag_us_checked(&out, TAG_ROWS).expect_err("SS is not US");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("expected US"),
+            "the refusal names the VR: {err}"
+        );
+
+        // A US element of the wrong length is refused too.
+        let mut short = Vec::new();
+        short.extend_from_slice(&[0u8; 128]);
+        short.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut short, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        short.extend_from_slice(&0x0028u16.to_le_bytes());
+        short.extend_from_slice(&0x0010u16.to_le_bytes());
+        short.extend_from_slice(b"US");
+        short.extend_from_slice(&4u16.to_le_bytes());
+        short.extend_from_slice(&[1u8, 0, 2, 0]);
+        let err = find_tag_us_checked(&short, TAG_ROWS).expect_err("4 bytes is not one US");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+    }
+
+    /// PS3.5 7.5: an undefined-length sequence BEFORE Rows must be stepped
+    /// over, not entered. The deleted `extract_us` walked into the item stream
+    /// and reported Rows missing.
+    #[test]
+    fn rows_after_an_undefined_length_sequence_is_still_found() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut out, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        // (0008,1190) SQ, undefined length, one defined item, then the close.
+        out.extend_from_slice(&0x0008u16.to_le_bytes());
+        out.extend_from_slice(&0x1190u16.to_le_bytes());
+        out.extend_from_slice(b"SQ");
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&[0xAA; 4]);
+        out.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        // Now Rows and Columns, top level.
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 7);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 9);
+
+        assert_eq!(
+            find_tag_us_checked(&out, TAG_ROWS).expect("walk"),
+            Some(7),
+            "Rows is found after the undefined-length sequence"
+        );
+        assert_eq!(
+            find_tag_us_checked(&out, TAG_COLUMNS).expect("walk"),
+            Some(9)
+        );
+    }
+
+    /// PS3.5 6.2.2: the Value of an undefined-length UN is a Sequence of
+    /// Items (implicit VR) - the text lives inside the Item stream, not at the
+    /// fixed value offset a defined-length element has. `find_tag_str` returned
+    /// the empty fixed-offset slice for such a target and the attribute read as
+    /// absent/empty.
+    #[test]
+    fn a_text_attribute_stored_as_an_undefined_length_un_is_read_from_the_item_stream() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        // (0028,0004) UN undefined length: the value is a Sequence of Items.
+        out.extend_from_slice(&TAG_PHOTOMETRIC_INTERPRETATION.0.to_le_bytes());
+        out.extend_from_slice(&TAG_PHOTOMETRIC_INTERPRETATION.1.to_le_bytes());
+        out.extend_from_slice(b"UN");
+        out.extend_from_slice(&[0u8, 0u8]); // reserved
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // One defined-length Item carrying "MONOCHROME2 " (11 chars + SPACE
+        // pad = 12 bytes, the even length PS3.5 7.1 requires).
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&12u32.to_le_bytes());
+        out.extend_from_slice(b"MONOCHROME2 ");
+        // Sequence Delimitation Item closes the value.
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(
+            find_tag_str(&out, TAG_PHOTOMETRIC_INTERPRETATION)
+                .expect("walk")
+                .as_deref()
+                .map(|s| s.trim()),
+            Some("MONOCHROME2"),
+            "the text value is read from the Item stream, not the fixed offset"
+        );
+    }
+
     #[test]
     fn jpegls_nearlossless_roundtrip_8bit() {
         let w = 16u16;
@@ -1236,6 +1395,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1279,6 +1439,82 @@ mod tests {
         );
     }
 
+    /// PS3.5 6.2 Table 6.2-1: NumberOfFrames is IS, a SIGNED 32-bit integer.
+    /// "2147483648" is one past i32::MAX, so no conformant IS can hold it -
+    /// parsing as u32 let it through and the frame loop was sized from a value
+    /// the standard says cannot appear.
+    #[test]
+    fn a_number_of_frames_beyond_the_is_range_is_refused() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 4);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 4);
+        // (0028,0008) IS with "2147483648".
+        let text = b"2147483648";
+        out.extend_from_slice(&TAG_NUMBER_OF_FRAMES.0.to_le_bytes());
+        out.extend_from_slice(&TAG_NUMBER_OF_FRAMES.1.to_le_bytes());
+        out.extend_from_slice(b"IS");
+        out.extend_from_slice(&u16::try_from(text.len()).expect("fits").to_le_bytes());
+        out.extend_from_slice(text);
+
+        let err = parse_jpegls_meta(&out).expect_err("out of IS range");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("2147483648"),
+            "the refusal names the value: {err}"
+        );
+    }
+
+    /// PS3.3 C.7.6.3.1.1 fixes Rows at US. A Rows encoded as SS (signed short)
+    /// is a malformed attribute, not a number to reinterpret: the permissive
+    /// reader took its first two bytes and reported an unsigned count.
+    #[test]
+    fn a_rows_element_with_the_wrong_vr_is_refused() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        // (0028,0010) declared SS, value 4.
+        out.extend_from_slice(&TAG_ROWS.0.to_le_bytes());
+        out.extend_from_slice(&TAG_ROWS.1.to_le_bytes());
+        out.extend_from_slice(b"SS");
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&4i16.to_le_bytes());
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 4);
+        append_dicom_tag_u16(&mut out, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut out, TAG_BITS_ALLOCATED, 8);
+
+        let err = parse_jpegls_meta(&out).expect_err("Rows must be US");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("expected US"),
+            "the refusal names the VR: {err}"
+        );
+    }
+
+    /// PS3.3 C.7.6.3.1.1 fixes BitsAllocated at US too, so the same rule applies
+    /// to it - a truncated or mis-VR'd element must not be read as a number.
+    #[test]
+    fn a_truncated_item_header_is_an_error_not_an_absent_attribute() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 128]);
+        out.extend_from_slice(b"DICM");
+        append_dicom_tag_u16(&mut out, TAG_ROWS, 4);
+        append_dicom_tag_u16(&mut out, TAG_COLUMNS, 4);
+        // An Item tag with only two of the four length bytes that follow it.
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&0xE000u16.to_le_bytes());
+        out.extend_from_slice(&[0x00, 0x00]);
+
+        let err =
+            parse_jpegls_meta(&out).expect_err("a truncated Item header must not read as absent");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("runs past the end"),
+            "the refusal explains the truncation: {err}"
+        );
+    }
+
     /// R-01: BitsStored (0028,0101) is what the codec reports, not
     /// BitsAllocated (0028,0100) - a 12-bit-in-16 CT declares 16 there.
     ///
@@ -1312,11 +1548,39 @@ mod tests {
             "BitsStored decides, not BitsAllocated"
         );
 
-        // A BitsStored above BitsAllocated is not a legal declaration, so it
-        // is clamped rather than believed (PS3.5 8.1.1).
+        // A BitsStored above BitsAllocated is not a legal declaration (PS3.5
+        // 8.1.1). It used to be CLAMPED to BitsAllocated, which silently
+        // replaced a value the source stated with one it did not - the
+        // HighBit that follows from it then described different samples. A
+        // PRESENT-but-impossible value is now refused; only an ABSENT one
+        // defaults to BitsAllocated.
         let wider = replace_u16_value(&out, TAG_BITS_STORED, 20).expect("replace");
-        let meta = parse_jpegls_meta(&wider).expect("metadata");
-        assert_eq!(meta.bits_stored, 16, "clamped to BitsAllocated");
+        let err = parse_jpegls_meta(&wider).expect_err("BitsStored > BitsAllocated is refused");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("BitsStored 20"),
+            "the refusal names the value: {err}"
+        );
+
+        // An ABSENT BitsStored still falls back to BitsAllocated: that is a
+        // missing declaration, not a wrong one.
+        let mut absent = Vec::new();
+        absent.extend_from_slice(&[0u8; 128]);
+        absent.extend_from_slice(b"DICM");
+        append_dicom_tag_str(&mut absent, (0x0002, 0x0010), "UI", TS_JPEGLS_LOSSLESS);
+        append_dicom_tag_u16(&mut absent, TAG_ROWS, 2);
+        append_dicom_tag_u16(&mut absent, TAG_COLUMNS, 2);
+        append_dicom_tag_u16(&mut absent, TAG_SAMPLES_PER_PIXEL, 1);
+        append_dicom_tag_u16(&mut absent, TAG_BITS_ALLOCATED, 16);
+        append_dicom_tag_u16(&mut absent, TAG_PIXEL_REPRESENTATION, 1);
+        append_dicom_tag_str(
+            &mut absent,
+            TAG_PHOTOMETRIC_INTERPRETATION,
+            "CS",
+            "MONOCHROME2",
+        );
+        let meta = parse_jpegls_meta(&absent).expect("metadata");
+        assert_eq!(meta.bits_stored, 16, "absent defaults to BitsAllocated");
     }
 
     /// Overwrite a US element's value in place (same length, so every offset
@@ -1552,6 +1816,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1637,9 +1902,10 @@ mod tests {
         // Step 2: EVRLE -> 4.80 on the CURRENT encoder (T87).
         let out = crate::transcode::transcode_dicom(&evrle, TS_JPEGLS_LOSSLESS, &registry)
             .expect("transcode EVRLE -> 4.80 failed");
-        let fragments = extract_encapsulated_fragments(&out).expect("no fragments");
+        let fragments = extract_encapsulated_fragments(&out, usize::MAX).expect("no fragments");
         assert!(!fragments.is_empty());
-        let stored_frag = extract_encapsulated_fragments(&original).expect("stored fragments");
+        let stored_frag =
+            extract_encapsulated_fragments(&original, usize::MAX).expect("stored fragments");
         assert_ne!(
             fragments[0], stored_frag[0],
             "fresh 4.80 fragment must differ from the stored LegacyGo fragment"
@@ -1932,6 +2198,7 @@ mod tests {
         // NumberOfFrames (0028,0008) preserved.
         assert_eq!(
             find_tag_str(&jls, TAG_NUMBER_OF_FRAMES)
+                .expect("text value")
                 .as_deref()
                 .map(|s| s.trim()),
             Some("3"),
@@ -1939,7 +2206,8 @@ mod tests {
         );
 
         // One fragment per frame.
-        let fragments = extract_encapsulated_fragments(&jls).expect("encapsulated fragments");
+        let fragments =
+            extract_encapsulated_fragments(&jls, usize::MAX).expect("encapsulated fragments");
         assert_eq!(fragments.len(), 3, "3 frames -> 3 fragments");
 
         // BOT present with one offset per frame, pointing at each frame's
@@ -2014,11 +2282,15 @@ mod tests {
             .expect("RGB -> 4.80 must succeed");
         assert_eq!(
             find_tag_str(&jls, TAG_PHOTOMETRIC_INTERPRETATION)
+                .expect("text value")
                 .as_deref()
                 .map(|s| s.trim()),
             Some("RGB")
         );
-        assert_eq!(find_tag_u16(&jls, TAG_SAMPLES_PER_PIXEL), Some(3));
+        assert_eq!(
+            find_tag_us_checked(&jls, TAG_SAMPLES_PER_PIXEL).expect("a US value"),
+            Some(3)
+        );
         let src_px = crate::codec::explicit_vr_le::ExplicitVrLeCodec
             .decode(&src)
             .expect("src decode");
@@ -2043,6 +2315,7 @@ mod tests {
             .expect("patch PI");
         assert_eq!(
             find_tag_str(&tagged, TAG_PHOTOMETRIC_INTERPRETATION)
+                .expect("text value")
                 .as_deref()
                 .map(|s| s.trim()),
             Some("YBR_FULL_422")
@@ -2060,12 +2333,16 @@ mod tests {
             .expect("YBR-tagged baseline -> 4.80 must succeed");
         assert_eq!(
             find_tag_str(&jls, TAG_PHOTOMETRIC_INTERPRETATION)
+                .expect("text value")
                 .as_deref()
                 .map(|s| s.trim()),
             Some("RGB"),
             "JPEG-LS output must be RGB, not YBR_FULL_422"
         );
-        assert_eq!(find_tag_u16(&jls, TAG_SAMPLES_PER_PIXEL), Some(3));
+        assert_eq!(
+            find_tag_us_checked(&jls, TAG_SAMPLES_PER_PIXEL).expect("a US value"),
+            Some(3)
+        );
         let out_px = JpeglsLosslessCodec.decode(&jls).expect("jls decode");
         assert_eq!(
             out_px.data, src_px.data,
@@ -2108,6 +2385,7 @@ mod tests {
             samples_per_pixel: 3,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "RGB".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -2197,8 +2475,14 @@ mod tests {
             data.extend_from_slice(&value.to_le_bytes());
         }
 
-        assert_eq!(find_tag_u16(&data, TAG_ROWS), Some(64));
-        assert_eq!(find_tag_u16(&data, TAG_COLUMNS), Some(48));
+        assert_eq!(
+            find_tag_us_checked(&data, TAG_ROWS).expect("a US value"),
+            Some(64)
+        );
+        assert_eq!(
+            find_tag_us_checked(&data, TAG_COLUMNS).expect("a US value"),
+            Some(48)
+        );
     }
 
     /// PS3.3 C.7.6.3.1.1: SamplesPerPixel is 1 or 3. Narrowing the declared
@@ -2247,11 +2531,58 @@ mod tests {
         data.extend_from_slice(&(frag.len() as u32).to_le_bytes());
         data.extend_from_slice(&frag);
 
-        let err = extract_encapsulated_fragments(&data)
+        let err = extract_encapsulated_fragments(&data, usize::MAX)
             .expect_err("the value is not closed by a delimiter");
         let CodecError::DecodeFailed(msg) = err else {
             panic!("expected DecodeFailed");
         };
         assert!(msg.contains("Sequence Delimitation"), "{msg}");
+    }
+
+    /// A mismatched delimiter must refuse the walk, not unwind the wrong level.
+    ///
+    /// PS3.5 7.5: an Item closes at (FFFE,E00D) and a Sequence at
+    /// (FFFE,E0DD). The stream here is an undefined-length Sequence holding one
+    /// undefined Item, then an (FFFE,E0DD) where the Item's (FFFE,E00D)
+    /// belongs. A bare `saturating_sub` counter reads that E0DD as closing the
+    /// Item and the next E0DD as closing the Sequence, so the top-level
+    /// PixelData placed after them is found; tracking the kind refuses the
+    /// first E0DD because the level it would close is an Item.
+    #[test]
+    fn find_tag_position_refuses_a_mismatched_delimiter() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0u8; 128]);
+        buf.extend_from_slice(b"DICM");
+        // (5200,9230) SQ undefined length.
+        buf.extend_from_slice(&0x5200u16.to_le_bytes());
+        buf.extend_from_slice(&0x9230u16.to_le_bytes());
+        buf.extend_from_slice(b"SQ");
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (FFFE,E000) undefined-length Item.
+        buf.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        buf.extend_from_slice(&0xE000u16.to_le_bytes());
+        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (FFFE,E0DD) - a Sequence delimiter where the Item's E00D belongs.
+        buf.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        buf.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // A second E0DD a bare counter would read as closing the Sequence.
+        buf.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        buf.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // A top-level PixelData the bare counter would reach and report.
+        buf.extend_from_slice(&0x7FE0u16.to_le_bytes());
+        buf.extend_from_slice(&0x0010u16.to_le_bytes());
+        buf.extend_from_slice(b"OB");
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+
+        assert_eq!(
+            find_tag_position(&buf, TAG_PIXEL_DATA),
+            None,
+            "an E0DD that would close an open Item must be refused, not skipped"
+        );
     }
 }

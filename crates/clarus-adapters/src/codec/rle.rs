@@ -19,12 +19,8 @@
 
 #![forbid(unsafe_code)]
 
+use super::TAG_PIXEL_DATA;
 use super::{CodecError, DecodedPixels, DicomCodec, DicomMeta, ts_uid};
-use super::{
-    TAG_BITS_ALLOCATED, TAG_BITS_STORED, TAG_COLUMNS, TAG_NUMBER_OF_FRAMES,
-    TAG_PHOTOMETRIC_INTERPRETATION, TAG_PIXEL_DATA, TAG_PIXEL_REPRESENTATION,
-    TAG_PLANAR_CONFIGURATION, TAG_ROWS, TAG_SAMPLES_PER_PIXEL,
-};
 
 /// Codec for RLE Lossless (1.2.840.10008.1.2.5).
 pub struct RleCodec;
@@ -451,58 +447,15 @@ fn packbits_encode(data: &[u8]) -> Vec<u8> {
 // DICOM tag parsing helpers (self-contained)
 // ===========================================================================
 
+/// RLE metadata via the shared checked parser.
+///
+/// RLE accepts the 8- and 16-bit containers (PS3.5 Annex G), so the width
+/// policy is `EightOrSixteen`. This replaces a local reader that narrowed
+/// BitsStored with `as u8` (256 -> 0, so the flag went true on a value that
+/// cannot exist) and parsed NumberOfFrames as u32 (so a value past i32::MAX
+/// sized the frame loop from a number no IS can hold, PS3.5 6.2 Table 6.2-1).
 fn parse_rle_meta(data: &[u8]) -> Result<DicomMeta, CodecError> {
-    let rows = find_tag_u16(data, TAG_ROWS)
-        .ok_or_else(|| CodecError::InvalidMetadata("Missing Rows (0028,0010)".into()))?;
-    let columns = find_tag_u16(data, TAG_COLUMNS)
-        .ok_or_else(|| CodecError::InvalidMetadata("Missing Columns (0028,0011)".into()))?;
-    let samples_per_pixel: u8 = find_tag_u16(data, TAG_SAMPLES_PER_PIXEL)
-        .map(|v| v as u8)
-        .unwrap_or(1);
-    let bits_allocated: u8 = find_tag_u16(data, TAG_BITS_ALLOCATED).unwrap_or(8) as u8;
-    let bits_stored: u8 = find_tag_u16(data, TAG_BITS_STORED)
-        .map(|v| v as u8)
-        .unwrap_or(bits_allocated);
-    let photometric_interpretation = find_tag_str(data, TAG_PHOTOMETRIC_INTERPRETATION)
-        .unwrap_or_else(|| "MONOCHROME2".to_string());
-    let planar_configuration = find_tag_u16(data, TAG_PLANAR_CONFIGURATION);
-    // NumberOfFrames (0028,0008) is IS - a decimal string, not a binary
-    // US value (field fact 01.09: "10" as bytes 0x31 0x30).
-    // PS3.3 C.7.6.3.1.4: NumberOfFrames is IS (a decimal string). Its ABSENCE
-    // means one frame, but a PRESENT value that will not parse is a malformed
-    // file, and turning that into "1" made the decoder return the first frame
-    // of a multi-frame instance as a successful single-frame decode.
-    let frames: u32 = match find_tag_str(data, TAG_NUMBER_OF_FRAMES) {
-        Some(text) => text.trim().parse().map_err(|_| {
-            CodecError::InvalidMetadata(format!(
-                "RLE: NumberOfFrames (0028,0008) is not a number: {text:?}"
-            ))
-        })?,
-        None => 1,
-    };
-    // PS3.3 C.7.6.3.1.4: a PRESENT NumberOfFrames states how many frames the
-    // value holds, and the standard's own minimum is 1. A present 0 therefore
-    // describes nothing and is a malformed file, not "one frame": the earlier
-    // `meta.frames.max(1)` promoted it and returned the first frame of a
-    // multi-frame instance as a successful single-frame decode. Absence still
-    // defaults to 1, which is the documented meaning of an absent attribute.
-    if frames == 0 {
-        return Err(CodecError::InvalidMetadata(
-            "RLE: NumberOfFrames (0028,0008) is present but 0".into(),
-        ));
-    }
-
-    Ok(DicomMeta {
-        rows,
-        columns,
-        samples_per_pixel,
-        bits_allocated,
-        bits_stored,
-        photometric_interpretation,
-        planar_configuration,
-        pixel_representation: find_tag_u16(data, TAG_PIXEL_REPRESENTATION).unwrap_or(0),
-        frames,
-    })
+    super::meta::parse_meta_with_policy(data, super::meta::BitWidthPolicy::EightOrSixteen)
 }
 
 fn extract_pixel_data(data: &[u8]) -> Option<Vec<u8>> {
@@ -559,28 +512,6 @@ fn find_tag_bytes(data: &[u8], target: (u16, u16)) -> Option<Vec<u8>> {
         }
     }
     None
-}
-
-fn find_tag_u16(data: &[u8], tag: (u16, u16)) -> Option<u16> {
-    let bytes = find_tag_bytes(data, tag)?;
-    if bytes.len() >= 2 {
-        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-    } else if bytes.len() == 1 {
-        Some(bytes[0] as u16)
-    } else {
-        None
-    }
-}
-
-fn find_tag_str(data: &[u8], tag: (u16, u16)) -> Option<String> {
-    let bytes = find_tag_bytes(data, tag)?;
-    let s = String::from_utf8_lossy(&bytes);
-    let t = s.trim_end_matches([' ', '\0']);
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
-    }
 }
 
 fn dicom_start(data: &[u8]) -> Option<usize> {
@@ -761,7 +692,16 @@ fn skip_explicit(data: &[u8], pos: &mut usize) -> bool {
 /// elements (explicit VR, with an implicit-VR fallback); the sequence ends
 /// at the matching Sequence Delimitation (E0DD).
 fn skip_undefined_sequence(data: &[u8], pos: &mut usize) -> bool {
-    let mut depth = 1usize;
+    // PS3.5 7.5: an undefined-length construct is closed by ITS delimiter -
+    // an Item by (FFFE,E00D) and a Sequence by (FFFE,E0DD). A bare depth
+    // counter let one delimiter close the other kind, so the kind of every
+    // open level is tracked and a mismatched delimiter is refused.
+    #[derive(Clone, Copy, PartialEq)]
+    enum OpenKind {
+        Item,
+        Sequence,
+    }
+    let mut open_kinds: Vec<OpenKind> = vec![OpenKind::Sequence];
     loop {
         if *pos + 8 > data.len() {
             return false;
@@ -773,7 +713,7 @@ fn skip_undefined_sequence(data: &[u8], pos: &mut usize) -> bool {
                 let len = u32_from_slice(&data[*pos + 4..*pos + 8]) as usize;
                 *pos += 8;
                 if len == 0xFFFF_FFFF {
-                    depth += 1;
+                    open_kinds.push(OpenKind::Item);
                 } else {
                     if *pos + len > data.len() {
                         return false;
@@ -783,8 +723,16 @@ fn skip_undefined_sequence(data: &[u8], pos: &mut usize) -> bool {
             }
             (0xFFFE, 0xE00D) | (0xFFFE, 0xE0DD) => {
                 *pos += 8;
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
+                let expected = if e == 0xE00D {
+                    OpenKind::Item
+                } else {
+                    OpenKind::Sequence
+                };
+                match open_kinds.pop() {
+                    Some(kind) if kind == expected => {}
+                    _ => return false,
+                }
+                if open_kinds.is_empty() {
                     return true;
                 }
             }
@@ -852,7 +800,7 @@ fn skip_undefined_sequence(data: &[u8], pos: &mut usize) -> bool {
                     };
                     *pos += if extended { 4 } else { 2 };
                     if len == 0xFFFF_FFFF {
-                        depth += 1; // nested undefined SQ value
+                        open_kinds.push(OpenKind::Sequence); // nested undefined SQ
                         continue;
                     }
                     if *pos + len > data.len() {
@@ -868,7 +816,7 @@ fn skip_undefined_sequence(data: &[u8], pos: &mut usize) -> bool {
                     let len = u32_from_slice(&data[*pos..*pos + 4]) as usize;
                     *pos += 4;
                     if len == 0xFFFF_FFFF {
-                        depth += 1;
+                        open_kinds.push(OpenKind::Sequence);
                         continue;
                     }
                     if *pos + len > data.len() {
@@ -986,6 +934,33 @@ mod tests {
         assert_eq!(RleCodec.transfer_syntax_uid(), ts_uid::RLE_LOSSLESS);
     }
 
+    /// A4: RLE metadata goes through the shared checked parser, so a BitsStored
+    /// outside 1..=BitsAllocated is refused rather than narrowed with `as u8`
+    /// (256 -> 0, flag still true) or defaulted with the flag still asserted.
+    #[test]
+    fn rle_metadata_refuses_an_impossible_bits_stored() {
+        for bits_stored in [0u16, 256] {
+            let mut out = Vec::new();
+            out.extend_from_slice(&[0u8; 128]);
+            out.extend_from_slice(b"DICM");
+            let us_tag = |out: &mut Vec<u8>, tag: (u16, u16), v: u16| {
+                out.extend_from_slice(&tag.0.to_le_bytes());
+                out.extend_from_slice(&tag.1.to_le_bytes());
+                out.extend_from_slice(b"US");
+                out.extend_from_slice(&2u16.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
+            };
+            us_tag(&mut out, (0x0028, 0x0010), 2);
+            us_tag(&mut out, (0x0028, 0x0011), 2);
+            us_tag(&mut out, (0x0028, 0x0002), 1);
+            us_tag(&mut out, (0x0028, 0x0100), 8);
+            us_tag(&mut out, (0x0028, 0x0101), bits_stored);
+
+            let err = parse_rle_meta(&out).expect_err("an impossible BitsStored is refused");
+            assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        }
+    }
+
     #[test]
     fn test_rle_encode_monochrome() {
         let pc = 10 * 10;
@@ -1004,6 +979,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1042,6 +1018,7 @@ mod tests {
             samples_per_pixel: 3,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "RGB".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1207,6 +1184,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1238,6 +1216,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 16,
             bits_stored: 16,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1282,6 +1261,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 8,
             bits_stored: 8,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1320,6 +1300,7 @@ mod tests {
             samples_per_pixel: 1,
             bits_allocated: 16,
             bits_stored: 16,
+            bits_stored_from_source: true,
             photometric_interpretation: "MONOCHROME2".into(),
             planar_configuration: None,
             pixel_representation: 0,
@@ -1377,7 +1358,7 @@ mod tests {
 
         let err = RleCodec.decode(&buf).expect_err("the value never closed");
         assert!(
-            err.to_string().contains("RLE pixel data not found"),
+            err.to_string().contains("not closed"),
             "the missing delimiter is reported, got: {err}"
         );
     }
@@ -1419,7 +1400,7 @@ mod tests {
             .decode(&buf)
             .expect_err("a bad frame count is an error");
         assert!(
-            err.to_string().contains("not a number"),
+            err.to_string().contains("not an IS value"),
             "the invalid value is reported, got: {err}"
         );
     }
@@ -1463,7 +1444,7 @@ mod tests {
 
         let err = RleCodec.decode(&buf).expect_err("zero frames is malformed");
         assert!(
-            err.to_string().contains("present but 0"),
+            err.to_string().contains("must be positive"),
             "the reason names the zero, got: {err}"
         );
     }
@@ -1510,6 +1491,283 @@ mod tests {
         assert!(
             err.to_string().contains("decoded 3 samples, expected 4"),
             "got: {err}"
+        );
+    }
+
+    // ---- Additional coverage: decode guards, encode guards, parser entry -----
+
+    /// PS3.5 Annex G: a literal-run header promises `n + 1` bytes; a run that
+    /// reaches the end of the segment first is a truncated stream, not a short
+    /// plane (the caller must see the error, never zero-filled pixels).
+    #[test]
+    fn a_literal_run_that_extends_past_input_is_refused() {
+        let encoded = vec![0x05u8, 1, 2]; // claims 6 literals, has 2
+        let err = packbits_decode(&encoded, 6).expect_err("truncated literal run");
+        assert!(
+            err.to_string().contains("literal run extends past input"),
+            "got: {err}"
+        );
+    }
+
+    /// A run header with no repeat byte after it is malformed.
+    #[test]
+    fn an_rle_run_missing_its_repeat_byte_is_refused() {
+        let encoded = vec![0xFEu8]; // run of 3, no byte to repeat
+        let err = packbits_decode(&encoded, 3).expect_err("dangling run header");
+        assert!(
+            err.to_string().contains("missing repeat byte"),
+            "got: {err}"
+        );
+    }
+
+    /// The frame-count guard runs BEFORE any allocation: a stream that can
+    /// hold one header cannot honestly declare 100 frames.
+    #[test]
+    fn a_frame_count_the_stream_cannot_hold_is_refused() {
+        let frame = rle_frame_blob(&[7]); // 66 bytes = one header + one segment
+        let dicom = build_rle_test_dicom(&frame, 1, 1, 1, 8, 100, false);
+        let err = RleCodec
+            .decode(&dicom)
+            .expect_err("100 frames in a 66-byte stream");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(err.to_string().contains("exceeds"), "got: {err}");
+    }
+
+    /// A header whose Rows x Columns asks for more than the 1 GiB decode
+    /// budget is refused before `vec![0; 4.29e9]` can kill the process.
+    #[test]
+    fn a_decode_that_claims_more_than_a_gibibyte_is_refused() {
+        let frame = rle_frame_blob(&[7]);
+        let dicom = build_rle_test_dicom(&frame, 65535, 65535, 1, 8, 1, false);
+        let err = RleCodec
+            .decode(&dicom)
+            .expect_err("4.29e9 bytes is over budget");
+        assert!(matches!(err, CodecError::InvalidMetadata(_)), "got {err:?}");
+        assert!(err.to_string().contains("exceeds"), "got: {err}");
+    }
+
+    /// A frame header that declares zero segments names no data at all.
+    #[test]
+    fn a_frame_with_zero_segments_is_refused() {
+        let mut frame = vec![0u8; 64];
+        frame[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let dicom = build_rle_test_dicom(&frame, 1, 1, 1, 8, 1, false);
+        let err = RleCodec.decode(&dicom).expect_err("zero segments");
+        assert!(
+            err.to_string().contains("invalid segment count 0"),
+            "got: {err}"
+        );
+    }
+
+    /// The header's segment count must match what the image metadata implies
+    /// (samples x byte planes), or the frame cannot be laid out correctly.
+    #[test]
+    fn a_segment_count_that_does_not_match_the_image_is_refused() {
+        let mut frame = vec![0u8; 64];
+        frame[0..4].copy_from_slice(&2u32.to_le_bytes()); // image wants 1
+        frame[4..8].copy_from_slice(&64u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&64u32.to_le_bytes());
+        let dicom = build_rle_test_dicom(&frame, 1, 1, 1, 8, 1, false);
+        let err = RleCodec
+            .decode(&dicom)
+            .expect_err("2 segments for 8-bit mono");
+        assert!(
+            err.to_string().contains("segments (expected 1)"),
+            "got: {err}"
+        );
+    }
+
+    /// PS3.5 Annex G: the first segment offset is 64, always.
+    #[test]
+    fn a_first_segment_that_does_not_start_at_64_is_refused() {
+        let mut frame = vec![0u8; 64];
+        frame[0..4].copy_from_slice(&1u32.to_le_bytes());
+        frame[4..8].copy_from_slice(&65u32.to_le_bytes());
+        frame.extend_from_slice(&[0x00, 0x07]);
+        let dicom = build_rle_test_dicom(&frame, 1, 1, 1, 8, 1, false);
+        let err = RleCodec.decode(&dicom).expect_err("offset 65");
+        assert!(
+            err.to_string().contains("first segment offset 65"),
+            "got: {err}"
+        );
+    }
+
+    /// A bare 64-byte header leaves segment 0 starting at EOF.
+    #[test]
+    fn a_segment_start_past_the_stream_is_refused() {
+        let mut frame = vec![0u8; 64];
+        frame[0..4].copy_from_slice(&1u32.to_le_bytes());
+        frame[4..8].copy_from_slice(&64u32.to_le_bytes());
+        let dicom = build_rle_test_dicom(&frame, 1, 1, 1, 8, 1, false);
+        let err = RleCodec.decode(&dicom).expect_err("start at EOF");
+        assert!(
+            err.to_string().contains("segment 0 start out of bounds"),
+            "got: {err}"
+        );
+    }
+
+    /// For a multi-segment frame the interior segments are bounded by the
+    /// NEXT offset; an end that equals the start is a zero-length segment.
+    #[test]
+    fn a_segment_end_that_does_not_advance_is_refused() {
+        let mut frame = vec![0u8; 64];
+        frame[0..4].copy_from_slice(&2u32.to_le_bytes()); // 16-bit = 2 planes
+        frame[4..8].copy_from_slice(&64u32.to_le_bytes());
+        frame[8..12].copy_from_slice(&64u32.to_le_bytes()); // end == start
+        frame.extend_from_slice(&[0x00, 0x07]);
+        let dicom = build_rle_test_dicom(&frame, 1, 1, 1, 16, 1, false);
+        let err = RleCodec.decode(&dicom).expect_err("zero-length segment");
+        assert!(
+            err.to_string().contains("segment 0 invalid end offset"),
+            "got: {err}"
+        );
+    }
+
+    /// Encode refuses a pixel buffer that does not match
+    /// frames x samples x byte planes x (rows x columns).
+    #[test]
+    fn encode_refuses_pixel_data_that_does_not_match_the_shape() {
+        let pixels = DecodedPixels {
+            data: vec![1, 2, 3], // 2x2 mono needs 4 bytes
+            rows: 2,
+            columns: 2,
+            samples_per_pixel: 1,
+            bits_allocated: 8,
+            photometric_interpretation: "MONOCHROME2".into(),
+        };
+        let meta = DicomMeta {
+            rows: 2,
+            columns: 2,
+            samples_per_pixel: 1,
+            bits_allocated: 8,
+            bits_stored: 8,
+            bits_stored_from_source: true,
+            photometric_interpretation: "MONOCHROME2".into(),
+            planar_configuration: None,
+            pixel_representation: 0,
+            frames: 1,
+        };
+        let err = RleCodec
+            .encode(&pixels, &meta)
+            .expect_err("3 bytes for a 2x2 plane");
+        assert!(
+            err.to_string().contains("pixel data size 3 != expected 4"),
+            "got: {err}"
+        );
+    }
+
+    /// PS3.5 Annex G caps a frame at 15 segments; a 64-bit x 3-sample image
+    /// would need 24 byte planes.
+    #[test]
+    fn encode_refuses_more_than_fifteen_segments() {
+        let pixels = DecodedPixels {
+            data: vec![0u8; 24],
+            rows: 1,
+            columns: 1,
+            samples_per_pixel: 3,
+            bits_allocated: 64,
+            photometric_interpretation: "RGB".into(),
+        };
+        let meta = DicomMeta {
+            rows: 1,
+            columns: 1,
+            samples_per_pixel: 3,
+            bits_allocated: 64,
+            bits_stored: 64,
+            bits_stored_from_source: true,
+            photometric_interpretation: "RGB".into(),
+            planar_configuration: None,
+            pixel_representation: 0,
+            frames: 1,
+        };
+        let err = RleCodec.encode(&pixels, &meta).expect_err("24 byte planes");
+        assert!(
+            err.to_string().contains("24 segments per frame"),
+            "got: {err}"
+        );
+    }
+
+    /// RLE encodes whole bytes, so a container narrower than 8 bits is not
+    /// representable.
+    #[test]
+    fn encode_refuses_a_container_narrower_than_eight_bits() {
+        let pixels = DecodedPixels {
+            data: vec![0u8; 1],
+            rows: 1,
+            columns: 1,
+            samples_per_pixel: 1,
+            bits_allocated: 4,
+            photometric_interpretation: "MONOCHROME2".into(),
+        };
+        let meta = DicomMeta {
+            rows: 1,
+            columns: 1,
+            samples_per_pixel: 1,
+            bits_allocated: 4,
+            bits_stored: 4,
+            bits_stored_from_source: true,
+            photometric_interpretation: "MONOCHROME2".into(),
+            planar_configuration: None,
+            pixel_representation: 0,
+            frames: 1,
+        };
+        let err = RleCodec
+            .encode(&pixels, &meta)
+            .expect_err("4-bit container");
+        assert!(
+            err.to_string().contains("BitsAllocated must be >= 8"),
+            "got: {err}"
+        );
+    }
+
+    /// Without a DICM preamble the parser reports "no pixel data" instead of
+    /// walking arbitrary bytes.
+    #[test]
+    fn a_buffer_without_a_dicom_preamble_yields_no_pixel_data() {
+        assert!(extract_pixel_data(&[0x42u8; 256]).is_none());
+        assert!(extract_pixel_data(&[0x42u8; 100]).is_none());
+    }
+
+    /// PS3.5 A.4 items have a defined length here; an undefined-length frame
+    /// item is unsupported and must fail the whole value, not decode a short
+    /// frame from a header the file did not contain. The undefined-length Item
+    /// is missing its Item Delimitation, so the closing Sequence Delimitation
+    /// mismatches the open Item - the walker now names that mismatch instead
+    /// of reporting a later "not closed".
+    #[test]
+    fn an_item_with_undefined_length_is_refused() {
+        let mut encapsulated = rle_item(&[]); // empty Basic Offset Table
+        encapsulated.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        encapsulated.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let dicom = build_rle_test_dicom(&encapsulated, 1, 1, 1, 8, 1, true);
+        let err = RleCodec.decode(&dicom).expect_err("undefined-length item");
+        assert!(err.to_string().contains("open Item"), "got: {err}");
+    }
+
+    /// PS3.5 7.5: a delimiter closes ITS construct, never the other kind.
+    ///
+    /// An E0DD while an Item is the innermost open construct is a mismatch, not
+    /// a close of the Item. A bare depth counter let the E0DD decrement the
+    /// item level and the following E00D close the sequence, so the walk
+    /// returned success from inside the item stream - the next read would start
+    /// at a value byte.
+    #[test]
+    fn a_sequence_delimiter_does_not_close_an_open_item() {
+        let mut data = Vec::new();
+        // Item (FFFE,E000), undefined length.
+        data.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        data.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (FFFE,E0DD) - a Sequence delimiter, but an Item is open.
+        data.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        // (FFFE,E00D) - the Item's own delimiter, now orphaned by the mismatch.
+        data.extend_from_slice(&[0xFE, 0xFF, 0x0D, 0xE0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut pos = 0;
+        assert!(
+            !skip_undefined_sequence(&data, &mut pos),
+            "a mismatched delimiter is refused, not absorbed"
         );
     }
 }

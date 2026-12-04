@@ -51,6 +51,6 @@ signal-hook = "0.3"
 # ap101 zero-heap gate: the same pinned revision clarus-adapters uses, so
 # the CPU stages are measured by the allocator implementation the server's
 # own hot-path gates use.
-ferrite-testkit = { git = "https://github.com/clicker71/ap101", rev = "b80ee458fdc6423f966c3a19d9764e772db6fb59" }
+ferrite-testkit = { git = "https://github.com/clicker71/ap101", rev = "5a02fbc119f5cadd67b2305558144ccb2cfb8426" }
 # ap101 `zero_alloc!` compile-time backstop (0610 item 2), dev-only.
-ferrite-macros = { git = "https://github.com/clicker71/ap101", rev = "b80ee458fdc6423f966c3a19d9764e772db6fb59" }
+ferrite-macros = { git = "https://github.com/clicker71/ap101", rev = "5a02fbc119f5cadd67b2305558144ccb2cfb8426" }

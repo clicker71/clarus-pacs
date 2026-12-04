@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Daniil Solgalov <clicker71@github>. License: LGPLv3.
-"""Clarus Bridge v0.3.4-beta - DIMSE to DICOMweb bridge.
+"""Clarus Bridge v0.3.5-beta - DIMSE to DICOMweb bridge.
 
 C-STORE to STOW-RS, C-FIND to QIDO-RS,  MWL to UPS-RS, N-ACTION to Storage
 Commitment, C-MOVE to WADO-RS streaming plus C-STORE forwarding.
@@ -27,7 +27,7 @@ import logging
 import os
 from urllib.parse import urlsplit
 
-VERSION = "0.3.4-beta"
+VERSION = "0.3.5-beta"
 
 class ConfParser:
     """Parses clbridge.conf (nginx-style: [section], key = value, # comment)."""
@@ -1326,6 +1326,10 @@ IMAGE_TS_INCOMING = [
     "1.2.840.10008.1.2.4.201",  # 4.201 HTJ2K Lossless (server decodes)
     "1.2.840.10008.1.2.4.202",  # 4.202 HTJ2K Lossless RPCL (server decodes)
     "1.2.840.10008.1.2.4.203",  # 4.203 HTJ2K Lossy (server decodes)
+    # JPEG XL (server stores+serves as-is)
+    "1.2.840.10008.1.2.4.110",  # 4.110 JPEG XL Lossless
+    "1.2.840.10008.1.2.4.111",  # 4.111 JPEG XL JPEG Recompression
+    "1.2.840.10008.1.2.4.112",  # 4.112 JPEG XL
 ]
 
 # ---------------------------------------------------------------------------
@@ -7091,7 +7095,7 @@ from pydicom.datadict import dictionary_VR, keyword_dict
 # rewrites this line when it assembles clbridge.py; in the source tree the
 # value is the placeholder, which is also the honest answer for a bundle cut
 # outside a repository.
-BUNDLE_STAMP = "351976c7"
+BUNDLE_STAMP = "33cecf7f"
 
 # Per-socket-operation deadline for a request. A print job is a JSON body with
 # base64 images on a LAN, so 30 s is far beyond any legitimate transfer while

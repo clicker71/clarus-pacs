@@ -2,6 +2,36 @@
 
 All notable changes to Clarus PACS are documented here.
 
+## [0.3.5-beta] — 2026-12-04
+
+### Added
+
+- **clinfer runs an external MONAI model end to end.** A resident daemon
+  (`monai_worker.py`) plus a thin client (`worker_client.py`) and a bundle
+  adapter (`monai_bundle_adapter.py`) drive MONAI's `spleen_ct_segmentation`
+  bundle on CPU and store the result back as a DICOM Segmentation through
+  UPS-RS. The adapter loads the bundle's checkpoint itself, feeds the inferer
+  a 5-D batch, and handles the channel-first postprocessing. The daemon
+  shape, socket contract and release pinning are documented in
+  `clinfer/abi/monai/README.md`.
+- **clarus stores and serves JPEG XL (.110/.111/.112) as received**, and the
+  transcode build decodes it via the pure-Rust jxl-oxide engine (decode-only,
+  no encoder).
+
+### Fixed
+
+- **The SEG writer emits Slice Thickness (0018,0050).** Pixel Measures in the
+  shared functional group now carries Slice Thickness beside Spacing Between
+  Slices, so readers that group frames by slice thickness (Slicer's dcmqi
+  `segimage2itkimage`) no longer reject the object as corrupted.
+- **WADO multipart CAS tier probe only continues on NotFound.** An
+  `EMFILE`/`ENFILE`/`EACCES`/`EIO` open failure is returned to the caller
+  instead of being relabelled `NotFound`, so a descriptor-exhausted server no
+  longer tells a client the object is gone.
+- **The transcode build drops the JPEG decoder's rayon default.**
+  `jpeg-decoder` is built with `default-features = false`, removing a hidden
+  thread pool from the transcode path.
+
 ## [0.3.4-beta] — 2026-11-26
 
 ### Added

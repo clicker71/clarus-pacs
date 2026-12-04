@@ -27,10 +27,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clinfer::abi::external::{self, Outcome, Processor};
 use clinfer::abi::schema::DEFAULT_MAX_RESULT_BYTES;
+use clinfer::abi::volume::{DEFAULT_MAX_VOLUME_MB, PlaneGeometry, VolumeFrame, assemble_volume};
 use clinfer::abi::workdir::{self, Frame};
 use clinfer::receiver::Counters;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The per-frame samplers the volume builder borrows, one per fixture frame.
+type Samplers = Vec<Box<dyn Fn(usize) -> Result<i32, String>>>;
 
 /// The side of the fixture's frames, in pixels.
 ///
@@ -163,11 +167,13 @@ macro_rules! require_python {
         }
     };
 }
-/// A CT workdir whose frames declare the geometry the producer needs.
+/// A CT workdir whose frames declare the geometry and whose volume handoff is
+/// written beside them.
 ///
-/// The geometry is not decoration: it is what lets the producer build an
-/// honest affine, and "the producer could use it" is the point of publishing
-/// these fields at all.
+/// The handoff is what the producer reads now: clinfer assembles the volume
+/// and writes `volume.json` + `volume.raw`, and the producer consumes exactly
+/// those two files. The frames and the manifest stay for the seam's own side;
+/// the producer no longer opens either except the manifest's CT check.
 ///
 /// The frames are 32x32 rather than a token 8x8 because the contour
 /// discipline drops components below `MIN_AREA_PX` (100 px, lifted from
@@ -188,21 +194,19 @@ fn ct_workdir(parent: &Path, modalities: &[&str]) -> workdir::Workdir {
             width: SIDE as u32,
             height: SIDE as u32,
             bits: 16,
+            bits_stored: 16,
             signed: false,
             photometric: "MONOCHROME2",
             pixel_spacing: Some([0.5, 0.5]),
-            // Deliberately CONSISTENT with the positions below (12.0 mm).
-            // The drift case - a declared spacing that disagrees with the
-            // stack actually sent - has its own fixture, because a fixture
-            // that shipped the drift would make every other test depend on
-            // which of the two the producer trusted.
             slice_spacing: Some(12.0),
             position: Some([-12.4, -102.0, at as f64 * 12.0]),
             orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            rescale: None,
+            modality_lut_sequence: false,
         })
         .collect();
 
-    workdir::build(
+    let built = workdir::build(
         parent,
         "ct-study",
         clinfer::abi::StudyContext {
@@ -215,7 +219,64 @@ fn ct_workdir(parent: &Path, modalities: &[&str]) -> workdir::Workdir {
         "0.3.0-alpha",
         1,
     )
-    .expect("workdir")
+    .expect("workdir");
+    write_volume_handoff(&built, &frames);
+    built
+}
+
+/// Write the volume handoff into `built` the way clinfer assembles it.
+///
+/// The test workdir is built with `workdir::build`, which writes only the
+/// frames and the manifest; the handoff pair is written by the worker when a
+/// model declares `input: volume`, so the test reproduces that step with the
+/// crate's own `assemble_volume` + `write_handoff` rather than a hand-rolled
+/// copy of the affine arithmetic. That keeps the producer reading exactly the
+/// document Rust writes, and keeps the affine honest.
+fn write_volume_handoff(built: &workdir::Workdir, frames: &[Frame<'_>]) {
+    let samplers: Samplers = frames
+        .iter()
+        .map(|frame| {
+            let bytes = frame.bytes.to_vec();
+            let element = (frame.bits / 8) as usize;
+            Box::new(move |n: usize| {
+                let start = n * element;
+                let raw = bytes
+                    .get(start..start + element)
+                    .ok_or_else(|| format!("sample {n} is outside the frame"))?;
+                let stored = match element {
+                    2 => i32::from(u16::from_le_bytes([raw[0], raw[1]])),
+                    1 => i32::from(raw[0]),
+                    other => return Err(format!("unsupported sample width {other} bytes")),
+                };
+                Ok(stored)
+            }) as Box<dyn Fn(usize) -> Result<i32, String>>
+        })
+        .collect();
+    let volume_frames: Vec<VolumeFrame<'_>> = frames
+        .iter()
+        .zip(&samplers)
+        .enumerate()
+        .map(|(n, (frame, sample))| VolumeFrame {
+            index: n as u32 + 1,
+            geometry: Some(PlaneGeometry {
+                position: frame.position.expect("the fixture declares a position"),
+                orientation: frame
+                    .orientation
+                    .expect("the fixture declares an orientation"),
+                spacing: frame.pixel_spacing.expect("the fixture declares spacing"),
+            }),
+            rows: frame.height,
+            cols: frame.width,
+            rescale: frame.rescale.clone(),
+            modality_lut_sequence: frame.modality_lut_sequence,
+            sample: sample.as_ref(),
+        })
+        .collect();
+    let volume =
+        assemble_volume(&volume_frames, DEFAULT_MAX_VOLUME_MB).expect("the fixture assembles");
+    volume
+        .write_handoff(&built.path)
+        .expect("the handoff is written");
 }
 
 /// A stub for TotalSegmentator's CLI module.
@@ -274,10 +335,11 @@ classes = {"5": "mandible", "9": "teeth_lower", "12": "skull",
            "7": "teeth_upper"}
 
 predicted = np.zeros(shape, dtype=np.uint8)
-predicted[:, 0:8, :] = 9
-# An in-plane 12x12 patch at the first slice, painted in the x-y-z
-# layout so it stays a per-frame patch under any axis arrangement.
-predicted[10:22, 10:22, 0] = 5
+# The volume is handed over on the source grid, [z][row][col]: the teeth
+# band runs down the first columns of every slice, and the mandible is an
+# in-plane 12x12 patch on the first slice.
+predicted[:, :, 0:8] = 9
+predicted[0, 10:22, 10:22] = 5
 
 # The CLI's own flags, echoed for the assertions about the command line.
 sys.stderr.write("STUB_CLASSES=%s\n" % json.dumps(classes, sort_keys=True))
@@ -297,13 +359,13 @@ pathlib.Path(options["--report"]).write_text(json.dumps({
 }))
 "#;
 
-/// A checking engine: it refuses any input that is not LAS-oriented with
-/// the slice stack on the z axis. The engine's DICOM reader reorients to
-/// LAS, and the 24.09 live run proved the model silently returns all-zero
-/// masks on any other layout - while every unit test stayed green, because
-/// the stub engine accepts any grid. This stub is the wire pin for that
-/// contract: the producer must hand over exactly the reader's layout.
-const STUB_ENGINE_LAS_CHECK: &str = r#"
+/// A checking engine: it refuses any input that is not the source-grid RAS
+/// handoff, with the slice stack on the FIRST axis. clinfer hands the volume
+/// over on the source grid with a RAS affine, and the producer must pass that
+/// pair through unchanged - a producer that still reoriented to the old LAS
+/// layout would hand over a different grid and be refused here. The stub is
+/// the wire pin for that contract.
+const STUB_ENGINE_RAS_CHECK: &str = r#"
 import json
 import pathlib
 import sys
@@ -328,22 +390,50 @@ codes = tuple(nib.orientations.aff2axcodes(img.affine))
 sys.stderr.write("STUB_AXCODES=%s\n" % (codes,))
 shape = np.asanyarray(img.dataobj).shape
 sys.stderr.write("STUB_SHAPE=%s\n" % (shape,))
-if codes != ("L", "A", "S"):
-    sys.stderr.write("STUB_REFUSED: not LAS\n")
+# The axial fixture's RAS affine maps (slice, row, col) to (S, P, L): the
+# first axis is the slice (Superior), then the row (Posterior), then the
+# column (Left). Anything else is a reorientation the producer must not do.
+if codes != ("S", "P", "L"):
+    sys.stderr.write("STUB_REFUSED: not the source-grid RAS layout\n")
     sys.exit(3)
-if len(shape) != 3 or shape[2] != 4 or shape[0] != shape[1]:
-    sys.stderr.write("STUB_REFUSED: the slices are not on the z axis\n")
+if len(shape) != 3 or shape[0] != 4 or shape[1] != shape[2]:
+    sys.stderr.write("STUB_REFUSED: the slices are not on the first axis\n")
+    sys.exit(3)
+
+# The producer's only input is the workdir handoff (../volume.json +
+# ../volume.raw, because the engine's cwd is the workdir's run subdirectory).
+# It must hand BOTH the affine and the voxels through unchanged: an origin
+# shift leaves the axis codes alone, and a transpose leaves an all-zero
+# fixture alone - so both are compared against the handoff.
+handoff = json.loads(pathlib.Path("../volume.json").read_text(encoding="utf-8"))
+expected_affine = handoff["affine_ras"]
+got_affine = np.asanyarray(img.affine).reshape(-1).tolist()
+affine_ok = all(abs(g - e) < 1e-3 for g, e in zip(got_affine, expected_affine))
+sys.stderr.write("STUB_AFFINE_MATCH=%s\n" % (affine_ok,))
+expected_volume = np.frombuffer(
+    pathlib.Path("../volume.raw").read_bytes(), dtype="<f4"
+).reshape(handoff["shape"])
+volume = np.asanyarray(img.dataobj)
+# Every voxel is compared, not a six-index sample: a transpose or an axis
+# swap moves values the sampled indices happen not to cover, and a full
+# compare is what proves the handoff was passed through unchanged.
+voxels_ok = volume.shape == expected_volume.shape and np.allclose(
+    volume, expected_volume, atol=1e-6
+)
+sys.stderr.write("STUB_VOXELS_MATCH=%s\n" % (voxels_ok,))
+if not (affine_ok and voxels_ok):
+    sys.stderr.write("STUB_REFUSED: the handoff was altered\n")
     sys.exit(3)
 
 classes = {"5": "mandible", "9": "teeth_lower", "12": "skull", "7": "teeth_upper"}
 predicted = np.zeros(shape, dtype=np.uint8)
-predicted[:, 0:8, :] = 9
-predicted[10:22, 10:22, 0] = 5
+predicted[:, :, 0:8] = 9
+predicted[0, 10:22, 10:22] = 5
 nib.save(nib.Nifti1Image(predicted, img.affine), opts["-o"])
 pathlib.Path(opts["--report"]).write_text(json.dumps({
     "task": opts.get("-ta"),
     "classes": classes,
-    "totalsegmentator_version": "2.18.0-las-stub",
+    "totalsegmentator_version": "2.18.0-ras-stub",
     "device": opts.get("-d", "cpu"),
     "output_files": {"segmentation": opts["-o"]},
 }))
@@ -663,10 +753,9 @@ module.main({1})
         text.contains("STUB_DEVICE=cpu"),
         "cpu is the default: {text}"
     );
-    // And the input really was a nifti built from all four frames, in the
-    // LAS x-y-z layout the engine's DICOM reader produces: 32 columns,
-    // 32 rows, 4 slices on the z axis.
-    assert!(text.contains("STUB_INPUT_SHAPE=[32, 32, 4]"), "{text}");
+    // And the input really was a nifti built from the four-frame handoff on
+    // the source grid: 4 slices on the first axis, 32 rows, 32 columns.
+    assert!(text.contains("STUB_INPUT_SHAPE=[4, 32, 32]"), "{text}");
     assert!(
         text.contains("ENGINE_ARGV=") && text.contains("totalsegmentator.bin.TotalSegmentator"),
         "the engine is reached with -m: {text}"
@@ -699,27 +788,100 @@ fn a_non_ct_study_is_refused_with_the_reason() {
 }
 
 #[test]
-fn a_manifest_without_geometry_is_refused_rather_than_guessed() {
+fn a_workdir_without_a_volume_handoff_is_refused_rather_than_guessed() {
     let python = require_python!();
 
-    let scratch = Scratch::new("no-geometry");
+    let scratch = Scratch::new("no-handoff");
     let built = ct_workdir(&scratch.path().join("state"), &["CT"]);
     let script = real_producer(&scratch);
 
-    // Strip the geometry out of the manifest, which is the shape every
-    // pre-extension manifest has. The producer must STOP: a fabricated 1 mm
-    // z would compress this 12 mm stack twelvefold and the masks would be
-    // wrong on a grid that is native in shape.
-    let manifest_path = built.path.join("manifest.json");
-    let text = std::fs::read_to_string(&manifest_path).expect("manifest");
-    let stripped = strip_geometry(&text);
-    std::fs::write(&manifest_path, stripped).expect("rewrite");
+    // The geometry and the Modality LUT moved into clinfer, which writes the
+    // handoff. A workdir without one means the model was not configured for
+    // volume input, and the producer must STOP rather than fall back to the
+    // frames: re-reading them here would be a second copy of rules that must
+    // exist once.
+    std::fs::remove_file(built.path.join("volume.json")).expect("remove the sidecar");
+    std::fs::remove_file(built.path.join("volume.raw")).expect("remove the raw volume");
 
     let run = run_producer(&python, &script, &built);
     assert!(
         matches!(*run.outcome(), Outcome::ExitFailure(1)),
-        "the producer must refuse rather than assume 1 mm: {:?}",
+        "the producer must refuse rather than re-read the frames: {:?}",
         *run.outcome()
+    );
+    assert!(
+        !built.path.join("result.json").exists(),
+        "a refused run must leave no result"
+    );
+}
+
+#[test]
+fn a_frame_map_that_is_not_a_permutation_is_refused() {
+    let python = require_python!();
+
+    let scratch = Scratch::new("frames-not-a-run");
+    let built = ct_workdir(&scratch.path().join("state"), &["CT"]);
+    // A map that repeats frame 1 four times: every source image is one
+    // contour's home, so a repeat loses three images. The old reader only
+    // checked length and positivity, and [1,1,1,1] passed both.
+    std::fs::write(
+        built.path.join("volume.json"),
+        "{\"shape\":[4,32,32],\"affine_ras\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],\
+         \"frames\":[1,1,1,1],\"grid\":\"source\"}",
+    )
+    .expect("the crafted sidecar");
+    let script = real_producer(&scratch);
+
+    let run = run_producer(&python, &script, &built);
+    assert!(
+        matches!(*run.outcome(), Outcome::ExitFailure(1)),
+        "the producer must refuse the repeated frame map: {:?}",
+        *run.outcome()
+    );
+    assert!(
+        run.stderr.contains("permutation"),
+        "the reason names the map: {}",
+        run.stderr
+    );
+    assert!(
+        !built.path.join("result.json").exists(),
+        "a refused run must leave no result"
+    );
+}
+
+#[test]
+fn a_non_finite_affine_component_is_refused() {
+    let python = require_python!();
+
+    let scratch = Scratch::new("affine-not-finite");
+    let built = ct_workdir(&scratch.path().join("state"), &["CT"]);
+    // The Rust writer spells a non-finite component as JSON `null`; reading
+    // it with float() raised TypeError deep in the reshape instead of naming
+    // the volume. The producer must refuse the document before converting.
+    std::fs::write(
+        built.path.join("volume.json"),
+        "{\"shape\":[4,32,32],\"affine_ras\":[1,0,0,0,0,1,0,0,0,0,null,0,0,0,0,1],\
+         \"frames\":[1,2,3,4],\"grid\":\"source\"}",
+    )
+    .expect("the crafted sidecar");
+    let script = real_producer(&scratch);
+
+    let run = run_producer(&python, &script, &built);
+    assert!(
+        matches!(*run.outcome(), Outcome::ExitFailure(1)),
+        "the producer must refuse the non-finite affine: {:?}",
+        *run.outcome()
+    );
+    assert!(
+        run.stderr
+            .contains("non-finite or non-numeric affine component"),
+        "the reason is the producer's named affine refusal, not any line that merely mentions an affine: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("Traceback"),
+        "a refusal is not a crash: {}",
+        run.stderr
     );
     assert!(
         !built.path.join("result.json").exists(),
@@ -763,7 +925,7 @@ while at < len(argv):
 source = nib.load(options["-i"])
 volume = np.asanyarray(source.dataobj)
 predicted = np.zeros(volume.shape, dtype=np.uint8)
-predicted[:, 0:1, :] = 9
+predicted[:, :, 0:1] = 9
 predicted[0, 1:4, 1:4] = 5
 
 # teeth_upper is absent, which is what the test is about.
@@ -814,278 +976,6 @@ fn a_task_missing_a_declared_organ_is_refused_rather_than_trimmed() {
     );
 }
 
-/// Remove the four geometry keys from every frame of a manifest document.
-///
-/// A textual edit rather than a JSON round trip, because the point is to
-/// produce the OLD DOCUMENT SHAPE - the one an earlier writer emitted - and a
-/// re-serialised document is not that shape.
-///
-/// `to_json` writes one frame per line and appends the geometry as a
-/// CONTIGUOUS RUN at the end of the object, each key introduced by its own
-/// comma: `..., "photometric": "X", "pixel_spacing": [..], "slice_spacing":
-/// N, "position": [..], "orientation": [..]}`. So the run is cut from the
-/// first `, "pixel_spacing"` to the frame's own closing brace, which is
-/// whatever follows the last `]` of the run.
-///
-/// A plain line filter cannot do this: it would leave a dangling comma where
-/// the run began, and the stripped document would then fail to parse for a
-/// reason that has nothing to do with the code under test - which is exactly
-/// the false failure the guard test below is here to catch.
-fn strip_geometry(text: &str) -> String {
-    const FIRST_GEOMETRY_KEY: &str = ", \"pixel_spacing\"";
-    let mut out = String::with_capacity(text.len());
-    for (index, line) in text.lines().enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        let Some(at) = line.find(FIRST_GEOMETRY_KEY) else {
-            out.push_str(line);
-            continue;
-        };
-        // The frame's closing brace is everything after the run's last `]`.
-        // When the line carries no `]` the run is malformed and the guard
-        // test below is what says so, rather than a silent truncation here.
-        match line.rfind(']') {
-            Some(last) => {
-                out.push_str(&line[..at]);
-                out.push_str(&line[last + 1..]);
-            }
-            None => out.push_str(line),
-        }
-    }
-    out.push('\n');
-    out
-}
-
-#[test]
-fn a_geometry_free_manifest_genuinely_loses_the_geometry() {
-    // The guard on the guard: if `strip_geometry` stopped removing the keys,
-    // the refusal test above would pass for the wrong reason.
-    let scratch = Scratch::new("strip-check");
-    let built = ct_workdir(&scratch.path().join("state"), &["CT"]);
-    let text = std::fs::read_to_string(built.path.join("manifest.json")).expect("manifest");
-    assert!(
-        text.contains("pixel_spacing"),
-        "the fixture has geometry to lose"
-    );
-    let stripped = strip_geometry(&text);
-    for key in ["pixel_spacing", "slice_spacing", "position", "orientation"] {
-        assert!(!stripped.contains(key), "{key} survived the strip");
-    }
-    // And the result is still a document the crate can parse.
-    let parsed = clinfer::json::parse(stripped.as_bytes());
-    assert!(
-        parsed.is_ok(),
-        "the stripped manifest must still parse: {parsed:?}"
-    );
-}
-
-/// Rewrite a workdir manifest, replacing one frame's keys.
-///
-/// A textual edit for the same reason [`strip_geometry`] is one: these tests
-/// are about the DOCUMENT SHAPE a producer receives, and a re-serialised
-/// document is not the shape clinfer writes.
-fn patch_manifest(built: &workdir::Workdir, from: &str, to: &str) {
-    let path = built.path.join("manifest.json");
-    let text = std::fs::read_to_string(&path).expect("manifest");
-    assert!(
-        text.contains(from),
-        "the fixture must contain the text being replaced: {from}"
-    );
-    std::fs::write(&path, text.replace(from, to)).expect("rewrite");
-}
-
-/// The affine z the stub was handed, as a float.
-fn affine_z(run: &RunAndStderr) -> f64 {
-    run.echoed("STUB_AFFINE_Z=").parse().expect("an affine z")
-}
-
-#[test]
-fn positions_win_over_a_declared_slice_spacing_that_disagrees() {
-    let python = require_python!();
-
-    let scratch = Scratch::new("z-drift");
-    let built = ct_workdir(&scratch.path().join("state"), &["CT"]);
-    let script = real_producer(&scratch);
-
-    // The live finding, reproduced: the instances declare the ORIGINAL
-    // acquisition step (0.16 mm) while the stack actually sent keeps every
-    // twelfth slice, so the positions are 1.92 mm apart. A producer that
-    // trusts the declared value compresses the volume twelvefold in z and
-    // the model returns masks on a grid that is wrong in a way no later
-    // check catches.
-    //
-    // The anchors are the text `to_json` emits, not a re-serialised
-    // document. Rust's `Display` for `f64` drops the fraction of a whole
-    // number, so the fixture's `[-12.4, -102.0, 0.0]` is written
-    // `[-12.4, -102, 0]` - `-102`, not `-102.0`. The anchors below spell
-    // the z values through a float, so they follow the writer rather than
-    // guessing at it.
-    patch_manifest(&built, "\"slice_spacing\": 12", "\"slice_spacing\": 0.16");
-    // Re-space the positions at 1.92 mm, which is the stack that was sent.
-    for at in 0..FRAMES {
-        let from = format!("\"position\": [-12.4, -102, {}]", at as f64 * 12.0);
-        let to = format!("\"position\": [-12.4, -102, {}]", at as f64 * 1.92);
-        patch_manifest(&built, &from, &to);
-    }
-
-    let run = run_producer(&python, &script, &built);
-    assert_eq!(
-        *run.outcome(),
-        Outcome::Success,
-        "the producer must succeed: {:?}",
-        run.diagnosis()
-    );
-    // The affine is a float32 after the nifti round-trip, so the comparison
-    // is to the float32 of 1.92 rather than to the double: an exact
-    // comparison would fail on a conversion that is not a defect.
-    let wanted = f64::from(1.92f32);
-    assert!(
-        (affine_z(&run) - wanted).abs() < 1e-6,
-        "the affine must carry the POSITIONS' step (1.92), not the declared \
-         0.16: got {}",
-        affine_z(&run)
-    );
-}
-
-#[test]
-fn the_declared_slice_spacing_is_used_when_no_positions_exist() {
-    let python = require_python!();
-
-    let scratch = Scratch::new("z-declared");
-    let built = ct_workdir(&scratch.path().join("state"), &["CT"]);
-    let script = real_producer(&scratch);
-
-    // No positions at all: the declared spacing is the only honest answer
-    // left, and it must be used rather than refused.
-    let manifest = std::fs::read_to_string(built.path.join("manifest.json")).expect("manifest");
-    let stripped: String = manifest
-        .lines()
-        .map(|line| match line.find(", \"position\": [") {
-            Some(at) => match line.rfind(']') {
-                Some(last) => format!("{}{}", &line[..at], &line[last + 1..]),
-                None => line.to_string(),
-            },
-            None => line.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    assert!(
-        !stripped.contains("\"position\""),
-        "the fixture must lose its positions for this test to mean anything"
-    );
-    std::fs::write(built.path.join("manifest.json"), stripped).expect("rewrite");
-
-    let run = run_producer(&python, &script, &built);
-    assert_eq!(
-        *run.outcome(),
-        Outcome::Success,
-        "a declared spacing with no positions is usable: {:?}",
-        run.diagnosis()
-    );
-    assert!(
-        (affine_z(&run) - 12.0).abs() < 1e-9,
-        "without positions the declared 12.0 must be used: got {}",
-        affine_z(&run)
-    );
-}
-
-#[test]
-fn a_signed_source_is_read_as_signed_and_an_unsigned_one_is_not() {
-    let python = require_python!();
-
-    // `read_frame` is the unit under test, and it has to be exercised
-    // DIRECTLY rather than through the nifti: `volume_and_affine` casts every
-    // plane to int16 for the model, so the two readings collapse to the same
-    // array by the time the engine sees them. The dtype is what differs, and
-    // the dtype is what the engine stub is asked to report.
-    //
-    // 0xFFF6 is -10 as int16 and 65526 as uint16, so it distinguishes the two
-    // unambiguously.
-    let probe = r#"
-import importlib.util, json, sys, pathlib
-
-spec = importlib.util.spec_from_file_location("totalseg_probe", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-
-workdir = pathlib.Path(sys.argv[2])
-frame = {"file": "0001.raw", "bits": 16, "height": 32, "width": 32}
-
-unsigned = module.read_frame(workdir, dict(frame))
-signed = module.read_frame(workdir, dict(frame, signed=True))
-
-print("PROBE_UNSIGNED_DTYPE=%s" % unsigned.dtype)
-print("PROBE_UNSIGNED_MAX=%d" % int(unsigned.max()))
-print("PROBE_SIGNED_DTYPE=%s" % signed.dtype)
-print("PROBE_SIGNED_MIN=%d" % int(signed.min()))
-
-# The affine the real volume ends up with, for the same manifest.
-manifest = json.loads((workdir / "manifest.json").read_text())
-_, affine, _, _ = module.volume_and_affine(workdir, manifest)
-print("PROBE_AFFINE_Z=%r" % float(affine[2, 2]))
-"#;
-
-    let scratch = Scratch::new("signed-probe");
-    let built = ct_workdir(&scratch.path().join("state"), &["CT"]);
-    let script = real_producer(&scratch);
-
-    // One frame of two's complement, then zeros: a small exact pattern whose
-    // two readings differ. Files are named by 1-based position, so the first
-    // frame is `0001.raw`.
-    let mut pattern = Vec::with_capacity((SIDE * SIDE * 2) as usize);
-    for index in 0..(SIDE * SIDE) {
-        let value: u16 = if index == 0 { 0xFFF6 } else { 0x0000 };
-        pattern.extend_from_slice(&value.to_le_bytes());
-    }
-    std::fs::write(built.path.join("frames").join("0001.raw"), &pattern).expect("frame");
-
-    let probe_path = scratch.path().join("probe_signed.py");
-    std::fs::write(&probe_path, probe).expect("probe");
-
-    let output = Command::new(&python)
-        .arg(&probe_path)
-        .arg(&script)
-        .arg(&built.path)
-        .current_dir(&built.path)
-        .output()
-        .expect("the probe runs");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.status.success(), "the probe failed: {text}");
-
-    assert!(
-        text.contains("PROBE_UNSIGNED_DTYPE=uint16"),
-        "an absent `signed` key must read unsigned, which is what every \
-         producer assumed before the key existed: {text}"
-    );
-    assert!(
-        text.contains("PROBE_UNSIGNED_MAX=65526"),
-        "the unsigned reading of 0xFFF6 is 65526, an air value, and that \
-         reading must reach the engine instead of being folded to a \
-         negative: {text}"
-    );
-    assert!(
-        text.contains("PROBE_SIGNED_DTYPE=int16"),
-        "a signed source must be read signed: {text}"
-    );
-    assert!(
-        text.contains("PROBE_SIGNED_MIN=-10"),
-        "the signed reading of 0xFFF6 is -10, which is the air of a CBCT \
-         stack rather than 64536: {text}"
-    );
-    // And the geometry sits beside it in the same run, so the manifest the
-    // probe read is the one the producer also builds an affine from.
-    assert!(
-        text.contains("PROBE_AFFINE_Z=12.0"),
-        "the fixture's declared spacing and positions agree at 12.0: {text}"
-    );
-}
-
 #[test]
 fn a_successful_run_reports_no_diagnosis_and_the_engine_version() {
     let python = require_python!();
@@ -1118,22 +1008,47 @@ fn a_successful_run_reports_no_diagnosis_and_the_engine_version() {
 }
 
 #[test]
-fn the_volume_handed_to_the_engine_is_las_with_slices_on_the_z_axis() {
+fn the_volume_handed_to_the_engine_is_the_ras_handoff_unchanged() {
     let python = require_python!();
 
-    let scratch = Scratch::new("las-orientation");
+    let scratch = Scratch::new("ras-orientation");
     let built = ct_workdir(&scratch.path().join("state"), &["CT"]);
-    let script = staged_producer_with_engine(&scratch, STUB_ENGINE_LAS_CHECK);
+    // The fixture frames are all-zero, which cannot see a transpose. Overwrite
+    // the raw handoff with a pattern whose value depends on every axis, so a
+    // producer that swapped or transposed voxels moves a distinct value and
+    // the stub's voxel check catches it. The sidecar's shape and affine are
+    // left as `assemble_volume` wrote them.
+    let mut raw = Vec::with_capacity(FRAMES * SIDE as usize * SIDE as usize * 4);
+    for z in 0..FRAMES {
+        for row in 0..SIDE as usize {
+            for col in 0..SIDE as usize {
+                let value = (z * 10_000 + row * 100 + col) as f32;
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    std::fs::write(built.path.join("volume.raw"), raw).expect("a non-symmetric handoff");
+    let script = staged_producer_with_engine(&scratch, STUB_ENGINE_RAS_CHECK);
 
     let run = run_producer(&python, &script, &built);
     assert_eq!(
         *run.outcome(),
         Outcome::Success,
-        "the LAS-checking engine must accept the producer's volume: {:?}",
+        "the RAS-checking engine must accept the producer's volume: {:?}",
         run.diagnosis()
     );
-    assert_eq!(run.echoed("STUB_AXCODES="), "('L', 'A', 'S')");
-    assert_eq!(run.echoed("STUB_SHAPE="), "(32, 32, 4)");
+    assert_eq!(run.echoed("STUB_AXCODES="), "('S', 'P', 'L')");
+    assert_eq!(run.echoed("STUB_SHAPE="), "(4, 32, 32)");
+    assert_eq!(
+        run.echoed("STUB_AFFINE_MATCH="),
+        "True",
+        "the full affine, not just its axis codes, is passed through unchanged"
+    );
+    assert_eq!(
+        run.echoed("STUB_VOXELS_MATCH="),
+        "True",
+        "the voxels at transpose-sensitive indices are passed through unchanged"
+    );
 }
 
 /// An engine whose mask has ONE rectangular blob that is TALLER THAN WIDE in
@@ -1145,7 +1060,7 @@ fn the_volume_handed_to_the_engine_is_las_with_slices_on_the_z_axis() {
 /// fail. The 24.09 live finding was exactly that blind spot - both contour
 /// producers emitted the OpenCV pair transposed and every test stayed green.
 ///
-/// The blob is rows 4..16 by columns 20..31 (12 rows x 11 columns), which is
+/// The blob is rows 4..15 by columns 20..30 (12 rows x 11 columns), which is
 /// both asymmetric and well above MIN_AREA_PX.
 const STUB_ENGINE_ASYMMETRIC: &str = r#"
 import json
@@ -1171,12 +1086,12 @@ img = nib.load(opts["-i"])
 shape = np.asanyarray(img.dataobj).shape
 classes = {"5": "mandible", "9": "teeth_lower", "12": "skull", "7": "teeth_upper"}
 predicted = np.zeros(shape, dtype=np.uint8)
-# The nifti is indexed (x, y, z) and the producer transposes it back to
-# (slices, rows, cols), so this block of 12 x-values by 11 y-values lands as
-# rows 1..11 by columns 4..15 in the array contours_of reads. It is
-# ASYMMETRIC either way, which is the point: a square patch is
-# transpose-invariant and would pass whatever the producer did with the pair.
-predicted[4:16, 20:31, :] = 5
+# The nifti is the source grid [z][row][col] and the producer reads it back
+# as-is, so this block of 12 rows by 11 columns lands as rows 4..15 by
+# columns 20..30 in the array contours_of reads. It is ASYMMETRIC either way,
+# which is the point: a square patch is transpose-invariant and would pass
+# whatever the producer did with the pair.
+predicted[:, 4:16, 20:31] = 5
 nib.save(nib.Nifti1Image(predicted, img.affine), opts["-o"])
 pathlib.Path(opts["--report"]).write_text(json.dumps({
     "task": opts.get("-ta"),
@@ -1194,11 +1109,11 @@ fn the_emitted_points_are_column_then_row_not_transposed() {
     // [column, row], so every contour landed transposed on the anatomy.
     //
     // OpenCV hands over (x=column, y=row) natively, so the fix is to emit the
-    // pair AS-IS. The stub paints an asymmetric block, which becomes rows
-    // 1..11 by columns 4..15 in the array the producer contours. Every
+    // pair AS-IS. The stub paints an asymmetric block, which lands as rows
+    // 4..15 by columns 20..30 in the array the producer contours. Every
     // emitted point must therefore have its FIRST coordinate (the ABI's
-    // column) in 4..=15 and its SECOND (the row) in 1..=11; a transposed emit
-    // puts a row in the first slot and fails on the first point.
+    // column) in 20..=30 and its SECOND (the row) in 4..=15; a transposed
+    // emit puts a row in the first slot and fails on the first point.
     let python = require_python!();
 
     let scratch = Scratch::new("column-row-order");
@@ -1220,21 +1135,21 @@ fn the_emitted_points_are_column_then_row_not_transposed() {
         .find(|roi| roi.name == "MANDIBLE")
         .expect("the mandible blob is the only non-empty organ");
 
-    // The blob is rows 1..11 by columns 4..15 in the producer's own grid.
+    // The blob is rows 4..15 by columns 20..30 in the producer's own grid.
     let mut checked = 0;
     for contour in &mandible.contours {
         for point in &contour.points {
             assert!(
-                (4.0..=15.0).contains(&point[0]),
+                (20.0..=30.0).contains(&point[0]),
                 "point {point:?} has its first coordinate {} outside the \
-                 column range 4..=15: the pair is (column, row), so a value \
-                 in 1..=11 here means the OpenCV pair was emitted transposed",
+                 column range 20..=30: the pair is (column, row), so a value \
+                 in 4..=15 here means the OpenCV pair was emitted transposed",
                 point[0]
             );
             assert!(
-                (1.0..=11.0).contains(&point[1]),
+                (4.0..=15.0).contains(&point[1]),
                 "point {point:?} has its second coordinate {} outside the row \
-                 range 1..=11: the pair is (column, row)",
+                 range 4..=15: the pair is (column, row)",
                 point[1]
             );
             checked += 1;
@@ -1243,5 +1158,165 @@ fn the_emitted_points_are_column_then_row_not_transposed() {
     assert!(
         checked > 0,
         "the mandible blob must produce at least one contour"
+    );
+}
+
+/// An engine whose ONE painted rank is what pins the frame map.
+///
+/// The mask blob is asymmetric (rows 4..15 by columns 20..30) and sits on
+/// rank 0 only, so a contour's `frame` must be the source frame the handoff's
+/// map names for rank 0 - not the rank, and not the manifest position. The
+/// coordinate ranges are kept from [`STUB_ENGINE_ASYMMETRIC`] so a transposed
+/// pair still fails on the first point.
+const STUB_ENGINE_ONE_RANK: &str = r#"
+import json
+import pathlib
+import sys
+
+import nibabel as nib
+import numpy as np
+
+argv = sys.argv[1:]
+opts = {}
+takes = ("-i", "-o", "-ta", "-d", "--report")
+at = 0
+while at < len(argv):
+    token = argv[at]
+    if token in takes:
+        opts[token] = argv[at + 1]
+        at += 2
+    else:
+        at += 1
+
+img = nib.load(opts["-i"])
+shape = np.asanyarray(img.dataobj).shape
+classes = {"5": "mandible", "9": "teeth_lower", "12": "skull", "7": "teeth_upper"}
+predicted = np.zeros(shape, dtype=np.uint8)
+# ONE rank only: rows 4..15 by columns 20..30 on rank 0.
+predicted[0, 4:16, 20:31] = 5
+nib.save(nib.Nifti1Image(predicted, img.affine), opts["-o"])
+pathlib.Path(opts["--report"]).write_text(json.dumps({
+    "task": opts.get("-ta"),
+    "classes": classes,
+    "totalsegmentator_version": "2.18.0-one-rank",
+    "device": opts.get("-d", "cpu"),
+    "output_files": {"segmentation": opts["-o"]},
+}))
+"#;
+
+#[test]
+fn a_nonidentity_frame_map_names_the_source_frame_the_contour_belongs_to() {
+    let python = require_python!();
+
+    let scratch = Scratch::new("frame-map");
+    let built = ct_workdir(&scratch.path().join("state"), &["CT"]);
+    // The handoff writer emits the ordered map [1,2,3,4]; rewrite it with a
+    // permutation that is not the identity, so a contour's `frame` is
+    // observably the map's value rather than the z rank.
+    std::fs::write(
+        built.path.join("volume.json"),
+        "{\"shape\":[4,32,32],\"affine_ras\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],\
+         \"frames\":[4,1,3,2],\"grid\":\"source\"}",
+    )
+    .expect("the crafted sidecar");
+    let script = staged_producer_with_engine(&scratch, STUB_ENGINE_ONE_RANK);
+
+    let mut run = run_producer(&python, &script, &built);
+    assert_eq!(
+        *run.outcome(),
+        Outcome::Success,
+        "the producer must accept a permutation map: {:?}",
+        run.diagnosis()
+    );
+    let result = run.take_result();
+    let rs = result.rtstruct.expect("an rtstruct block");
+    let mandible = rs
+        .rois
+        .iter()
+        .find(|roi| roi.name == "MANDIBLE")
+        .expect("the mandible blob is the only non-empty organ");
+
+    // Rank 0 is the only painted slice, and the map names source frame 4 for
+    // rank 0, so the contour must carry frame 4 - not 1, and not the rank.
+    assert_eq!(mandible.contours.len(), 1, "one painted rank, one contour");
+    assert_eq!(
+        mandible.contours[0].frame, 4,
+        "the contour names the source frame the map assigns to rank 0"
+    );
+
+    // Coordinate assertions kept: the blob is rows 4..15 by columns 20..30,
+    // asymmetric, so a transposed pair fails on the first point.
+    let mut checked = 0;
+    for contour in &mandible.contours {
+        for point in &contour.points {
+            assert!(
+                (20.0..=30.0).contains(&point[0]),
+                "point {point:?} has its first coordinate {} outside the \
+                 column range 20..=30: the pair is (column, row)",
+                point[0]
+            );
+            assert!(
+                (4.0..=15.0).contains(&point[1]),
+                "point {point:?} has its second coordinate {} outside the row \
+                 range 4..=15: the pair is (column, row)",
+                point[1]
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 0,
+        "the blob must produce at least one contour point"
+    );
+}
+
+/// The volume geometry rules the producer used to own are GONE from it.
+///
+/// Not a behaviour test but a structural one: the point of the migration is
+/// that these rules exist once, in clinfer. A helper that reappeared here
+/// would be a second implementation no behavioural gate could catch, because
+/// both copies would agree until one was edited.
+#[test]
+fn the_producer_no_longer_carries_the_volume_geometry() {
+    let python = require_python!();
+
+    let scratch = Scratch::new("structural-geometry");
+    let script = real_producer(&scratch);
+    let probe = format!(
+        r#"
+import importlib.util
+import sys
+spec = importlib.util.spec_from_file_location("totalseg_probe", {0})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+retired = ['read_frame', 'slice_spacing_of', 'volume_and_affine']
+still_there = [name for name in retired if hasattr(module, name)]
+# Explicit exit codes, not `assert`: the probe is a subprocess and a host
+# PYTHONOPTIMIZE would strip asserts, letting the gate pass on broken code.
+if still_there:
+    sys.stderr.write(
+        'the volume geometry moved to clinfer; these are still defined in '
+        'the producer: %s\n' % (still_there,))
+    sys.exit(1)
+if not hasattr(module, 'read_handoff'):
+    sys.stderr.write('the producer does not define read_handoff\n')
+    sys.exit(1)
+print('retired', len(retired))
+"#,
+        python_literal(&script.display().to_string()),
+    );
+    let probe_path = scratch.path().join("probe_structural.py");
+    std::fs::write(&probe_path, probe).expect("probe");
+
+    let output = Command::new(&python)
+        .arg(&probe_path)
+        .current_dir(scratch.path())
+        .output()
+        .expect("the probe runs");
+    assert!(
+        output.status.success(),
+        "the producer must not keep a second copy of the volume geometry: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

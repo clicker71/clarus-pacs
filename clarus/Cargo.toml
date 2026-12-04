@@ -51,7 +51,7 @@ reqwest = { version = "0.12", optional = true, default-features = false, feature
 # ferrite-testkit dev-dep, so this is a NORMAL dependency; ap101 is
 # first-party tooling (same copyright holder), locked to the same git rev as
 # the existing testkit pins.
-ferrite-core = { git = "https://github.com/clicker71/ap101", rev = "b80ee458fdc6423f966c3a19d9764e772db6fb59" }
+ferrite-core = { git = "https://github.com/clicker71/ap101", rev = "5a02fbc119f5cadd67b2305558144ccb2cfb8426" }
 
 [features]
 
@@ -92,9 +92,9 @@ sha2 = "0.10"
 # ap101 zero-heap gates: the A4 clog emit gate
 # (and future B6 hotpath gates). Same git source + rev as clarus-core;
 # dev-only, never linked into the server binary.
-ferrite-testkit = { git = "https://github.com/clicker71/ap101", rev = "b80ee458fdc6423f966c3a19d9764e772db6fb59" }
+ferrite-testkit = { git = "https://github.com/clicker71/ap101", rev = "5a02fbc119f5cadd67b2305558144ccb2cfb8426" }
 
 # ap101 `zero_alloc!` compile-time backstop (0610 item 2). A proc-macro is
 # build-time only; dev-scoped so it never enters the release graph.
-ferrite-macros = { git = "https://github.com/clicker71/ap101", rev = "b80ee458fdc6423f966c3a19d9764e772db6fb59" }
+ferrite-macros = { git = "https://github.com/clicker71/ap101", rev = "5a02fbc119f5cadd67b2305558144ccb2cfb8426" }
 

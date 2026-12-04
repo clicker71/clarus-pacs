@@ -35,6 +35,14 @@ pub struct Frame<'a> {
     pub height: u32,
     /// Bits allocated, which is also the raw file's element size.
     pub bits: u32,
+    /// (0028,0101) Bits Stored: the number of significant bits per sample.
+    ///
+    /// Published alongside `bits` and `signed` because a signed NARROW
+    /// sample (12 bits in a 16-bit word) decodes as a large positive number
+    /// unless the reader sign-extends from the stored width's high bit; the
+    /// raw file carries no header, so this is the only place a producer can
+    /// learn the width from.
+    pub bits_stored: u8,
     /// (0028,0103) Pixel Representation: `true` when the stored samples are
     /// two's complement.
     ///
@@ -58,6 +66,14 @@ pub struct Frame<'a> {
     pub position: Option<[f64; 3]>,
     /// (0020,0037) Image Orientation (Patient), when declared.
     pub orientation: Option<[f64; 6]>,
+    /// (0028,1053)/(0028,1052)/(0028,1054): the instance's linear Modality
+    /// LUT, so a producer can hand MONAI modality units (HU for CT) rather
+    /// than stored samples. `None` is the identity case, not a default.
+    pub rescale: Option<crate::pixels::Rescale>,
+    /// (0028,3000) present on the instance: the OTHER Modality LUT form.
+    /// Published so a producer that only implements the linear one can
+    /// REFUSE the run instead of treating stored samples as modality units.
+    pub modality_lut_sequence: bool,
 }
 
 /// A work directory that was built, and what is in it.
@@ -196,6 +212,7 @@ pub fn build_with_parameters(
             width: frame.width,
             height: frame.height,
             bits: frame.bits,
+            bits_stored: frame.bits_stored,
             photometric: frame.photometric.to_string(),
             bytes: frame.bytes.len() as u64,
             signed: frame.signed,
@@ -206,6 +223,8 @@ pub fn build_with_parameters(
             slice_spacing: frame.slice_spacing,
             position: frame.position,
             orientation: frame.orientation,
+            rescale: frame.rescale.clone(),
+            modality_lut_sequence: frame.modality_lut_sequence,
         });
     }
 
@@ -415,6 +434,7 @@ mod tests {
             width: 4,
             height: 3,
             bits: 8,
+            bits_stored: 8,
             signed: false,
             photometric: "MONOCHROME2",
             // No geometry: the fixture's instances declare none, which is
@@ -423,6 +443,9 @@ mod tests {
             slice_spacing: None,
             position: None,
             orientation: None,
+            // Likewise absent: an instance with no linear Modality LUT.
+            rescale: None,
+            modality_lut_sequence: false,
         }
     }
     fn scratch(name: &str) -> PathBuf {

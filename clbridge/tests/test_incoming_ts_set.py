@@ -45,6 +45,16 @@ PREVIOUS_TS = [
     "1.2.840.10008.1.2.4.91",  # JPEG 2000
 ]
 
+# JPEG XL (29.11): the server stores+serves JXL as-is, so the bridge must not
+# refuse the syntax its own archive holds. pydicom 3.x does not yet carry UID
+# names for these, so the `test_pydicom_knows_its_name` assertion above is
+# deliberately not reused for them.
+JXL_TS = {
+    "1.2.840.10008.1.2.4.110": "JPEG XL Lossless",
+    "1.2.840.10008.1.2.4.111": "JPEG XL JPEG Recompression",
+    "1.2.840.10008.1.2.4.112": "JPEG XL",
+}
+
 
 class TestListShape:
     def test_uncompressed_stays_first(self):
@@ -115,3 +125,32 @@ class TestNegotiationOverTheWholeList:
             f"supported context; missing={set(IMAGE_TS_INCOMING) - accepted}"
         )
         assert uid in accepted
+
+
+class TestJxlAcceptance:
+    """A viewer exporting a local JPEG XL file offers only that syntax; the
+    SCP must accept the context rather than silently fail the export. Removing
+    the three JXL arms from IMAGE_TS_INCOMING turns `test_jxl_syntax_is_present`
+    red - the falsification for this change."""
+
+    @pytest.mark.parametrize("uid", sorted(JXL_TS))
+    def test_jxl_syntax_is_present(self, uid):
+        assert uid in IMAGE_TS_INCOMING, f"{JXL_TS[uid]} ({uid}) missing"
+
+    @pytest.mark.parametrize("uid", sorted(JXL_TS))
+    def test_a_context_offering_only_jxl_is_accepted(self, uid):
+        ae = AE(ae_title="T")
+        ae.add_supported_context("1.2.840.10008.5.1.4.1.1.2", [UID(uid)])
+        accepted = {
+            str(ts) for ctx in ae.supported_contexts for ts in ctx.transfer_syntax
+        }
+        assert uid in accepted, f"a context offering only {uid} was rejected"
+
+    def test_jxl_is_appended_after_htj2k_in_ascending_order(self):
+        """Appended, never reordered: the JXL arms sit at the tail in
+        ascending UID order, exactly where the 29.11 change put them."""
+        assert IMAGE_TS_INCOMING[-3:] == [
+            "1.2.840.10008.1.2.4.110",
+            "1.2.840.10008.1.2.4.111",
+            "1.2.840.10008.1.2.4.112",
+        ]

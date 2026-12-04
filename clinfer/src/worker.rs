@@ -1097,6 +1097,116 @@ fn manifest_parameters(workitem: &WorkItem) -> Vec<crate::abi::manifest::Manifes
         .collect()
 }
 
+/// Write the volume handoff when the model declares `input: volume`.
+///
+/// This is the whole of the `runtime.input` wiring: parsed in the model
+/// loader and READ here. A `VolumeError` becomes the run's refusal with its
+/// Display text, never a panic and never a silent fall back to the per-frame
+/// files; the budget passed down is the model's own `max_volume_mb`, not a
+/// hard-coded default.
+fn write_handoff_for_input(
+    runtime: &crate::models::schema::Runtime,
+    meta: &[FrameMeta],
+    owned: &[Vec<u8>],
+    built: &crate::abi::workdir::Workdir,
+) -> Result<(), String> {
+    if runtime.input == crate::models::schema::Input::Volume {
+        let volume = assemble_volume_from_frames(meta, owned, runtime.max_volume_mb)
+            .map_err(|error| error.to_string())?;
+        volume
+            .write_handoff(&built.path)
+            .map_err(|error| format!("volume handoff: {error}"))?;
+    }
+    Ok(())
+}
+
+/// A boxed sample decoder, borrowed by one `VolumeFrame` at a time.
+///
+/// Boxed because the frames vector needs a stable address to borrow, and a
+/// lifetime parameter because the decoder borrows the fetched bytes rather
+/// than copying them.
+type BoxedSampler<'a> = Box<dyn Fn(usize) -> Result<i32, String> + 'a>;
+
+/// Assemble the fetched frames into a model-ready volume.
+///
+/// The decode goes through `pixels::pixels_from_bytes` + `Pixels::sample` -
+/// the SAME decoder the frames path uses - so a volume model sees the stored
+/// samples a frames model reads from the raw files, and there is exactly one
+/// byte-to-sample rule in the crate. The geometry is the FrameMeta the fetch
+/// already collected; a frame that declared no Image Plane passes `None` and
+/// `assemble_volume` refuses it by name.
+fn assemble_volume_from_frames(
+    meta: &[FrameMeta],
+    owned: &[Vec<u8>],
+    max_volume_mb: u64,
+) -> Result<crate::abi::volume::Volume, crate::abi::volume::VolumeError> {
+    use crate::abi::volume::{PlaneGeometry, VolumeFrame};
+    // A volume is one series: two CT series with identical geometry are still
+    // two acquisitions, and concatenating them stacks voxels that were never
+    // contiguous. Refused before any decode, and only on the volume path - the
+    // per-frame handoff is per-instance and keeps its own order.
+    if let Some(first) = meta.first()
+        && let Some(index) = meta
+            .iter()
+            .position(|frame| frame.series_uid != first.series_uid)
+    {
+        return Err(crate::abi::volume::VolumeError::SeriesMismatch {
+            frame: u32::try_from(index + 1).unwrap_or(u32::MAX),
+        });
+    }
+    let mut pixels = Vec::with_capacity(meta.len());
+    for (index, entry) in meta.iter().enumerate() {
+        match crate::pixels::pixels_from_bytes(&owned[entry.frame_offset], &entry.geometry) {
+            Ok(px) => pixels.push(px),
+            Err(error) => {
+                return Err(crate::abi::volume::VolumeError::Samples {
+                    frame: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+    // The decoders are boxed so each is a stable value a `VolumeFrame` can
+    // borrow; they borrow `pixels` (which borrows `owned`) rather than a
+    // copy of the bytes, so no second full-volume buffer is made here. The
+    // boxes live only as long as this function, which is exactly as long as
+    // the frames vector borrows them.
+    let decoders: Vec<BoxedSampler<'_>> = pixels
+        .iter()
+        .map(|px| {
+            Box::new(move |n: usize| {
+                px.sample(n)
+                    .ok_or_else(|| format!("sample {n} is outside the frame"))
+            }) as BoxedSampler<'_>
+        })
+        .collect();
+    let frames: Vec<VolumeFrame<'_>> = meta
+        .iter()
+        .zip(&decoders)
+        .enumerate()
+        .map(|(position, (entry, decoder))| {
+            let geometry = match (entry.position, entry.orientation, entry.pixel_spacing) {
+                (Some(position), Some(orientation), Some(spacing)) => Some(PlaneGeometry {
+                    position,
+                    orientation,
+                    spacing,
+                }),
+                _ => None,
+            };
+            VolumeFrame {
+                index: u32::try_from(position + 1).unwrap_or(u32::MAX),
+                geometry,
+                rows: entry.geometry.rows,
+                cols: entry.geometry.cols,
+                rescale: entry.rescale.clone(),
+                modality_lut_sequence: entry.modality_lut_sequence,
+                sample: decoder.as_ref(),
+            }
+        })
+        .collect();
+    crate::abi::volume::assemble_volume(&frames, max_volume_mb)
+}
+
 fn run_external(
     origin: &Dicomweb,
     conf: &Conf,
@@ -1223,13 +1333,41 @@ fn run_external(
             let geometry = crate::pixels::geometry(&bytes)
                 .map_err(|error| format!("{instance_uid}: {error}"))?;
             let sop_class_uid = crate::pixels::sop_class_uid(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?
                 .ok_or_else(|| format!("{instance_uid} carries no SOP Class UID (0008,0016)"))?
                 .to_string();
             let photometric = crate::pixels::photometric_interpretation(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?
                 .unwrap_or_else(|| "MONOCHROME2".to_string());
-            let modality = crate::pixels::modality(&bytes).unwrap_or_else(|| "OT".to_string());
+            let modality = crate::pixels::modality(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?
+                .unwrap_or_else(|| "OT".to_string());
             let frame = crate::pixels::frame(&bytes, &geometry)
                 .map_err(|error| format!("{instance_uid} frame: {error}"))?;
+            // A half-declared, malformed or non-finite Modality LUT is a
+            // truncated source, refused by name here rather than dropped to
+            // the identity: publishing no rescale for it would hand a
+            // consumer stored samples under the name of modality units.
+            let rescale = crate::pixels::rescale(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?;
+            // A malformed or over-deep Modality LUT scan is a parse error,
+            // not an absent sequence: reading it as "no LUT" would hand a
+            // consumer stored samples under the name of modality units.
+            let modality_lut_sequence = crate::pixels::has_modality_lut_sequence(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?;
+            // A.51.1: a segmentation shares its source's Frame of Reference,
+            // so the source's own value is carried forward here rather than
+            // invented at encode time.
+            let frame_of_reference = crate::pixels::frame_of_reference_uid(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?;
+            let pixel_spacing = crate::pixels::pixel_spacing(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?;
+            let slice_spacing = crate::pixels::spacing_between_slices(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?;
+            let position = crate::pixels::image_position_patient(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?;
+            let orientation = crate::pixels::image_orientation_patient(&bytes)
+                .map_err(|error| format!("{instance_uid}: {error}"))?;
             meta.push(FrameMeta {
                 sop_uid: instance_uid,
                 sop_class_uid,
@@ -1237,14 +1375,13 @@ fn run_external(
                 photometric,
                 modality,
                 series_uid: series_uid.clone(),
-                // A.51.1: a segmentation shares its source's Frame of
-                // Reference, so the source's own value is carried forward
-                // here rather than invented at encode time.
-                frame_of_reference: crate::pixels::frame_of_reference_uid(&bytes),
-                pixel_spacing: crate::pixels::pixel_spacing(&bytes),
-                slice_spacing: crate::pixels::spacing_between_slices(&bytes),
-                position: crate::pixels::image_position_patient(&bytes),
-                orientation: crate::pixels::image_orientation_patient(&bytes),
+                frame_of_reference,
+                pixel_spacing,
+                slice_spacing,
+                position,
+                orientation,
+                rescale,
+                modality_lut_sequence,
                 frame_offset: owned.len(),
             });
             owned.push(frame.bytes().to_vec());
@@ -1273,6 +1410,7 @@ fn run_external(
             width: entry.geometry.cols,
             height: entry.geometry.rows,
             bits: u32::from(entry.geometry.bits_allocated),
+            bits_stored: entry.geometry.bits_stored,
             signed: entry.geometry.signed,
             photometric: &entry.photometric,
             // The Image Plane Module geometry, published to the workdir
@@ -1286,6 +1424,8 @@ fn run_external(
             slice_spacing: entry.slice_spacing,
             position: entry.position,
             orientation: entry.orientation,
+            rescale: entry.rescale.clone(),
+            modality_lut_sequence: entry.modality_lut_sequence,
         })
         .collect();
     let label = format!("{study_uid}-{}", model.id);
@@ -1323,6 +1463,15 @@ fn run_external(
         digest128(&built.seed),
         built.path.display()
     );
+
+    // -- 2b. The volume handoff ---------------------------------------
+    // `runtime.input` selects what the script is handed. A volume model
+    // reads one assembled array, so the handoff pair is written into the
+    // workdir BEFORE the script runs; a frames model (or a file that says
+    // nothing) keeps the per-frame raw files the builder already wrote. A
+    // `VolumeError` is the run's refusal with its Display text - never a
+    // panic, and never a silent fall back to the frames.
+    write_handoff_for_input(runtime, &meta, &owned, &built)?;
 
     // -- 3. Run it ----------------------------------------------------
     let id = processor.id.clone();
@@ -1378,56 +1527,13 @@ fn run_external(
         return Ok(Vec::new());
     }
 
-    // A box naming a frame the study does not have is a contract violation,
-    // and catching it BEFORE anything is stored is what keeps a study from
-    // ending up with half its overlays. `meta.len()` is the frame count.
-    let frame_count = u32::try_from(meta.len()).unwrap_or(u32::MAX);
-    if let Some(highest) = result.max_box_frame()
-        && highest > frame_count
-    {
-        return Err(format!(
-            "model '{}' drew a box on frame {highest}; the study has {frame_count} frame(s)",
-            model.id
-        ));
-    }
-    // Same reasoning for a segmentation: the masks are one per source
-    // image, so a count that disagrees with the study is refused before
-    // anything is stored. The 1..N shape of the frame numbers is already
-    // checked by the schema, which needs no frame count to do it.
-    if let Some(seg) = &result.seg
-        && seg.files.len() != meta.len()
-    {
-        return Err(format!(
-            "model '{}' declared {} segmentation mask(s) for {} frame(s)",
-            model.id,
-            seg.files.len(),
-            meta.len()
-        ));
-    }
-    // A structure set names a frame per contour, and a contour on a frame
-    // the study does not have is a contract violation. Checked BEFORE
-    // anything is stored, for the same reason as the masks: a structure set
-    // missing the contours that fell outside the study looks complete.
-    //
-    // This is also the gate that makes the geometry conversion total: the
-    // writer needs a frame's (0020,0032)/(0020,0037)/(0028,0030), and those
-    // live on the FrameMeta reached through this index.
-    if let Some(rtstruct) = &result.rtstruct {
-        for (roi_index, roi) in rtstruct.rois.iter().enumerate() {
-            for (contour_index, contour) in roi.contours.iter().enumerate() {
-                if contour.frame == 0 || contour.frame > frame_count {
-                    return Err(format!(
-                        "model '{}' drew ROI {} contour {} on frame {}; the study has \
-                         {frame_count} frame(s)",
-                        model.id,
-                        roi_index + 1,
-                        contour_index + 1,
-                        contour.frame
-                    ));
-                }
-            }
-        }
-    }
+    // Everything the result claims is checked BEFORE the first object is
+    // stored: a refusal after some objects are written leaves a study with
+    // half its overlays, and the archive then reports a failed step while
+    // the objects it wrote remain. The segmentation grid check lives in that
+    // pass for exactly this reason - it used to run inside `store_segmentation`,
+    // after `store_boxes` had already written every overlay.
+    validate_result_before_storage(&result, &meta, model)?;
     // And for a surface: the mesh file has to be a binary STL whose header
     // agrees with its length BEFORE anything is stored. Storing a truncated
     // mesh would put a document in the study that no viewer can load, and
@@ -1453,6 +1559,22 @@ fn run_external(
             ));
         }
     }
+
+    // Pack every mask BEFORE the first store. An invalid byte in a LATER
+    // frame must fail the run before any overlay is written, otherwise the
+    // overlays would already be in the study when the packing refusal fires.
+    let seg_frames = if result.has_segmentation() {
+        Some(pack_segmentation_frames(
+            result
+                .seg
+                .as_ref()
+                .expect("has_segmentation implies a seg block"),
+            &meta,
+            &built,
+        )?)
+    } else {
+        None
+    };
 
     let target = DerivedTarget {
         study_uid,
@@ -1483,7 +1605,12 @@ fn run_external(
     }
     if result.has_segmentation() {
         stored.extend(store_segmentation(
-            origin, counters, &target, &built, &meta, &result,
+            origin,
+            counters,
+            &target,
+            &meta,
+            &result,
+            seg_frames.expect("packed before the first store"),
         )?);
     }
     if result.has_surface() {
@@ -1551,6 +1678,13 @@ struct FrameMeta {
     /// segmentation's SHARED Plane Orientation so a reader can rotate the
     /// mask onto the source's image plane.
     orientation: Option<[f64; 6]>,
+    /// (0028,1053)/(0028,1052)/(0028,1054): the instance's linear Modality
+    /// LUT, published so a producer sees modality units instead of stored
+    /// samples. `None` is the identity case (PS3.3 C.11-1 note).
+    rescale: Option<crate::pixels::Rescale>,
+    /// (0028,3000) present: the Modality LUT SEQUENCE form, which the linear
+    /// pair cannot stand in for (C.11-1, one or the other).
+    modality_lut_sequence: bool,
     /// Index into the borrowed byte buffers, so the frames vector can be
     /// built after the borrow of the metadata is taken.
     frame_offset: usize,
@@ -1883,48 +2017,208 @@ fn store_boxes(
     Ok(stored)
 }
 
+/// Refuse a segmentation whose masks span two in-plane grids.
+///
+/// `store_segmentation` sizes every mask file from the FIRST frame's
+/// geometry and records that one grid on the object, so frames of two
+/// extents would silently describe one grid as another. The packed v1 format
+/// rejected the pair only because the byte counts differed; v2 masks are one
+/// byte per pixel, so a 2x2 and a 1x4 frame both produce four bytes and both
+/// pass the size check. This is checked before any mask is read, and names
+/// both grids and the frame numbers.
+fn check_segmentation_grid(meta: &[FrameMeta]) -> Result<(), String> {
+    let first = &meta[0].geometry;
+    if let Some((index, mismatch)) = meta
+        .iter()
+        .enumerate()
+        .find(|(_, frame)| frame.geometry.rows != first.rows || frame.geometry.cols != first.cols)
+    {
+        return Err(format!(
+            "segmentation spans two grids: frame 1 is {}x{}, frame {} is {}x{}; one \
+             Segmentation has one Rows/Columns pair",
+            first.cols,
+            first.rows,
+            index + 1,
+            mismatch.geometry.cols,
+            mismatch.geometry.rows
+        ));
+    }
+    // One Segmentation records ONE Plane Orientation (Patient) in its shared
+    // functional group (PS3.3 C.8.20.2): frame 1's, stamped on every mask.
+    // Two source frames that share rows, columns and spacing but sit on
+    // DIFFERENT planes would both be described by the first frame's
+    // orientation, which rotates the second mask onto the wrong image plane.
+    // Orientation is therefore part of the shared grid, checked before any
+    // mask is read.
+    //
+    // The source sample format (bits allocated, samples per pixel, sign) is
+    // deliberately NOT compared: the SEG writer emits one-bit unsigned masks
+    // and never reads the source bit depth, so two source series that differ
+    // only in bit depth share one representable grid. A source-format guard
+    // belongs in whichever decoder consumes the source samples, not here.
+    if let Some((index, mismatch)) = meta
+        .iter()
+        .enumerate()
+        .find(|(_, frame)| frame.orientation != meta[0].orientation)
+    {
+        return Err(format!(
+            "segmentation spans two planes: frame 1 declares {:?}, frame {} \
+             declares {:?}; one Segmentation has one Plane Orientation (Patient)",
+            meta[0].orientation,
+            index + 1,
+            mismatch.orientation
+        ));
+    }
+    // Pixel Spacing is the Pixel Measures the object copies from its source:
+    // frames that declare different spacings cannot share one measurement,
+    // and a spacing declared by only some frames is not a spacing the stack
+    // declares.
+    if let Some((index, mismatch)) = meta
+        .iter()
+        .enumerate()
+        .find(|(_, frame)| frame.pixel_spacing != meta[0].pixel_spacing)
+    {
+        return Err(format!(
+            "segmentation spans two pixel spacings: frame 1 declares {:?}, frame {} \
+             declares {:?}; one Segmentation has one Pixel Measures spacing",
+            meta[0].pixel_spacing,
+            index + 1,
+            mismatch.pixel_spacing
+        ));
+    }
+    // (0020,0052) Frame of Reference UID names the coordinate system a frame's
+    // Image Position is in. A.51.1 makes the segmentation share its source's
+    // frame of reference, and `store_segmentation` stamps the FIRST non-None
+    // UID on the object: two series that share rows, columns, orientation and
+    // spacing but declare DIFFERENT UIDs would both be placed by that first
+    // UID, which moves the second series' masks into the wrong coordinate
+    // system. All-None and all-same stacks stay accepted.
+    let mut first_uid: Option<&str> = None;
+    let mut first_frame = 0usize;
+    let mut mismatch: Option<(usize, &str)> = None;
+    for (index, frame) in meta.iter().enumerate() {
+        let Some(uid) = frame.frame_of_reference.as_deref() else {
+            continue;
+        };
+        match first_uid {
+            None => {
+                first_uid = Some(uid);
+                first_frame = index + 1;
+            }
+            Some(first) if first != uid => {
+                mismatch = Some((index + 1, uid));
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some((frame_number, uid)) = mismatch {
+        return Err(format!(
+            "segmentation spans two frames of reference: frame {first_frame} declares {:?}, \
+             frame {frame_number} declares {:?}; one Segmentation shares one Frame of \
+             Reference (PS3.3 A.51.1)",
+            first_uid.unwrap_or("none"),
+            uid
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a result whose declared objects cannot be stored as a consistent
+/// set, BEFORE anything is written.
+///
+/// The whole point of this pass is ordering: a refusal that fires after some
+/// objects are stored leaves a study with half its overlays. The segmentation
+/// grid check lives here for exactly that reason - it used to run inside
+/// `store_segmentation`, after `store_boxes` had already written every
+/// overlay, so a mixed-grid run left PR objects with no segmentation and no
+/// reference. Every check here is on the result and the metadata already in
+/// hand, and none of them touches the origin.
+fn validate_result_before_storage(
+    result: &crate::abi::schema::ResultFile,
+    meta: &[FrameMeta],
+    model: &crate::models::Model,
+) -> Result<(), String> {
+    // A box naming a frame the study does not have is a contract violation.
+    let frame_count = u32::try_from(meta.len()).unwrap_or(u32::MAX);
+    if let Some(highest) = result.max_box_frame()
+        && highest > frame_count
+    {
+        return Err(format!(
+            "model '{}' drew a box on frame {highest}; the study has {frame_count} frame(s)",
+            model.id
+        ));
+    }
+    // A segmentation's masks are one per source image, so a count that
+    // disagrees with the study is refused before anything is stored.
+    if let Some(seg) = &result.seg
+        && seg.files.len() != meta.len()
+    {
+        return Err(format!(
+            "model '{}' declared {} segmentation mask(s) for {} frame(s)",
+            model.id,
+            seg.files.len(),
+            meta.len()
+        ));
+    }
+    // One Segmentation has ONE Rows/Columns pair (PS3.3 C.8.20.2, shared
+    // functional group). Refused HERE, before any overlay is stored, rather
+    // than inside `store_segmentation` where the overlays have already been
+    // written. A PR or SR is drawn per-frame, so its geometry may differ per
+    // frame; the grid check only constrains a result that carries a `seg`
+    // block.
+    if result.seg.is_some() {
+        check_segmentation_grid(meta)?;
+    }
+    // A structure set names a frame per contour; a contour on a frame the
+    // study does not have is a contract violation, and the writer needs the
+    // frame's geometry through this index to make the conversion total.
+    if let Some(rtstruct) = &result.rtstruct {
+        for (roi_index, roi) in rtstruct.rois.iter().enumerate() {
+            for (contour_index, contour) in roi.contours.iter().enumerate() {
+                if contour.frame == 0 || contour.frame > frame_count {
+                    return Err(format!(
+                        "model '{}' drew ROI {} contour {} on frame {}; the study has \
+                         {frame_count} frame(s)",
+                        model.id,
+                        roi_index + 1,
+                        contour_index + 1,
+                        contour.frame
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Store one BINARY segmentation per study from the declared masks.
 ///
 /// One object per study, not one per frame: a segmentation is a stack of
 /// frames, and the ABI's `files` list is positionally the study's frames.
-/// The masks are copied VERBATIM into the bit-packed Pixel Data - the
-/// processor already produced the exact bytes the standard wants, so an
-/// unpack/repack here would only add a way for the two sides to disagree
-/// about bit order.
-fn store_segmentation(
-    origin: &Dicomweb,
-    counters: &Counters,
-    target: &DerivedTarget<'_>,
-    built: &crate::abi::workdir::Workdir,
+/// Each ABI file carries one UNPACKED byte per pixel; this function packs
+/// the planes into the bit-packed Pixel Data (PS3.5 8.1) itself, so the
+/// producer never owns the bit order.
+/// Read and pack every declared mask BEFORE the first object is stored.
+///
+/// `store_segmentation` used to read and pack the masks inside itself, after
+/// the overlays had already been written, so a mask with a valid box but an
+/// invalid byte (a value other than 0/1) failed the workitem AFTER the study
+/// already held its overlays. Packing is a refusal that must fire before any
+/// store, so it lives here, in the pre-storage pass, and the validated planes
+/// are handed to the writer rather than the files being reopened.
+fn pack_segmentation_frames(
+    seg: &crate::abi::schema::Seg,
     meta: &[FrameMeta],
-    result: &crate::abi::schema::ResultFile,
-) -> Result<Vec<OutputRef>, String> {
-    let study_uid = target.study_uid;
-    let rule = target.rule;
-    let model = target.model;
-    let profile_version = rule.result.profile_version;
-    let Some(seg) = &result.seg else {
-        return Ok(Vec::new());
-    };
-    // The mask count was checked against the study's frame count BEFORE
-    // anything was stored (the caller's gate). It is deliberately not
-    // repeated here: a second copy of one invariant is a second place for
-    // it to drift, and this one could only ever be unreachable.
-    debug_assert_eq!(
-        seg.files.len(),
-        meta.len(),
-        "the caller checked the mask count against the study's frames"
-    );
-
-    let serialize_started = Instant::now();
-    // The masks, in frame order, each read once. Payload moves one buffer
-    // per frame: no intermediate Vec of the whole stack, because on a
-    // 512x512 study that stack is the largest thing this path touches.
-    // An ABI file packs one bit plane per segment; the writer splits it
-    // into ONE FRAME PER SEGMENT (C.8.20.3.1), so the file size scales
-    // with the declaration while each written frame is a single plane.
+    built: &crate::abi::workdir::Workdir,
+) -> Result<Vec<seg::SegFrame>, String> {
+    // An ABI file carries one UNPACKED plane per segment - a byte per pixel,
+    // 0 or 1 - and the packing into PS3.5 8.1 bit planes happens here, so
+    // the producer no longer owns that rule. Each packed plane becomes ONE
+    // FRAME PER SEGMENT (C.8.20.3.1).
     let expected_file_bytes = seg::frame_bytes(&meta[0].geometry, seg.segments.len());
     let plane_bytes = seg::plane_bytes(&meta[0].geometry);
+    let pixels = meta[0].geometry.rows as usize * meta[0].geometry.cols as usize;
     let mut frames: Vec<seg::SegFrame> = Vec::with_capacity(meta.len() * seg.segments.len());
     // `files` is a 1..N permutation (the schema proved it), so the frame
     // number is the position in that run: index `frame - 1`.
@@ -1951,7 +2245,7 @@ fn store_segmentation(
         // classified.
         if bytes.len() != expected_file_bytes {
             return Err(format!(
-                "segmentation mask for frame {} is {} bytes; a {}x{} 1-bit mask is {} bytes",
+                "segmentation mask for frame {} is {} bytes; a {}x{} 0/1 mask is {} bytes",
                 index + 1,
                 bytes.len(),
                 frame.geometry.cols,
@@ -1977,8 +2271,10 @@ fn store_segmentation(
         // each naming its segment number in the per-frame functional
         // group.
         for (segment_index, _segment) in seg.segments.iter().enumerate() {
-            let start = segment_index * plane_bytes;
-            let mask = bytes[start..start + plane_bytes].to_vec();
+            let start = segment_index * pixels;
+            let mask = seg::pack_plane(&bytes[start..start + pixels], pixels)
+                .map_err(|reason| format!("segmentation mask for frame {}: {reason}", index + 1))?;
+            debug_assert_eq!(mask.len(), plane_bytes);
             frames.push(seg::SegFrame {
                 segment_number: u16::try_from(segment_index + 1).unwrap_or(u16::MAX),
                 mask,
@@ -1986,6 +2282,34 @@ fn store_segmentation(
             });
         }
     }
+    Ok(frames)
+}
+
+fn store_segmentation(
+    origin: &Dicomweb,
+    counters: &Counters,
+    target: &DerivedTarget<'_>,
+    meta: &[FrameMeta],
+    result: &crate::abi::schema::ResultFile,
+    frames: Vec<seg::SegFrame>,
+) -> Result<Vec<OutputRef>, String> {
+    let study_uid = target.study_uid;
+    let rule = target.rule;
+    let model = target.model;
+    let profile_version = rule.result.profile_version;
+    let Some(seg) = &result.seg else {
+        return Ok(Vec::new());
+    };
+    // The mask count was checked against the study's frame count BEFORE
+    // anything was stored (the caller's gate). It is deliberately not
+    // repeated here: a second copy of one invariant is a second place for
+    // it to drift, and this one could only ever be unreachable.
+    debug_assert_eq!(
+        seg.files.len(),
+        meta.len(),
+        "the caller checked the mask count against the study's frames"
+    );
+    let serialize_started = Instant::now();
 
     // (0070,0080) Content Label is Type 1 and an empty value is not an
     // acceptable one, so the first segment's label is the fallback when the
@@ -4227,27 +4551,360 @@ mod tests {
         assert_eq!(matching_series(&rows, &rule), Ok(Vec::new()));
     }
 
-    /// A model literal for the UID-derivation tests.
+    /// A model for the UID-derivation tests, built through the real parser
+    /// so its `runtime` (and `input`) come from `parse_runtime` rather than
+    /// from a struct literal that could drift away from the key it reads.
     fn model(id: &str) -> crate::models::Model {
-        crate::models::Model {
-            id: id.to_string(),
-            enabled: true,
-            title: None,
-            description: None,
-            provider: None,
-            procedure_code: None,
-            input_requirements: crate::models::InputRequirements::default(),
-            output_capabilities: crate::models::OutputCapabilities::default(),
-            parameters: Vec::new(),
-            r#match: crate::conf::Match::default(),
-            runtime: Some(crate::models::Runtime {
-                script: std::path::PathBuf::from("proc.py"),
-                interpreter: None,
-                timeout_secs: 300,
-                max_result_bytes: crate::conf::DEFAULT_MAX_RESULT_BYTES,
-            }),
-            outputs: Vec::new(),
+        let document = crate::yaml::parse_document(
+            "runtime:\n  script: proc.py\n",
+            std::path::Path::new("model.yaml"),
+        )
+        .expect("the test model parses");
+        crate::models::parse(&document, id, None).expect("the test model is valid")
+    }
+
+    /// A monotonically increasing number for test-only temp names.
+    ///
+    /// A counter, never a clock: two threads that read the same tick would
+    /// otherwise mint the same name and race over one directory.
+    fn unique() -> u32 {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// One fetched frame's provenance, the shape the fetch loop fills.
+    fn frame_meta(offset: usize, geometry: crate::pixels::Geometry) -> FrameMeta {
+        FrameMeta {
+            sop_uid: format!("2.25.{offset}"),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+            geometry,
+            photometric: "MONOCHROME2".to_string(),
+            modality: "CT".to_string(),
+            series_uid: "2.25.9".to_string(),
+            frame_of_reference: None,
+            pixel_spacing: Some([1.0, 1.0]),
+            slice_spacing: Some(1.0),
+            position: Some([0.0, 0.0, offset as f64]),
+            orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            rescale: None,
+            modality_lut_sequence: false,
+            frame_offset: offset,
         }
+    }
+
+    #[test]
+    fn an_input_of_volume_writes_the_handoff_and_frames_do_not() {
+        // #42: `runtime.input` was parsed and ignored. The dispatch writes
+        // `volume.raw` + `volume.json` for a volume model and leaves the
+        // per-frame files alone for a frames model; an assembly refusal is
+        // the run's refusal, never a silent fall back to the frames.
+        let geometry = crate::pixels::Geometry {
+            rows: 2,
+            cols: 2,
+            samples: 1,
+            bits_allocated: 8,
+            bits_stored: 8,
+            frames: 1,
+            inverted: false,
+            signed: false,
+        };
+        let meta = vec![frame_meta(0, geometry), frame_meta(1, geometry)];
+        let owned = vec![vec![0u8, 0, 0, 0], vec![1u8, 0, 0, 0]];
+        let parent = std::env::temp_dir().join(format!(
+            "clinfer-dispatch-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+
+        let volume_runtime = crate::models::schema::Runtime {
+            script: std::path::PathBuf::from("proc.py"),
+            interpreter: None,
+            timeout_secs: 300,
+            max_result_bytes: crate::conf::DEFAULT_MAX_RESULT_BYTES,
+            input: crate::models::schema::Input::Volume,
+            max_volume_mb: 1024,
+        };
+        let volume_built = crate::abi::workdir::Workdir {
+            path: parent.join("volume"),
+            frames: 2,
+            bytes: 8,
+            seed: String::new(),
+        };
+        write_handoff_for_input(&volume_runtime, &meta, &owned, &volume_built)
+            .expect("a volume handoff is written");
+        assert!(volume_built.path.join("volume.raw").exists());
+        assert!(volume_built.path.join("volume.json").exists());
+
+        let frames_runtime = crate::models::schema::Runtime {
+            input: crate::models::schema::Input::Frames,
+            ..volume_runtime.clone()
+        };
+        let frames_built = crate::abi::workdir::Workdir {
+            path: parent.join("frames"),
+            frames: 2,
+            bytes: 8,
+            seed: String::new(),
+        };
+        write_handoff_for_input(&frames_runtime, &meta, &owned, &frames_built)
+            .expect("frames pass through");
+        assert!(!frames_built.path.join("volume.raw").exists());
+        assert!(!frames_built.path.join("volume.json").exists());
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn a_segmentation_spanning_two_grids_is_refused_before_storage() {
+        // v2 masks are one byte per pixel, so a 2x2 and a 1x4 frame BOTH
+        // produce four-byte files and both pass the size check; the packed
+        // v1 format rejected the pair only by accident. The refusal names
+        // both grids and the offending frame number.
+        let grid_2x2 = crate::pixels::Geometry {
+            rows: 2,
+            cols: 2,
+            samples: 1,
+            bits_allocated: 8,
+            bits_stored: 8,
+            frames: 1,
+            inverted: false,
+            signed: false,
+        };
+        let grid_1x4 = crate::pixels::Geometry {
+            rows: 4,
+            cols: 1,
+            ..grid_2x2
+        };
+        let meta = vec![frame_meta(0, grid_2x2), frame_meta(1, grid_1x4)];
+        let error = check_segmentation_grid(&meta).expect_err("mixed grids are refused");
+        assert!(error.contains("2x2"), "the first grid: {error}");
+        assert!(error.contains("1x4"), "the second grid: {error}");
+        assert!(error.contains("frame 2"), "the frame number: {error}");
+    }
+
+    #[test]
+    fn a_segmentation_over_mixed_orientation_or_spacing_is_refused() {
+        // One Segmentation records frame 1's Plane Orientation and one Pixel
+        // Measures spacing, so frames that share rows/cols but differ in
+        // orientation or spacing must be refused before any mask is read.
+        // Source bit depth is NOT part of the shared grid: the SEG writer
+        // emits one-bit masks and never reads the source's own width.
+        let base = crate::pixels::Geometry {
+            rows: 2,
+            cols: 2,
+            samples: 1,
+            bits_allocated: 8,
+            bits_stored: 8,
+            frames: 1,
+            inverted: false,
+            signed: false,
+        };
+        let mut sixteen = base;
+        sixteen.bits_allocated = 16;
+        sixteen.bits_stored = 16;
+        let meta = vec![frame_meta(0, base), frame_meta(1, sixteen)];
+        check_segmentation_grid(&meta).expect("mixed source bit depth is accepted");
+
+        let mut signed = base;
+        signed.signed = true;
+        let meta = vec![frame_meta(0, base), frame_meta(1, signed)];
+        check_segmentation_grid(&meta).expect("mixed source sign is accepted");
+
+        let mut turned = frame_meta(1, base);
+        turned.orientation = Some([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let meta = vec![frame_meta(0, base), turned];
+        let error = check_segmentation_grid(&meta).expect_err("mixed orientations are refused");
+        assert!(error.contains("plane"), "the orientation mismatch: {error}");
+
+        let mut spaced = frame_meta(1, base);
+        spaced.pixel_spacing = Some([2.0, 2.0]);
+        let meta = vec![frame_meta(0, base), spaced];
+        let error = check_segmentation_grid(&meta).expect_err("mixed spacings are refused");
+        assert!(error.contains("spacing"), "the spacing mismatch: {error}");
+
+        // A uniform stack is the control: same grid, same orientation, same
+        // spacing.
+        let meta = vec![frame_meta(0, base), frame_meta(1, base)];
+        check_segmentation_grid(&meta).expect("a uniform stack is accepted");
+    }
+
+    #[test]
+    fn a_segmentation_spanning_two_frames_of_reference_is_refused() {
+        // A.51.1: one Segmentation shares one Frame of Reference. Two series
+        // that share the in-plane grid but declare different (0020,0052)
+        // values would both be stamped with the FIRST UID `store_segmentation`
+        // copies, placing the second series' masks in the wrong coordinate
+        // system. All-None and all-same stacks stay accepted.
+        let geometry = crate::pixels::Geometry {
+            rows: 2,
+            cols: 2,
+            samples: 1,
+            bits_allocated: 8,
+            bits_stored: 8,
+            frames: 1,
+            inverted: false,
+            signed: false,
+        };
+        let mut first = frame_meta(0, geometry);
+        first.frame_of_reference = Some("1.2.3.4.5.1".to_string());
+        let mut second = frame_meta(1, geometry);
+        second.frame_of_reference = Some("1.2.3.4.5.2".to_string());
+        let error = check_segmentation_grid(&[first, second])
+            .expect_err("two frames of reference are refused");
+        assert!(error.contains("reference"), "{error}");
+
+        // One shared UID is the control, and so is an all-None stack.
+        let mut same = frame_meta(1, geometry);
+        same.frame_of_reference = Some("1.2.3.4.5.1".to_string());
+        check_segmentation_grid(&[frame_meta(0, geometry), same])
+            .expect("one shared frame of reference is accepted");
+        check_segmentation_grid(&[frame_meta(0, geometry), frame_meta(1, geometry)])
+            .expect("an all-None stack is accepted");
+    }
+
+    #[test]
+    fn a_volume_refuses_two_series_even_with_identical_geometry() {
+        // Two CT series with the same geometry are two acquisitions, not one
+        // stack; the volume path would glue them by geometry alone, and the
+        // result concatenates voxels the source never contiguated. The
+        // per-frame handoff keeps its own order and is not affected.
+        let geometry = crate::pixels::Geometry {
+            rows: 2,
+            cols: 2,
+            samples: 1,
+            bits_allocated: 8,
+            bits_stored: 8,
+            frames: 1,
+            inverted: false,
+            signed: false,
+        };
+        let mut first = frame_meta(0, geometry);
+        first.series_uid = "2.25.100".to_string();
+        let mut second = frame_meta(1, geometry);
+        second.series_uid = "2.25.200".to_string();
+        let meta = vec![first, second];
+        let owned = vec![vec![0u8, 0, 0, 0], vec![1u8, 0, 0, 0]];
+        let error = assemble_volume_from_frames(&meta, &owned, 1024)
+            .expect_err("two series are not one volume");
+        assert!(
+            matches!(
+                error,
+                crate::abi::volume::VolumeError::SeriesMismatch { frame: 2 }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_mixed_grid_is_refused_in_the_pre_storage_validation() {
+        // The grid check used to run inside `store_segmentation`, AFTER
+        // `store_boxes` had already written every overlay - so a mixed-grid
+        // run left PR objects with no segmentation and no reference. It now
+        // lives in the pre-storage pass, the one place every refusal fires
+        // before the first store_instance. The check is a SEGMENTATION rule
+        // (one Rows/Columns pair, PS3.3 C.8.20.2): a PR or SR is drawn
+        // per-frame, so its geometry may differ per frame and the check must
+        // not fire for a result with no `seg` block.
+        let grid_2x2 = crate::pixels::Geometry {
+            rows: 2,
+            cols: 2,
+            samples: 1,
+            bits_allocated: 8,
+            bits_stored: 8,
+            frames: 1,
+            inverted: false,
+            signed: false,
+        };
+        let grid_1x4 = crate::pixels::Geometry {
+            rows: 4,
+            cols: 1,
+            ..grid_2x2
+        };
+        let meta = vec![frame_meta(0, grid_2x2), frame_meta(1, grid_1x4)];
+        let seg = crate::abi::schema::parse(
+            br#"{"protocol": {"name": "clinfer-abi", "version": 2},
+                 "producer": {"script": "s.py"},
+                 "seg": {"segments": [{"label": "M",
+                                       "category": {"code": "c", "scheme": "s", "meaning": "m"},
+                                       "type": {"code": "c", "scheme": "s", "meaning": "m"}}],
+                         "files": [{"file": "0001.mask", "frame": 1},
+                                   {"file": "0002.mask", "frame": 2}]}}"#,
+            crate::abi::schema::DEFAULT_MAX_RESULT_BYTES,
+        )
+        .expect("a valid segmented result");
+        let error = validate_result_before_storage(&seg, &meta, &model("m"))
+            .expect_err("a mixed grid is refused before storage");
+        assert!(error.contains("2x2"), "the first grid: {error}");
+        assert!(error.contains("1x4"), "the second grid: {error}");
+
+        // A result WITHOUT a seg block is not one segmentation: a PR drawn on
+        // two frames of different sizes is a per-frame graphic, not a shared
+        // Rows/Columns pair, so the grid check must accept it.
+        let pr = crate::abi::schema::parse(
+            br#"{"protocol": {"name": "clinfer-abi", "version": 2},
+                 "producer": {"script": "s.py"},
+                 "pr": {"boxes": []}}"#,
+            crate::abi::schema::DEFAULT_MAX_RESULT_BYTES,
+        )
+        .expect("a valid PR result");
+        validate_result_before_storage(&pr, &meta, &model("m"))
+            .expect("a per-frame PR over mixed grids is accepted");
+    }
+
+    #[test]
+    fn an_invalid_mask_byte_is_refused_before_any_store() {
+        // The packing used to run inside `store_segmentation`, AFTER the
+        // overlays were stored, so a mask with an invalid byte (a value other
+        // than 0/1) failed the workitem while the study already held its
+        // overlays. Packing now runs in the pre-storage pass, so the refusal
+        // fires before the first store and leaves nothing partial.
+        let geometry = crate::pixels::Geometry {
+            rows: 2,
+            cols: 2,
+            samples: 1,
+            bits_allocated: 8,
+            bits_stored: 8,
+            frames: 1,
+            inverted: false,
+            signed: false,
+        };
+        let meta = vec![frame_meta(0, geometry), frame_meta(1, geometry)];
+        let parent = std::env::temp_dir().join(format!(
+            "clinfer-seg-pack-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        std::fs::create_dir_all(&parent).expect("workdir");
+        // Frame 1 is valid; frame 2 carries a byte of 2, which is neither a
+        // background 0 nor a foreground 1.
+        std::fs::write(parent.join("0001.mask"), [0u8, 0, 0, 0]).expect("frame 1 mask");
+        std::fs::write(parent.join("0002.mask"), [0u8, 0, 2, 0]).expect("frame 2 mask");
+        let built = crate::abi::workdir::Workdir {
+            path: parent.clone(),
+            frames: 2,
+            bytes: 8,
+            seed: String::new(),
+        };
+        let result = crate::abi::schema::parse(
+            br#"{"protocol": {"name": "clinfer-abi", "version": 2},
+                 "producer": {"script": "s.py"},
+                 "seg": {"segments": [{"label": "M",
+                                       "category": {"code": "c", "scheme": "s", "meaning": "m"},
+                                       "type": {"code": "c", "scheme": "s", "meaning": "m"}}],
+                         "files": [{"file": "0001.mask", "frame": 1},
+                                   {"file": "0002.mask", "frame": 2}]}}"#,
+            crate::abi::schema::DEFAULT_MAX_RESULT_BYTES,
+        )
+        .expect("a valid segmented result");
+        let seg = result.seg.as_ref().expect("a seg block");
+        let error = pack_segmentation_frames(seg, &meta, &built)
+            .expect_err("an invalid mask byte is refused at pack time");
+        assert!(
+            error.contains("frame 2"),
+            "the failing frame is named: {error}"
+        );
+        assert!(error.contains("pixel"), "the byte is named: {error}");
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]

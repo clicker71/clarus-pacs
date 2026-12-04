@@ -7,7 +7,7 @@ import logging
 import os
 from urllib.parse import urlsplit
 
-VERSION = "0.3.4-beta"
+VERSION = "0.3.5-beta"
 
 
 class ConfParser:

@@ -96,11 +96,10 @@ import pathlib
 import sys
 
 import numpy as np
+import params
 import skimage.measure
 import skimage.transform
 import torch
-
-import params
 
 # The model's input geometry and normalisation window, from its own forward
 # pass: fix_resolution(..., 512) then (x + 1024) / 2048. Part of WHAT THE
@@ -476,7 +475,7 @@ def process_batch(workdir):
         )
 
     document = {
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {
             "script": "SR-DX-torchxrayvision-regions.py",
             "script_version": "1.0.0",

@@ -180,7 +180,7 @@ jobs:
         run: |
           cat > ctx/Dockerfile.clbridge <<'EOF'
           FROM python:3.12-slim
-          RUN pip install --no-cache-dir pynetdicom pydicom requests prometheus_client
+          RUN pip install --no-cache-dir pynetdicom pydicom requests httpx prometheus_client
           COPY clbridge.py clbridge.conf sop_classes.yaml printers.yaml peers.conf /app/
           WORKDIR /app
           EXPOSE 8104 8105

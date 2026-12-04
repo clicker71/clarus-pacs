@@ -180,12 +180,15 @@ fn blob_workdir(parent: &Path) -> workdir::Workdir {
         width: SIDE as u32,
         height: SIDE as u32,
         bits: 16,
+        bits_stored: 16,
         signed: false,
         photometric: "MONOCHROME2",
         pixel_spacing: Some([0.16, 0.16]),
         slice_spacing: Some(1.0),
         position: Some([0.0, 0.0, 0.0]),
         orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        rescale: None,
+        modality_lut_sequence: false,
     }];
 
     workdir::build(

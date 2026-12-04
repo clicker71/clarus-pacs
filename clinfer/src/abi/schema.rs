@@ -18,7 +18,17 @@ use crate::json::Json;
 pub const PROTOCOL_NAME: &str = "clinfer-abi";
 
 /// The only protocol version this build speaks.
-pub const PROTOCOL_VERSION: u64 = 1;
+///
+/// Version 2 changed what the bytes of a `seg.files[]` file MEAN: version 1
+/// carried a bit-packed plane (`numpy.packbits(..., bitorder="little")`,
+/// `ceil(rows*cols/8)` bytes) and version 2 carries one UNPACKED byte per
+/// pixel, value 0 or 1, `rows*cols` bytes. The document around it is
+/// unchanged, so a v1 producer's `result.json` would still parse - and its
+/// masks would then be read as a quarter of their real size, laid over the
+/// wrong pixels. A silent misread of a mask is worse than a refused run, so
+/// the version moves and a v1 producer is told which version this build
+/// speaks.
+pub const PROTOCOL_VERSION: u64 = 2;
 
 /// The largest `result.json` accepted when the model declares no budget, in
 /// bytes (64 MiB).
@@ -292,6 +302,12 @@ pub struct Segment {
 }
 
 /// One mask file for one frame.
+///
+/// The file holds one UNPACKED plane per declared segment, in segment order:
+/// `rows * cols` bytes each, one byte per pixel, value 0 for background and 1
+/// for the segment (protocol version 2). clinfer owns the packing into the
+/// PS3.5 8.1 bit planes, so a producer never decides a bit order - the one
+/// rule the seam exists to keep in one place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegFile {
     /// A name inside the workdir, never a path.
@@ -2182,7 +2198,7 @@ mod tests {
 
     /// The smallest valid document: protocol, producer, and nothing else.
     const EMPTY: &str = r#"{
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {"script": "clahe.py"}
     }"#;
 
@@ -2222,7 +2238,7 @@ mod tests {
     /// A document with one finding and one measurement, the shape a
     /// classifier like torchxrayvision produces.
     const MEASURED: &str = r#"{
-        "protocol": {"name": "clinfer-abi", "version": 1},
+        "protocol": {"name": "clinfer-abi", "version": 2},
         "producer": {"script": "cxr10.py", "model": "densenet121-res224-all", "model_version": "1.5.4"},
         "measurements": {
             "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2257,7 +2273,7 @@ mod tests {
         // A block without a unit cannot be interpreted: 0.62 is a
         // probability, 0.62 of a percent and 0.62 of a millimetre differ.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {"groups": [{
                 "finding": {"code": "1", "scheme": "DCM", "meaning": "F"},
@@ -2276,7 +2292,7 @@ mod tests {
         // clinfer never invents a number: an M NUM may be sent without a
         // value only for failure, which is not what a missing key means.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2295,7 +2311,7 @@ mod tests {
         // A value sent as a STRING would otherwise reach the writer and be
         // re-emitted as whatever the string happened to be.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2312,7 +2328,7 @@ mod tests {
     #[test]
     fn the_measurement_threshold_is_optional() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2332,7 +2348,7 @@ mod tests {
     #[test]
     fn a_measurement_region_is_optional_and_absent_by_default() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2353,7 +2369,7 @@ mod tests {
     #[test]
     fn a_closed_outline_parses_with_its_points_in_order() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2389,7 +2405,7 @@ mod tests {
         // with the reason and the fix, rather than accepted and written out
         // as a value a strict reader would reject.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2415,7 +2431,7 @@ mod tests {
         // Two points are a line, not an area: the only shape this ABI accepts
         // is a closed outline, which needs a ring.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2435,7 +2451,7 @@ mod tests {
     #[test]
     fn a_region_point_that_is_not_a_pair_is_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2459,7 +2475,7 @@ mod tests {
         for kind in ["POINT", "CIRCLE", "ELLIPSE", "MULTIPOINT", "polyline"] {
             let text = format!(
                 r#"{{
-                "protocol": {{"name": "clinfer-abi", "version": 1}},
+                "protocol": {{"name": "clinfer-abi", "version": 2}},
                 "producer": {{"script": "s.py"}},
                 "measurements": {{
                     "unit": {{"code": "1", "scheme": "UCUM", "meaning": "no units"}},
@@ -2486,7 +2502,7 @@ mod tests {
         ] {
             let text = format!(
                 r#"{{
-                "protocol": {{"name": "clinfer-abi", "version": 1}},
+                "protocol": {{"name": "clinfer-abi", "version": 2}},
                 "producer": {{"script": "s.py"}},
                 "measurements": {{
                     "unit": {{"code": "1", "scheme": "UCUM", "meaning": "no units"}},
@@ -2506,7 +2522,7 @@ mod tests {
     fn pr_with_contours(contours: &str) -> String {
         format!(
             r#"{{
-            "protocol": {{"name": "clinfer-abi", "version": 1}},
+            "protocol": {{"name": "clinfer-abi", "version": 2}},
             "producer": {{"script": "s.py"}},
             "pr": {{"boxes": [], "contours": [{contours}]}}
         }}"#
@@ -2549,7 +2565,7 @@ mod tests {
         // entirely. The live run caught the previous parser refusing this
         // shape with "pr.boxes: missing required key".
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "pr": {"contours": [{"label": "Left Lung", "points": [[1,2],[3,4],[1,2]]}]}
         }"#;
@@ -2568,7 +2584,7 @@ mod tests {
         // The wire contract is additive: a processor that emits only boxes
         // is exactly as valid as it was before contours existed.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "pr": {"boxes": [{"label": "Nodule", "confidence": 0.9,
                               "x1": 1, "y1": 2, "x2": 3, "y2": 4}]}
@@ -2620,7 +2636,7 @@ mod tests {
     #[test]
     fn an_unknown_key_in_the_pr_block_is_still_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "pr": {"boxes": [], "regions": []}
         }"#;
@@ -2638,7 +2654,7 @@ mod tests {
     #[test]
     fn an_unknown_key_in_a_region_is_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2662,7 +2678,7 @@ mod tests {
     #[test]
     fn a_region_point_is_never_coerced_from_a_string() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2685,7 +2701,7 @@ mod tests {
     #[test]
     fn an_empty_group_list_is_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2699,7 +2715,7 @@ mod tests {
     #[test]
     fn a_group_with_no_measurement_is_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2716,7 +2732,7 @@ mod tests {
     #[test]
     fn a_group_without_a_finding_is_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2732,7 +2748,7 @@ mod tests {
         // The schema is strict everywhere: a misspelled "units" must not
         // silently become a block with no unit.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "units": {"code": "1", "scheme": "UCUM", "meaning": "no units"},
@@ -2749,7 +2765,7 @@ mod tests {
     #[test]
     fn an_explicit_measurement_concept_overrides_the_default() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py"},
             "measurements": {
                 "unit": {"code": "%", "scheme": "UCUM", "meaning": "Percent"},
@@ -2778,7 +2794,7 @@ mod tests {
         // The two blocks are independent: a model may answer in prose AND
         // emit numbers, and each goes to its own document.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "s.py", "model": "m", "model_version": "1"},
             "sr": {"text": "No acute finding."},
             "measurements": {
@@ -2835,7 +2851,7 @@ mod tests {
 
     #[test]
     fn a_missing_producer_is_refused_by_name() {
-        let text = r#"{"protocol": {"name": "clinfer-abi", "version": 1}}"#;
+        let text = r#"{"protocol": {"name": "clinfer-abi", "version": 2}}"#;
         let err = parse(text.as_bytes()).expect_err("no producer");
         assert_eq!(err.at, "producer");
     }
@@ -2843,7 +2859,7 @@ mod tests {
     #[test]
     fn a_producer_without_a_script_is_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"model": "yolo"}
         }"#;
         let err = parse(text.as_bytes()).expect_err("no script");
@@ -2853,12 +2869,22 @@ mod tests {
     #[test]
     fn a_future_protocol_version_names_both_versions() {
         // A version mismatch that parsed would be worse than one that does
-        // not, so the message has to say which side to change.
-        let text = EMPTY.replace("\"version\": 1", "\"version\": 2");
+        // not, so the message has to say which side to change. The document is
+        // edited to ONE past what this build speaks rather than to a literal:
+        // a literal stopped being "future" the moment the mask encoding moved
+        // this build to version 2, and the test then proved nothing.
+        let future = PROTOCOL_VERSION + 1;
+        let text = EMPTY.replace(
+            &format!("\"version\": {PROTOCOL_VERSION}"),
+            &format!("\"version\": {future}"),
+        );
         let err = parse(text.as_bytes()).expect_err("wrong version");
         assert_eq!(err.at, "protocol.version");
-        assert!(err.message.contains("version 2"), "{err}");
-        assert!(err.message.contains("version 1"), "{err}");
+        assert!(err.message.contains(&format!("version {future}")), "{err}");
+        assert!(
+            err.message.contains(&format!("version {PROTOCOL_VERSION}")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2871,7 +2897,7 @@ mod tests {
     #[test]
     fn a_box_list_round_trips() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "detect.py", "model": "yolo11n", "model_version": "2026.1",
                          "seed": "42", "script_version": "1.0.0"},
             "pr": {"boxes": [
@@ -2899,7 +2925,7 @@ mod tests {
     #[test]
     fn a_box_missing_a_coordinate_is_refused_at_its_path() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "pr": {"boxes": [{"label": "A", "x1": 1, "y1": 2, "x2": 3}]}
         }"#;
@@ -2910,7 +2936,7 @@ mod tests {
     #[test]
     fn a_box_with_a_non_numeric_coordinate_is_refused_at_its_path() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "pr": {"boxes": [{"label": "A", "x1": "left", "y1": 2, "x2": 3, "y2": 4}]}
         }"#;
@@ -2924,7 +2950,7 @@ mod tests {
         // The common processor is a per-frame detector handed one frame, so
         // omitting the frame is the normal case and must not be an error.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "pr": {"boxes": [{"label": "A", "x1": 1, "y1": 2, "x2": 3, "y2": 4}]}
         }"#;
@@ -2939,7 +2965,7 @@ mod tests {
         // overlay per frame that HAS boxes, so the grouping is the
         // contract, not a convenience.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "pr": {"boxes": [
                 {"label": "OnOne", "x1": 1, "y1": 2, "x2": 3, "y2": 4},
@@ -2974,7 +3000,7 @@ mod tests {
         for bad in ["0", "-1", "1.5"] {
             let text = format!(
                 r#"{{
-                    "protocol": {{"name": "clinfer-abi", "version": 1}},
+                    "protocol": {{"name": "clinfer-abi", "version": 2}},
                     "producer": {{"script": "x.py"}},
                     "pr": {{"boxes": [{{"label": "A", "frame": {bad},
                                         "x1": 1, "y1": 2, "x2": 3, "y2": 4}}]}}
@@ -2993,7 +3019,7 @@ mod tests {
         // `max_box_frame` is what the worker checks a study's frame count
         // against, so "no boxes" must be distinguishable from "frame 1".
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "pr": {"boxes": []}
         }"#;
@@ -3004,7 +3030,7 @@ mod tests {
     #[test]
     fn an_empty_pr_block_is_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "pr": {}
         }"#;
@@ -3015,7 +3041,7 @@ mod tests {
     #[test]
     fn an_sr_block_carries_its_text_verbatim() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "sr_llm.py"},
             "sr": {"text": "Очаговых изменений не выявлено."}
         }"#;
@@ -3031,7 +3057,7 @@ mod tests {
     #[test]
     fn a_derived_block_names_its_files() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "clahe.py"},
             "derived": {"files": [{"file": "0001.png.raw"}, {"file": "0002.png.raw"}]}
         }"#;
@@ -3052,7 +3078,7 @@ mod tests {
         // The relaxed rule: DICOM allows any size, so upscale, downscale
         // and crop are all legal and the processor declares what it made.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "upscale.py"},
             "derived": {"files": [{"file": "0001.raw", "width": 1024, "height": 1024}]}
         }"#;
@@ -3070,7 +3096,7 @@ mod tests {
         for (field, value) in [("width", "0"), ("height", "-4"), ("width", "12.5")] {
             let text = format!(
                 r#"{{
-                    "protocol": {{"name": "clinfer-abi", "version": 1}},
+                    "protocol": {{"name": "clinfer-abi", "version": 2}},
                     "producer": {{"script": "x.py"}},
                     "derived": {{"files": [{{"file": "a.raw", "{field}": {value}}}]}}
                 }}"#
@@ -3087,7 +3113,7 @@ mod tests {
         // The strictness rule applies to every block. This one used to be
         // the exception: an unknown key there was silently ignored.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "derived": {"filez": []}
         }"#;
@@ -3111,7 +3137,7 @@ mod tests {
         ] {
             let text = format!(
                 r#"{{
-                    "protocol": {{"name": "clinfer-abi", "version": 1}},
+                    "protocol": {{"name": "clinfer-abi", "version": 2}},
                     "producer": {{"script": "x.py"}},
                     "derived": {{"files": [{{"file": "{name}"}}]}}
                 }}"#
@@ -3129,7 +3155,7 @@ mod tests {
         // One processor is one pipeline stage, and its result may cover
         // every kind at once - the contract does not force a choice.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "all.py"},
             "pr": {"boxes": [{"label": "A", "x1": 0, "y1": 0, "x2": 1, "y2": 1}]},
             "sr": {"text": "one finding"},
@@ -3217,7 +3243,7 @@ mod tests {
         // block whose text is blank carries nothing, so it must not be
         // mistaken for content the way a non-empty string would be.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "sr": {"text": "   \n  "}
         }"#;
@@ -3229,7 +3255,7 @@ mod tests {
     #[test]
     fn an_empty_box_list_is_not_a_box_result() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "pr": {"boxes": []}
         }"#;
@@ -3248,7 +3274,7 @@ mod tests {
     fn seg_document(segments: &str, files: &str) -> String {
         format!(
             r#"{{
-                "protocol": {{"name": "clinfer-abi", "version": 1}},
+                "protocol": {{"name": "clinfer-abi", "version": 2}},
                 "producer": {{"script": "threshold_seg.py"}},
                 "seg": {{"segments": [{segments}], "files": [{files}]}}
             }}"#
@@ -3423,7 +3449,7 @@ mod tests {
     #[test]
     fn a_seg_block_with_an_unknown_key_is_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "seg": {"labelz": 1}
         }"#;
@@ -3482,7 +3508,7 @@ mod tests {
         // both are refused rather than stored as an object with nothing in
         // it.
         let absent = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "seg": {"segments": []}
         }"#;
@@ -3495,7 +3521,7 @@ mod tests {
         assert!(err.message.contains("at least one"), "{err}");
 
         let no_segments = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "x.py"},
             "seg": {"files": [{"file": "a.mask"}]}
         }"#;
@@ -3509,7 +3535,7 @@ mod tests {
     fn stl_document(file: &str) -> String {
         format!(
             r#"{{
-                "protocol": {{"name": "clinfer-abi", "version": 1}},
+                "protocol": {{"name": "clinfer-abi", "version": 2}},
                 "producer": {{"script": "stl_mesh.py"}},
                 "stl": {{"file": {file}}}
             }}"#
@@ -3529,7 +3555,7 @@ mod tests {
         // `file` names the mesh. An absent key is a processor that thinks
         // it returned a surface and did not.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "stl_mesh.py"},
             "stl": {}
         }"#;
@@ -3544,7 +3570,7 @@ mod tests {
         // and a result with only a surface is still something (the
         // emptiness rule decides whether a cycle produced anything).
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "boxes.py"},
             "pr": {"boxes": [{"label": "A", "x1": 1, "y1": 1, "x2": 2, "y2": 2}]}
         }"#;
@@ -3606,7 +3632,7 @@ mod tests {
     fn rtstruct_document(rois: &str) -> String {
         format!(
             r#"{{
-                "protocol": {{"name": "clinfer-abi", "version": 1}},
+                "protocol": {{"name": "clinfer-abi", "version": 2}},
                 "producer": {{"script": "totalseg.py"}},
                 "rtstruct": {{"label": "TOTALSEG", "rois": [{rois}]}}
             }}"#
@@ -3653,7 +3679,7 @@ mod tests {
         // per frame, so "no boxes here" is a per-frame statement, whereas a
         // structure set with no ROIs is not an object at all.
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "totalseg.py"},
             "rtstruct": {"label": "TOTALSEG", "rois": []}
         }"#;
@@ -3665,7 +3691,7 @@ mod tests {
     #[test]
     fn an_rtstruct_block_without_a_label_is_refused() {
         let text = r#"{
-            "protocol": {"name": "clinfer-abi", "version": 1},
+            "protocol": {"name": "clinfer-abi", "version": 2},
             "producer": {"script": "totalseg.py"},
             "rtstruct": {"rois": [ROIS]}
         }"#

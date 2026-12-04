@@ -11,10 +11,13 @@
 //!
 //! # What is NOT in the document
 //!
-//! `match`, `runtime` and `outputs` are clinfer-only and never appear. That
-//! is a rule rather than an omission: the served document is the model's
-//! declaration to the WORLD, and a workdir path or a Python interpreter in it
-//! is deployment detail leaking into a capability statement.
+//! `match` and `runtime` are clinfer-only and never appear. That is a rule
+//! rather than an omission: the served document is the model's declaration
+//! to the WORLD, and a workdir path or a Python interpreter in it is
+//! deployment detail leaking into a capability statement. `outputs` is
+//! different: `series_description` is capability - the "description of the
+//! result content" a consumer asks for - and IS served as the result-content
+//! extension, while the rest of an output stays internal.
 //!
 //! # Written by hand
 //!
@@ -29,7 +32,7 @@
 //! shape instead of collapsing to text at parse time.
 
 use crate::models::Models;
-use crate::models::schema::{Model, Parameter, ParameterType, Value};
+use crate::models::schema::{Choice, Model, Parameter, ParameterType, Value};
 
 /// The file names of the extension StructureDefinitions, resolved against the
 /// configured extension base URL (`fhir.extension_base` in the configuration;
@@ -39,6 +42,7 @@ use crate::models::schema::{Model, Parameter, ParameterType, Value};
 /// the base is a deployment setting rather than a constant.
 const ANATOMY_DEFINITION: &str = "clinfer-input-anatomy.json";
 const OUTPUT_DEFINITION: &str = "clinfer-output-sop-classes.json";
+const RESULT_CONTENT_DEFINITION: &str = "clinfer-output-result-content.json";
 const PROVIDER_DEFINITION: &str = "clinfer-provider.json";
 
 /// The absolute canonical URL of one extension definition.
@@ -89,12 +93,22 @@ pub fn questionnaire(model: &Model, extension_base: &str) -> String {
         out.push(']');
     }
     push_extensions(&mut out, model, extension_base);
+    // A parameter's Concept Name carries the procedure's coding scheme, not a
+    // local constant: the DICOM wire (0074,1210) writes the designator from
+    // `procedure_code`, so the FHIR item code must map that SAME scheme for
+    // the scheme to round-trip. A model with no procedure code has no wire
+    // scheme to echo and falls back to the local parameter URN.
+    let parameter_system = model
+        .procedure_code
+        .as_ref()
+        .map(|code| coding_system(&code.scheme))
+        .unwrap_or_else(|| LOCAL_PARAMETER_SCHEME.to_string());
     out.push_str(",\"item\":[");
     for (index, parameter) in model.parameters.iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
-        push_item(&mut out, parameter);
+        push_item(&mut out, parameter, &parameter_system);
     }
     out.push_str("]}");
     out
@@ -160,6 +174,24 @@ fn push_extensions(out: &mut String, model: &Model, extension_base: &str) {
         value.push('}');
         extensions.push(value);
     }
+    // The result-content description is what an AISPro consumer reads as the
+    // "description of the result content": one extension per output, each
+    // carrying the series description as `valueString`. `kind` is not served:
+    // it names an encoder, and a single valueString carries one value, so the
+    // description alone is the smallest retrievable shape.
+    for output in &model.outputs {
+        if let Some(series_description) = &output.series_description
+            && !series_description.is_empty()
+        {
+            let result_url = extension_url(extension_base, RESULT_CONTENT_DEFINITION);
+            let mut value = String::from("{\"url\":");
+            push_string(&mut value, &result_url);
+            value.push_str(",\"valueString\":");
+            push_string(&mut value, series_description);
+            value.push('}');
+            extensions.push(value);
+        }
+    }
     if extensions.is_empty() {
         return;
     }
@@ -191,7 +223,7 @@ fn push_codeable(out: &mut String, system: &str, code: &str, display: Option<&st
 }
 
 /// One `Questionnaire.item`.
-fn push_item(out: &mut String, parameter: &Parameter) {
+fn push_item(out: &mut String, parameter: &Parameter, system: &str) {
     out.push_str("{\"linkId\":");
     push_string(out, &parameter.code);
     out.push_str(",\"type\":");
@@ -203,18 +235,14 @@ fn push_item(out: &mut String, parameter: &Parameter) {
     push_string(out, parameter.text.as_deref().unwrap_or(&parameter.code));
     // `required` is true for every parameter: a parameter the model reads is
     // a parameter the requester has to state, or the model's own default
-    // applies - and the default IS stated in `initial` below, so the item is
-    // never left unanswered by a consumer that honours `initial`.
-    out.push_str(",\"required\":false");
+    // applies - and the default IS stated below (in `initial`, or on the
+    // matching `answerOption` as `initialSelected`), so the item is never
+    // left unanswered by a consumer that honours it.
+    out.push_str(",\"required\":true");
     out.push_str(",\"repeats\":");
     out.push_str(if parameter.repeats { "true" } else { "false" });
     out.push_str(",\"code\":[");
-    push_codeable(
-        out,
-        LOCAL_PARAMETER_SCHEME,
-        &parameter.code,
-        parameter.text.as_deref(),
-    );
+    push_codeable(out, system, &parameter.code, parameter.text.as_deref());
     out.push(']');
     if !parameter.options.is_empty() {
         out.push_str(",\"answerOption\":[");
@@ -228,11 +256,23 @@ fn push_item(out: &mut String, parameter: &Parameter) {
                 out.push_str(",\"display\":");
                 push_string(out, display);
             }
-            out.push_str("}}");
+            out.push('}');
+            // que-11: a choice default is the matching option's
+            // `initialSelected`, never a separate `initial`.
+            if let Some(default) = &parameter.default
+                && option_is_default(option, default)
+            {
+                out.push_str(",\"initialSelected\":true");
+            }
+            out.push('}');
         }
         out.push(']');
     }
-    if let Some(default) = &parameter.default {
+    // que-11: `initial` is absent when `answerOption` is present; a choice
+    // default was written as `initialSelected` above.
+    if let Some(default) = &parameter.default
+        && parameter.options.is_empty()
+    {
         // `initial` is a list of items, one per answer; a list default is
         // one entry per value, which is what `repeats: true` means.
         out.push_str(",\"initial\":[");
@@ -250,6 +290,19 @@ fn push_item(out: &mut String, parameter: &Parameter) {
         out.push(']');
     }
     out.push('}');
+}
+
+/// Whether the option carries the parameter's default: the answerOption to
+/// mark `initialSelected` (que-11 replaces a separate `initial` with it).
+fn option_is_default(option: &Choice, default: &Value) -> bool {
+    let code = &option.value;
+    match default {
+        Value::Text(value) => value == code,
+        Value::List(items) => items
+            .iter()
+            .any(|item| matches!(item, Value::Text(value) if value == code)),
+        _ => false,
+    }
 }
 
 /// One answer in `initial`: the value property is named after the item type,
@@ -314,12 +367,16 @@ impl Value {
     }
 }
 
-/// The `Coding.system` the model files' own parameter Code Values live in.
+/// The `Coding.system` a parameter item falls back to when the model has no
+/// procedure code.
 ///
 /// A local parameter code (`CLIP_LIMIT`) is not a SNOMED concept, so the
 /// served item code names a URN namespace this deployment owns rather than
 /// pretending it is one. A URN is an identifier, not an address: it does not
-/// resolve and an administrator never has to configure DNS for it.
+/// resolve and an administrator never has to configure DNS for it. When the
+/// model HAS a procedure code, the item shares that code's scheme mapped
+/// through [`coding_system`], so a consumer can round-trip it to the DICOM
+/// designator; this constant is then only the no-procedure-code fallback.
 pub const LOCAL_PARAMETER_SCHEME: &str = "urn:clarus:codes:parameter";
 
 /// A `Bundle` of Questionnaires: the answer `GET {base}/Questionnaire` gives.
@@ -409,4 +466,185 @@ fn push_string(out: &mut String, value: &str) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conf::Match;
+    use crate::models::schema::{Choice, Code, InputRequirements, Output, OutputCapabilities};
+
+    #[test]
+    fn a_choice_default_is_initial_selected_not_initial() {
+        let model = Model {
+            id: "proc".to_string(),
+            enabled: true,
+            title: None,
+            description: None,
+            provider: None,
+            procedure_code: None,
+            input_requirements: InputRequirements::default(),
+            output_capabilities: OutputCapabilities::default(),
+            parameters: vec![Parameter {
+                code: "ALGORITHM".to_string(),
+                r#type: ParameterType::Choice,
+                default: Some(Value::Text("clahe".to_string())),
+                min: None,
+                max: None,
+                options: vec![
+                    Choice {
+                        value: "clahe".to_string(),
+                        display: Some("CLAHE".to_string()),
+                    },
+                    Choice {
+                        value: "none".to_string(),
+                        display: None,
+                    },
+                ],
+                repeats: false,
+                text: None,
+            }],
+            r#match: Match::default(),
+            runtime: None,
+            outputs: vec![],
+        };
+        let json = questionnaire(&model, "http://example.org/fhir");
+        assert!(
+            json.contains("\"initialSelected\":true"),
+            "the matching answerOption is marked initialSelected: {json}"
+        );
+        assert!(
+            !json.contains("\"initial\":"),
+            "que-11: no separate initial when answerOption is present: {json}"
+        );
+        assert!(
+            json.contains("\"required\":true"),
+            "an item is required: {json}"
+        );
+        assert!(
+            !json.contains("\"required\":false"),
+            "no item may claim it is not required: {json}"
+        );
+    }
+
+    #[test]
+    fn a_parameter_item_code_shares_the_procedure_codes_scheme() {
+        let model = Model {
+            id: "proc".to_string(),
+            enabled: true,
+            title: None,
+            description: None,
+            provider: None,
+            procedure_code: Some(Code {
+                value: "IMG-CLAHE".to_string(),
+                scheme: "99CLARUS".to_string(),
+                meaning: None,
+            }),
+            input_requirements: InputRequirements::default(),
+            output_capabilities: OutputCapabilities::default(),
+            parameters: vec![Parameter {
+                code: "CLIP_LIMIT".to_string(),
+                r#type: ParameterType::Decimal,
+                default: None,
+                min: None,
+                max: None,
+                options: vec![],
+                repeats: false,
+                text: None,
+            }],
+            r#match: Match::default(),
+            runtime: None,
+            outputs: vec![],
+        };
+        let json = questionnaire(&model, "http://example.org/fhir");
+        assert!(
+            json.contains("\"system\":\"urn:clarus:scheme:99clarus\""),
+            "the parameter item maps the procedure scheme to a URN: {json}"
+        );
+        assert!(
+            !json.contains("\"system\":\"urn:clarus:codes:parameter\""),
+            "the local parameter URN is only the no-procedure-code fallback: {json}"
+        );
+    }
+
+    #[test]
+    fn an_output_series_description_is_served_as_result_content() {
+        let model = Model {
+            id: "proc".to_string(),
+            enabled: true,
+            title: None,
+            description: None,
+            provider: None,
+            procedure_code: None,
+            input_requirements: InputRequirements::default(),
+            output_capabilities: OutputCapabilities::default(),
+            parameters: vec![],
+            r#match: Match::default(),
+            runtime: None,
+            outputs: vec![Output {
+                kind: "derived".to_string(),
+                series_description: Some("CLAHE".to_string()),
+                profile_version: 1,
+            }],
+        };
+        let json = questionnaire(&model, "http://example.org/fhir");
+        assert!(
+            json.contains("\"url\":\"http://example.org/fhir/clinfer-output-result-content.json\""),
+            "the result-content extension is emitted: {json}"
+        );
+        assert!(
+            json.contains("\"valueString\":\"CLAHE\""),
+            "the series description is carried as valueString: {json}"
+        );
+    }
+
+    #[test]
+    fn an_output_without_series_description_has_no_result_content() {
+        let model = Model {
+            id: "proc".to_string(),
+            enabled: true,
+            title: None,
+            description: None,
+            provider: None,
+            procedure_code: None,
+            input_requirements: InputRequirements::default(),
+            output_capabilities: OutputCapabilities::default(),
+            parameters: vec![],
+            r#match: Match::default(),
+            runtime: None,
+            outputs: vec![],
+        };
+        let json = questionnaire(&model, "http://example.org/fhir");
+        assert!(
+            !json.contains("clinfer-output-result-content"),
+            "no result-content extension when there is no output: {json}"
+        );
+    }
+
+    #[test]
+    fn an_empty_series_description_has_no_result_content() {
+        let model = Model {
+            id: "proc".to_string(),
+            enabled: true,
+            title: None,
+            description: None,
+            provider: None,
+            procedure_code: None,
+            input_requirements: InputRequirements::default(),
+            output_capabilities: OutputCapabilities::default(),
+            parameters: vec![],
+            r#match: Match::default(),
+            runtime: None,
+            outputs: vec![Output {
+                kind: "derived".to_string(),
+                series_description: Some(String::new()),
+                profile_version: 1,
+            }],
+        };
+        let json = questionnaire(&model, "http://example.org/fhir");
+        assert!(
+            !json.contains("clinfer-output-result-content"),
+            "an empty series description is not served: {json}"
+        );
+    }
 }

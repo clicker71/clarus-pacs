@@ -18,8 +18,9 @@
 //! The fixture is a byte prefix of the real instance produced by the
 //! clahe -> upscale cycle, cut at the (7FE0,0010) header. Every element it
 //! contains is complete, the sequence and its delimiters are untouched, and
-//! the pixel payload the header promises is simply absent - nothing this
-//! module reads lives there.
+//! the pixel payload the header promises is simply absent - a truncated
+//! declaration the reader refuses by name rather than treating as an absent
+//! attribute.
 
 use std::path::PathBuf;
 
@@ -29,23 +30,40 @@ fn fixture() -> Vec<u8> {
     std::fs::read(&path).expect("the derived fixture is present")
 }
 
-/// The geometry the live instance declares, read past its own sequence.
+/// The geometry tags that sit AFTER the undefined-length sequence are still
+/// reachable - and the truncated pixel payload that follows them is refused
+/// by name, not read as an absent attribute.
 ///
-/// 1024x1024 at BitsAllocated 8: the numbers the origin served and the
-/// numbers pydicom reads from the same file, so the fixture's own claim and
-/// the reader's answer can be compared instead of the reader's answer being
-/// compared with itself.
+/// The fixture is a byte prefix cut at the (7FE0,0010) header: every element
+/// before the cut is complete, the sequence and its delimiters are untouched,
+/// and only the pixel payload the header promises is absent. A walk that
+/// failed to skip the sequence would report `no Rows`; instead the reader
+/// reaches the Photometric Interpretation after the sequence, and then names
+/// the truncated 1 MiB PixelData declaration when `geometry` confirms the
+/// absent NumberOfFrames. The Rows/Columns/BitsStored assertions live in
+/// `pixels.rs` against a complete in-memory instance.
 #[test]
 fn the_geometry_past_the_undefined_length_sequence_is_read() {
     let bytes = fixture();
-    let geometry = clinfer::pixels::geometry(&bytes).expect("geometry past the sequence");
-    assert_eq!(geometry.rows, 1024, "Rows (0028,0010)");
-    assert_eq!(geometry.cols, 1024, "Columns (0028,0011)");
-    assert_eq!(geometry.bits_allocated, 8, "BitsAllocated (0028,0100)");
-    assert_eq!(geometry.bits_stored, 8, "BitsStored (0028,0101)");
-    assert_eq!(geometry.samples, 1, "SamplesPerPixel (0028,0002)");
-    assert!(!geometry.inverted, "MONOCHROME2, so not inverted");
-    assert!(!geometry.signed, "PixelRepresentation 0, so unsigned");
+    let photometric = clinfer::pixels::photometric_interpretation(&bytes)
+        .expect("the walk stays aligned past the sequence");
+    assert_eq!(
+        photometric.as_deref(),
+        Some("MONOCHROME2"),
+        "Photometric Interpretation (0028,0004) sits after the sequence"
+    );
+
+    let error = clinfer::pixels::geometry(&bytes)
+        .expect_err("a truncated pixel payload must be refused, not read as absent");
+    let message = error.to_string();
+    assert!(
+        message.contains("past the end"),
+        "the refusal names the truncation: {message}"
+    );
+    assert!(
+        !message.contains("no Rows"),
+        "the walk read Rows before the truncated tail: {message}"
+    );
 }
 
 /// The identity, which sits BEFORE the sequence: a walk that stopped at the
@@ -61,13 +79,13 @@ fn the_identity_before_the_sequence_is_still_read() {
         "explicit VR little endian, from the file meta group"
     );
     assert_eq!(
-        sop_class_uid(&bytes).as_deref(),
+        sop_class_uid(&bytes).expect("readable").as_deref(),
         Some("1.2.840.10008.5.1.4.1.1.7"),
         "Secondary Capture, the class the derived encoder writes, without \
          the NUL pad its odd length asked for (PS3.5 6.2)"
     );
     assert_eq!(
-        modality(&bytes).as_deref(),
+        modality(&bytes).expect("readable").as_deref(),
         Some("DX"),
         "carried from the source"
     );

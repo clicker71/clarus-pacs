@@ -123,6 +123,24 @@ enum WalkOutcome {
     Desynced,
 }
 
+/// PS3.5 7.5: which undefined-length construct a delimiter closes. An Item
+/// is closed by (FFFE,E00D) and a Sequence by (FFFE,E0DD); tracking the kind
+/// lets a walker refuse a delimiter that does not match the level it would
+/// close, instead of decrementing the wrong depth.
+#[derive(Clone, Copy, PartialEq)]
+enum OpenKind {
+    Item,
+    Sequence,
+}
+
+/// Depth cap shared by the undefined-length walkers on the frame path.
+///
+/// The stack is a fixed array because these walkers run on the frame read path
+/// and must not heap-allocate (ap101); 64 mirrors the metadata walkers' cap and
+/// costs a 64-byte stack buffer, and deeper nesting is refused as Desynced
+/// rather than followed.
+const MAX_WALK_DEPTH: usize = 64;
+
 /// Phase 1: Explicit VR Little Endian sequential parse.
 ///
 /// Standard DICOM binary layout - walks data elements from offset 132,
@@ -144,14 +162,15 @@ fn find_pixel_data_explicit_vr(header: &[u8]) -> WalkOutcome {
     // Sequence (0088,0200) of PS3.3 C.7.6.1.1.5 is the standard one, a private
     // sequence is another - and those are not the image the caller asked for.
     //
-    // `depth` counts only the levels that a matching delimiter will close:
-    // an undefined-length Item opens one and its (FFFE,E00D) closes it, and an
-    // undefined-length sequence opens one and its (FFFE,E0DD) closes it. A
-    // DEFINED-length Item or sequence has no delimiter at all, so it is not
-    // counted - it is skipped by its length. Counting a defined-length Item
-    // left `depth` permanently above zero, and counting the sequence's E0DD
-    // against a depth the sequence never raised dropped it to zero inside an
-    // outer item, where a nested Pixel Data then looked top level.
+    // `open_kinds` tracks the KIND of every open undefined-length level: an
+    // Item closes at (FFFE,E00D) and a Sequence at (FFFE,E0DD) (PS3.5 7.5).
+    // A DEFINED-length Item or sequence has no delimiter, so it is skipped by
+    // its length, not tracked. A bare depth counter let a mismatched delimiter
+    // close the wrong level, so a nested Pixel Data then looked top level.
+    // The stack is a fixed array because this walker runs on every frame read
+    // and must not heap-allocate (ap101); the cap is `MAX_WALK_DEPTH`, and
+    // deeper nesting is refused as Desynced rather than followed.
+    let mut open_kinds: [OpenKind; MAX_WALK_DEPTH] = [OpenKind::Item; MAX_WALK_DEPTH];
     let mut depth: usize = 0;
 
     while offset + 8 <= data_len {
@@ -174,18 +193,26 @@ fn find_pixel_data_explicit_vr(header: &[u8]) -> WalkOutcome {
                     // change the depth - it is stepped over whole. Only the
                     // undefined-length form opens a level that an E00D closes.
                     if item_len == UNDEFINED_LENGTH {
+                        if depth >= MAX_WALK_DEPTH {
+                            return WalkOutcome::Desynced;
+                        }
+                        open_kinds[depth] = OpenKind::Item;
                         depth += 1;
                         offset += 8;
                     } else {
                         offset = offset.saturating_add(8).saturating_add(item_len);
                     }
                 }
-                0xE00D => {
-                    depth = depth.saturating_sub(1);
-                    offset += 8;
-                }
-                0xE0DD => {
-                    depth = depth.saturating_sub(1);
+                0xE00D | 0xE0DD => {
+                    let expected = if element == 0xE00D {
+                        OpenKind::Item
+                    } else {
+                        OpenKind::Sequence
+                    };
+                    if depth == 0 || open_kinds[depth - 1] != expected {
+                        return WalkOutcome::Desynced;
+                    }
+                    depth -= 1;
                     offset += 8;
                 }
                 _ => offset += 8,
@@ -227,6 +254,10 @@ fn find_pixel_data_explicit_vr(header: &[u8]) -> WalkOutcome {
             // the 32-bit form can express it. An undefined-length SEQUENCE
             // opens a level here so its own E0DD can close exactly that level
             // rather than one belonging to an enclosing item.
+            if depth >= MAX_WALK_DEPTH {
+                return WalkOutcome::Desynced;
+            }
+            open_kinds[depth] = OpenKind::Sequence;
             depth += 1;
             offset = offset.saturating_add(header_len);
         } else {
@@ -258,7 +289,14 @@ const UNDEFINED_LENGTH: usize = 0xFFFF_FFFF;
 /// otherwise end the outer one early.
 fn skip_undefined_length_sequence(header: &[u8], start: usize) -> Option<usize> {
     let mut offset = start;
-    let mut depth = 1usize;
+    // The sequence being stepped over is already open; only its E0DD may close
+    // it. Nested items and sequences are tracked by kind so their own
+    // delimiters unwind them and a mismatched one is refused (PS3.5 7.5).
+    // The stack is a fixed array because this walker runs on the frame read
+    // path and must not heap-allocate (ap101); deeper nesting than
+    // MAX_WALK_DEPTH is refused as a desync rather than followed.
+    let mut open_kinds: [OpenKind; MAX_WALK_DEPTH] = [OpenKind::Sequence; MAX_WALK_DEPTH];
+    let mut depth: usize = 1; // the outer Sequence is open
     while offset + 8 <= header.len() {
         let group = u16::from_le_bytes([header[offset], header[offset + 1]]);
         let element = u16::from_le_bytes([header[offset + 2], header[offset + 3]]);
@@ -278,6 +316,10 @@ fn skip_undefined_length_sequence(header: &[u8], start: usize) -> Option<usize> 
             };
             offset = offset.checked_add(hdr_len)?;
             if len == UNDEFINED_LENGTH {
+                if depth >= MAX_WALK_DEPTH {
+                    return None;
+                }
+                open_kinds[depth] = OpenKind::Sequence;
                 depth += 1;
             } else {
                 offset = offset.checked_add(len)?;
@@ -285,17 +327,46 @@ fn skip_undefined_length_sequence(header: &[u8], start: usize) -> Option<usize> 
             continue;
         }
         match element {
-            0xE000 => depth += 1,
-            0xE00D => depth = depth.saturating_sub(1),
-            0xE0DD => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(offset + 8);
+            0xE000 => {
+                // A defined-length Item is closed by its length, not by an
+                // Item Delimitation Item, so only the undefined-length form
+                // opens a level an E00D closes (PS3.5 7.5.1).
+                let item_len =
+                    u32::from_le_bytes(header.get(offset + 4..offset + 8)?.try_into().ok()?)
+                        as usize;
+                if item_len == UNDEFINED_LENGTH {
+                    if depth >= MAX_WALK_DEPTH {
+                        return None;
+                    }
+                    open_kinds[depth] = OpenKind::Item;
+                    depth += 1;
+                    offset += 8;
+                } else {
+                    offset = offset.checked_add(8)?.checked_add(item_len)?;
                 }
+                continue;
             }
-            _ => {}
+            0xE00D | 0xE0DD => {
+                let expected = if element == 0xE00D {
+                    OpenKind::Item
+                } else {
+                    OpenKind::Sequence
+                };
+                if depth == 0 || open_kinds[depth - 1] != expected {
+                    return None;
+                }
+                depth -= 1;
+                offset += 8;
+                if depth == 0 {
+                    return Some(offset);
+                }
+                continue;
+            }
+            _ => {
+                offset += 8;
+                continue;
+            }
         }
-        offset += 8;
     }
     None
 }
@@ -1020,5 +1091,65 @@ mod tests {
         junk.extend_from_slice(&4u32.to_le_bytes());
         junk.extend_from_slice(&[0xAA; 4]);
         assert_eq!(extract_pixel_data(&junk), None);
+    }
+
+    /// PS3.5 7.5: a delimiter closes ITS construct, never the other kind.
+    ///
+    /// An undefined-length sequence whose item is closed by (FFFE,E0DD) instead
+    /// of its own (FFFE,E00D) is a mismatch. A bare depth counter absorbed the
+    /// E0DD against the item level, so the walk ended clean instead of
+    /// reporting that it lost sync - the next read would have started from a
+    /// byte that never began an element.
+    #[test]
+    fn a_sequence_delimiter_does_not_close_an_open_item() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0u8; 128]);
+        buf.extend_from_slice(b"DICM");
+        // (0008,1115) SQ, undefined length.
+        buf.extend_from_slice(&0x0008u16.to_le_bytes());
+        buf.extend_from_slice(&0x1115u16.to_le_bytes());
+        buf.extend_from_slice(b"SQ");
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // Item (FFFE,E000), undefined length.
+        buf.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (FFFE,E0DD) - a Sequence delimiter, but an Item is open.
+        buf.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // (FFFE,E00D) - the Item's own delimiter, orphaned by the mismatch.
+        buf.extend_from_slice(&[0xFE, 0xFF, 0x0D, 0xE0]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // (FFFE,E0DD) - the sequence's real close.
+        buf.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        assert!(matches!(
+            find_pixel_data_explicit_vr(&buf),
+            WalkOutcome::Desynced
+        ));
+    }
+
+    /// PS3.5 7.5: a delimiter closes ITS construct, never the other kind.
+    ///
+    /// An item closed by (FFFE,E0DD) instead of (FFFE,E00D) is a mismatch. A
+    /// bare depth counter let the E0DD unwind the item level and the following
+    /// E0DD close the sequence, returning an end position from inside the item
+    /// stream - the byte scan would then treat item value bytes as top-level
+    /// tags.
+    #[test]
+    fn a_sequence_delimiter_does_not_close_an_open_item_in_the_extent_walk() {
+        let mut data = Vec::new();
+        // Item (FFFE,E000), undefined length.
+        data.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        data.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (FFFE,E0DD) - a Sequence delimiter, but an Item is open.
+        data.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        // (FFFE,E0DD) - would close the sequence, but the Item never closed.
+        data.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(skip_undefined_length_sequence(&data, 0), None);
     }
 }

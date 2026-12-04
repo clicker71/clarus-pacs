@@ -144,7 +144,7 @@ drift.
 
 ## AI pipeline (clinfer + ABI)
 
-`clinfer` is a UPS-RS Task Performer (IHE AIW-I). It claims workitems
+`clinfer` is a UPS-RS Task Performer (Proxy) (IHE AIW-I). It claims workitems
 from Clarus, runs a site-supplied model script under a model-agnostic
 contract, and stores results back with STOW-RS. Both Pull and Triggered
 Pull workflows are supported; WebSocket Push is implemented and

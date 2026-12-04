@@ -167,6 +167,23 @@ and returns one `result.json`. clinfer validates geometry byte-for-byte
 and assembles standard DICOM objects (SEG, SR, PR, Derived, RTSTRUCT,
 TID 1500).
 
+**Two ways to run a model.** A model runs either as a plain subprocess
+(one process per study, the default) or behind a resident daemon that a
+thin client forwards work to - the right shape when the model's import
+and weight load are too expensive to pay per study. The daemon shape
+ships for MONAI: `monai_worker.py` (daemon) + `worker_client.py` (thin
+client) + `monai_bundle_adapter.py` drive MONAI's
+`spleen_ct_segmentation` bundle on CPU and store the result back as a
+DICOM Segmentation. See
+[clinfer/abi/monai/README.md](/clinfer/abi/monai/README.md).
+
+**`/processors/Questionnaire` - what this site's AI can do.** clinfer
+serves a FHIR R4 Questionnaire per enabled model at
+`/processors/Questionnaire`, so an orchestrator or a viewer can discover
+the site's capabilities without reading config files: the procedure code
+that selects the model, the input requirements (modalities, body part)
+and the output types.
+
 **No patient identity crosses the ABI.** The `manifest.json` carries
 raw pixels, geometry, a pseudonymous study UID, study-level context
 (description, modalities, body part) and the requester's parameters -

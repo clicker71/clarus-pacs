@@ -157,7 +157,7 @@ piece.
 
 ```mermaid
 flowchart TB
-    Viewer["<b>DICOMweb Viewer</b><br/>(AISPro Consumer / AIW-I Task Requester)"]
+    Viewer["<b>DICOMweb Viewer</b><br/>(AISPro Consumer + Manager / AIW-I Task Requester)"]
     Origin["<b>Conformant Origin / PACS</b><br/>(DICOMweb & UPS-RS Broker)"]
     Performer["<b>clinfer - Task Performer (Proxy)</b><br/>(AISPro Provider / AIW-I Task Performer)"]
     Models["<b>AI Inference Engines</b><br/>(Isolated Models / Scripts)"]

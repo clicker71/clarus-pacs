@@ -150,6 +150,34 @@ contract, and stores results back with STOW-RS. Both Pull and Triggered
 Pull workflows are supported; WebSocket Push is implemented and
 validated end-to-end with Weasis (`ups:watch`).
 
+**Pipeline at a glance.** The viewer and the archive are generic
+DICOMweb actors; only `clinfer` is named, because its local model
+contract (`manifest.json` in, `result.json` out) is the one non-standard
+piece.
+
+```mermaid
+flowchart TB
+    Viewer["<b>DICOMweb Viewer</b><br/>(AISPro Consumer / AIW-I Task Requester)"]
+    Origin["<b>Conformant Origin / PACS</b><br/>(DICOMweb & UPS-RS Broker)"]
+    Performer["<b>clinfer - Task Performer (Proxy)</b><br/>(AISPro Provider / AIW-I Task Performer)"]
+    Models["<b>AI Inference Engines</b><br/>(Isolated Models / Scripts)"]
+
+    %% 1. Capability Discovery (AISPro)
+    Viewer -- "1. GET Questionnaire<br/>(FHIR R4 Capability Discovery)" --> Performer
+    Performer -. "Models, Input Rules & Parameters" .-> Viewer
+
+    %% 2. Task Execution & Result Retrieval (AIW-I / AIRA / IOCM)
+    Viewer -- "2a. POST /workitems (UPS-RS)<br/>with Parameters (0074,1210)" --> Origin
+    Origin -. "2b. WebSocket Event (COMPLETED)<br/>+ WADO-RS (Fetch SEG/SR/DERIVED)" .-> Viewer
+    Viewer -- "2c. STOW-RS Rejection Note (KO)<br/>(IOCM Quality/Safety)" --> Origin
+
+    %% 3. Task Processing (AIW-I)
+    Performer <-- "3. WebSocket (UPS-RS Queue)<br/>+ Claim / State Updates<br/>+ WADO-RS (Source) / STOW-RS (Results)" --> Origin
+
+    %% 4. Local Execution
+    Performer <-- "4. Local ABI Contract<br/>(manifest.json + Files)" --> Models
+```
+
 **Standard on the wire, simple on the desk.** Everything clinfer
 exchanges with Clarus and the viewer is standard DICOMweb + UPS-RS. The
 only non-standard part is the local model contract (`manifest.json` in,

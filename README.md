@@ -150,10 +150,12 @@ contract, and stores results back with STOW-RS. Both Pull and Triggered
 Pull workflows are supported; WebSocket Push is implemented and
 validated end-to-end with Weasis (`ups:watch`).
 
-**Pipeline at a glance.** The viewer and the archive are generic
-DICOMweb actors; only `clinfer` is named, because its local model
-contract (`manifest.json` in, `result.json` out) is the one non-standard
-piece.
+**Pipeline at a glance.** The viewer is the AISPro Manager (grouped
+with the Consumer): it holds one capability record per configured
+performer endpoint, so a site with several clinfer instances sees
+several models. The archive is a generic DICOMweb actor. Only `clinfer`
+is named, because its local model contract (`manifest.json` in,
+`result.json` out) is the one non-standard piece.
 
 ```mermaid
 flowchart TB

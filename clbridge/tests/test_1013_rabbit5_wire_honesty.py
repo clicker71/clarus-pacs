@@ -163,7 +163,6 @@ def test_both_passes_lost_keeps_the_observed_failed_list(monkeypatch):
         move_jobs,
         job_id,
         accepted_contexts_map=None,
-        server_ts_list=None,
         sop_registry=None,
         tls=None,
         spill_threshold=0,
@@ -189,7 +188,6 @@ def test_both_passes_lost_keeps_the_observed_failed_list(monkeypatch):
     monkeypatch.setattr(cm, "_associate_for_move", fake_associate)
     monkeypatch.setattr(cm, "_preflight_study_ts_by_class", lambda *a, **k: {})
     monkeypatch.setattr(cm, "_study_sop_uids", lambda *a, **k: None)
-    monkeypatch.setattr(cm, "_get_clarus_transfer_syntaxes", lambda *a, **k: [])
     monkeypatch.setattr(cm, "_stream_and_send_study", fake_stream)
 
     captured = {}

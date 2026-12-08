@@ -108,7 +108,7 @@ def _check_backpressure(pending, max_queue, pending_bytes=0, max_queue_bytes=0):
       <70%  -> 0x0000  (Success, no delay)
       70-90% -> 0x0000 (rate-limit, linear 0-200ms)
       90-95% -> 0xA700  (Out of Resources)
-      >=95%  -> 0xC000  (Cannot Perform)
+      >=95%  -> 0xA700  (Out of Resources, retryable)
 
     Args:
         pending: Current queue depth (integer count).
@@ -129,12 +129,12 @@ def _check_backpressure(pending, max_queue, pending_bytes=0, max_queue_bytes=0):
 
     if ratio >= 0.95:
         logging.critical(
-            "[BACKPRESSURE] Queue at %d/%d (%.0f%%) - CRITICAL, returning 0xC000",
+            "[BACKPRESSURE] Queue at %d/%d (%.0f%%) - CRITICAL, returning 0xA700",
             pending,
             max_q,
             ratio * 100,
         )
-        return 0xC000  # Cannot Perform
+        return 0xA700  # Out of Resources (retryable, PS3.7 C.4)
     elif ratio >= 0.90:
         logging.error(
             "[BACKPRESSURE] Queue at %d/%d (%.0f%%) - returning 0xA700",
@@ -167,14 +167,17 @@ class _AdmissionController:
 
     Replaces the two independent checks (health_checker + _check_backpressure)
     with one pre-flight gate. Priorities:
-      1. Server dead >= 30s  -> PARK (0x0000) when store_forward=on, else 0xC000.
+      1. Server dead >= 30s  -> PARK (0x0000) when store_forward=on, else 0xA700
+         (Out of Resources, retryable).
       2. degraded  (< 30s)   -> 0xA700 (both modes; hysteresis)
-      3. backpressure        -> 0xC000 (>=95%) / 0xA700 (90-95%) /
-                                rate-limit (70-90%), else 0x0000.
-         (>=95% disk limit overrides parking ALWAYS.)
+      3. backpressure        -> 0xA700 (>=90%) / rate-limit (70-90%), else
+                                0x0000.
+         (>=95% disk limit overrides parking ALWAYS; the refusal stays
+         0xA700 - Out of Resources, retryable - never 0xC000.)
 
     store_forward: on -> a dead>=30s C-STORE is parked (0x0000; blob already
-    atomically on disk before ACK), off -> 0xC000 (Cannot Perform, not transient).
+    atomically on disk before ACK), off -> 0xA700 (Out of Resources,
+    retryable - the modality must retry, PS3.7 C.4).
 
     One place decides "can we take a new C-STORE". Mode
     (never/probe-disabled) handling is preserved via HealthChecker.
@@ -203,11 +206,11 @@ class _AdmissionController:
                         # Parking: accept; backpressure below may still reject.
                     else:
                         logging.error(
-                            "[ADMISSION] Server dead for %.0fs -> 0xC000 "
-                            "(Cannot Perform)",
+                            "[ADMISSION] Server dead for %.0fs -> 0xA700 "
+                            "(Out of Resources, retryable)",
                             dead,
                         )
-                        return 0xC000, reason or "server dead"
+                        return 0xA700, reason or "server dead"
                 else:
                     logging.warning(
                         "[ADMISSION] Server degraded for %.0fs -> 0xA700",
@@ -625,7 +628,7 @@ def handle_c_store(
         outbox: OutboxQueue instance (required for reliable persistence).
                 Falls back to sync STOW-RS if None (demo/testing mode).
         store_forward: when on, a dead>=30s server parks the C-STORE
-                (0x0000) instead of 0xC000.
+                (0x0000) instead of refusing (0xA700, retryable).
     """
     # Bridge: reject new requests during shutdown
     if _shutdown_requested.is_set():

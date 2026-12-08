@@ -246,7 +246,6 @@ def _run_send(assoc, body, threshold):
             move_jobs=_FakeMoveJobs(),
             job_id=1,
             accepted_contexts_map={CT: EVRLE},
-            server_ts_list=[EVRLE],
             sop_registry=SOP_REGISTRY,
             spill_threshold=threshold,
         )

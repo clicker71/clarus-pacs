@@ -152,6 +152,11 @@ class TestOutboxQueue:
 
         ds = _make_dataset("1.2.840.10008.5.1.4.1.1.2.777")
         assert outbox.enqueue(ds) is True
+        # 0712: the drain fast-path cache would serve this SOP from memory
+        # (parsing from cached bytes, never the disk blob); clear it so this
+        # test exercises the DISK parse mode it is written to verify.
+        outbox._drain_cache.clear()
+        outbox._drain_cache_bytes = 0
         calls = []
         real_dcmread = ob.dcmread
 
@@ -178,6 +183,10 @@ class TestOutboxQueue:
             )
             is True
         )
+        # 0712: same as the unmodified test - clear the cache so the disk
+        # parse mode (full parse for a .mods sidecar) is what runs.
+        outbox._drain_cache.clear()
+        outbox._drain_cache_bytes = 0
         calls = []
         real_dcmread = ob.dcmread
 

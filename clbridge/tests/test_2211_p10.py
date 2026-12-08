@@ -188,9 +188,9 @@ class TestHealthChecker:
         return _R()
 
     def test_a_disabled_probe_reports_no_outage_time(self, monkeypatch):
-        """503 then 404 exits the poller and reopens STOW admission.
+        """A transport failure then 404 exits the poller and reopens admission.
 
-        The healthy Event stays as the 503 left it, so reading it alone
+        The healthy Event stays as the failure left it, so reading it alone
         reported an outage that grew for the life of the process.
         """
         checker = self._checker("probe")
@@ -211,10 +211,11 @@ class TestHealthChecker:
         )
 
     def test_a_rejected_probe_clears_the_was_dead_flag(self, monkeypatch):
-        """503 then 401 then 503 produced one log entry for two outages.
+        """Failure then 401 then failure produced one log entry for two outages.
 
         The 401 reopens the gate but returning `was_dead` left the flag set, so
-        the next 503 took the "already down" path with no new-outage warning.
+        the next transport failure took the "already down" path with no
+        new-outage warning.
         """
         checker = self._checker("always")
         monkeypatch.setattr(
@@ -224,12 +225,18 @@ class TestHealthChecker:
         after_rejection = checker._poll_once(True)
         assert after_rejection is False, "the gate was reopened, so the outage is over"
 
-    def test_a_5xx_still_reports_the_outage(self, monkeypatch):
-        """Control: a genuine failure keeps the flag and re-reports."""
+    def test_a_transport_failure_still_reports_the_outage(self, monkeypatch):
+        """Control: a genuine transport failure keeps the flag and re-reports."""
+        import requests
+
         checker = self._checker("always")
+
+        def _timeout(*a, **k):
+            raise requests.exceptions.Timeout("slow")
+
         monkeypatch.setattr(
             "clean_code.health_checker.requests.get",
-            lambda *a, **k: self._resp(503),
+            _timeout,
         )
         assert checker._poll_once(False) is True
 

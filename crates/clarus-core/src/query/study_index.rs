@@ -116,8 +116,18 @@ impl StudyQidoIndex {
         // would empty QIDO until restart). The permission error is reported
         // through the same counter the caller already surfaces for corrupt
         // manifests, and the index stays unbuilt.
-        let Ok(rd) = std::fs::read_dir(manifests_dir) else {
-            return (StudyQidoIndex::new(), 1);
+        //
+        // EXCEPTION: a FRESH store has no manifests/ directory yet, so
+        // read_dir fails with NotFound - that is NORMAL (zero manifests, zero
+        // corrupt), not a scan failure. Surfacing it as corrupt=1 lit a
+        // phantom MANIFEST_CORRUPT on first start and made /health answer 503
+        // on an empty, perfectly healthy store (field run 07.12).
+        let rd = match std::fs::read_dir(manifests_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (StudyQidoIndex::new(), 0);
+            }
+            Err(_) => return (StudyQidoIndex::new(), 1),
         };
         {
             // An iterator error part-way through the scan is a FAILED
@@ -483,14 +493,22 @@ mod tests {
 
     #[test]
     fn a_failed_directory_scan_does_not_produce_a_built_empty_index() {
-        // A missing/unreadable manifests directory must not look like an
-        // archive with no studies. The old code swallowed `read_dir`'s error
-        // into an empty map and still set `built = true`, so one EACCES on the
-        // directory could make `build_and_swap` replace a populated index with
-        // nothing - QIDO would answer "no studies" until restart.
+        // An UNREADABLE manifests directory (exists but cannot be enumerated)
+        // must not look like an archive with no studies. The old code
+        // swallowed `read_dir`'s error into an empty map and still set
+        // `built = true`, so one EACCES on the directory could make
+        // `build_and_swap` replace a populated index with nothing - QIDO
+        // would answer "no studies" until restart.
+        //
+        // A plain FILE stands in for the unreadable directory: read_dir on it
+        // fails with NotADirectory (not NotFound), the genuine "exists but
+        // cannot enumerate" failure this test targets. A MISSING directory is
+        // a fresh store and is covered by
+        // `a_missing_manifests_dir_is_a_fresh_store_not_corrupt`.
         let dir = tempfile::tempdir().expect("tempdir");
-        let absent = dir.path().join("definitely-not-here");
-        let (idx, reported) = StudyQidoIndex::build_with_corrupt(&absent);
+        let not_a_dir = dir.path().join("plain-file");
+        std::fs::write(&not_a_dir, b"x").expect("write file");
+        let (idx, reported) = StudyQidoIndex::build_with_corrupt(&not_a_dir);
         assert!(
             !idx.ready(),
             "an unreadable directory must not yield an authoritative index"
@@ -564,8 +582,9 @@ mod tests {
     #[test]
     fn an_unbuilt_index_is_never_published() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let absent = dir.path().join("definitely-not-here");
-        let (failed, reported) = StudyQidoIndex::build_with_corrupt(&absent);
+        let not_a_dir = dir.path().join("plain-file");
+        std::fs::write(&not_a_dir, b"x").expect("write file");
+        let (failed, reported) = StudyQidoIndex::build_with_corrupt(&not_a_dir);
         assert!(!failed.ready(), "the fixture must be an unbuilt index");
         assert_eq!(reported, 1, "the scan failure is reported");
 
@@ -576,6 +595,27 @@ mod tests {
             !live.ready(),
             "a failed build must never make the live index authoritative"
         );
+    }
+
+    #[test]
+    fn a_missing_manifests_dir_is_a_fresh_store_not_corrupt() {
+        // A FRESH store has no manifests/ directory yet. That is normal, not
+        // a corruption: build_with_corrupt must report ZERO corrupt so the
+        // startup build does not light MANIFEST_CORRUPT - which previously
+        // made /health answer 503 on an empty, perfectly healthy store
+        // (field run 07.12).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let absent = dir.path().join("manifests");
+        let (idx, reported) = StudyQidoIndex::build_with_corrupt(&absent);
+        assert_eq!(
+            reported, 0,
+            "a missing manifests dir is a fresh store, not corrupt"
+        );
+        assert!(
+            !idx.ready(),
+            "the index stays unbuilt until a build succeeds"
+        );
+        assert!(idx.is_empty());
     }
 
     #[test]

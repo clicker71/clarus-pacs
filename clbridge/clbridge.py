@@ -7095,7 +7095,7 @@ from pydicom.datadict import dictionary_VR, keyword_dict
 # rewrites this line when it assembles clbridge.py; in the source tree the
 # value is the placeholder, which is also the honest answer for a bundle cut
 # outside a repository.
-BUNDLE_STAMP = "33cecf7f"
+BUNDLE_STAMP = "fe8d7b14"
 
 # Per-socket-operation deadline for a request. A print job is a JSON body with
 # base64 images on a LAN, so 30 s is far beyond any legitimate transfer while
@@ -9128,6 +9128,7 @@ Thread safety:
   - Single worker (KISS)  -  no multi-worker contention in practice
 """
 
+import io
 import json
 import logging
 import os
@@ -9152,6 +9153,19 @@ STUCK_ITEM_TIMEOUT = 300.0  # 5 minutes
 # written. 60 s covers a large instance on slow storage and keeps the timer
 # and the grace period aligned.
 ENQUEUE_PUBLISH_GRACE_SEC = 60.0
+
+# In-memory drain handoff cache. dequeue() can parse the bytes enqueue() just
+# serialized instead of re-reading + re-parsing the blob; the dict holds ONLY
+# the serialized bytes (never the parsed Dataset, which keeps the decoded
+# pixel array alive alongside them - 2x the blob), bounded by a slot count AND
+# a byte total (evict the oldest key on overflow). The disk blob stays the
+# durability source of truth - the cache is a pure optimization.
+_DRAIN_CACHE_CAP = 1000
+# Byte ceiling: 256 MiB of cached serialized blobs. Chosen so a handful of
+# large instances (typical CBCT 20-80 MB) stay cached while a pathological
+# drain of many multi-hundred-MB instances cannot pin gigabytes of RAM. The
+# slot count remains a secondary cap for many-small-blob floods.
+_DRAIN_CACHE_BYTES = 256 * 1024 * 1024
 
 def _ensure_file_meta(dataset):
     """Ensure dataset has a valid FileMetaDataset with TransferSyntaxUID.
@@ -9271,6 +9285,17 @@ class OutboxQueue:
         # `None` means "not yet measured"; the first admission or startup
         # reconciles it with a walk.
         self._pending_bytes = None
+        # Drain handoff fast-path: sop_uid -> serialized_bytes (no parsed
+        # Dataset - the decoded pixel array would double the memory for a
+        # cache whose only job is to skip the disk re-read). Populated by
+        # enqueue() AFTER the blob is durably on disk, consumed by dequeue()
+        # (popped on take), and cleared on deliver/requeue/fail so the cache
+        # cannot outlive the item. Bounded by _DRAIN_CACHE_CAP and
+        # _DRAIN_CACHE_BYTES; `_drain_cache_bytes` is the running total the
+        # byte cap checks without walking the dict.
+        self._drain_cache = {}
+        self._drain_cache_bytes = 0
+        self._drain_cache_lock = threading.Lock()
         # Sync from what's already on disk (survives restart).
         self._sync_pending_count()
 
@@ -9369,6 +9394,41 @@ class OutboxQueue:
             self._pending_gauge.set(self._pending_count)
         except Exception:
             pass
+
+    def _cache_put(self, sop_uid, raw_bytes):
+        """Store serialized bytes in the drain fast-path cache (bounded).
+
+        Two caps: a slot count (_DRAIN_CACHE_CAP) and a byte total
+        (_DRAIN_CACHE_BYTES). Insertion order makes the first key the oldest;
+        on overflow the oldest is evicted until both caps hold again. The
+        cache holds ONLY the serialized bytes - never the parsed Dataset - so
+        memory is 1x the blob, not 2x (a live Dataset keeps the decoded pixel
+        array alongside the bytes). A single blob bigger than the byte cap is
+        simply never cached; dequeue() serves it from disk.
+        """
+        with self._drain_cache_lock:
+            if sop_uid in self._drain_cache:
+                self._drain_cache_bytes -= len(self._drain_cache.pop(sop_uid))
+            self._drain_cache[sop_uid] = raw_bytes
+            self._drain_cache_bytes += len(raw_bytes)
+            # Evict oldest-first until both caps hold. The item just inserted
+            # is the newest, so it is evicted only when a single blob alone
+            # exceeds a cap (a >256 MiB instance): it then never enters the
+            # cache and the disk path serves it.
+            while (
+                len(self._drain_cache) > _DRAIN_CACHE_CAP
+                or self._drain_cache_bytes > _DRAIN_CACHE_BYTES
+            ):
+                oldest = next(iter(self._drain_cache))
+                self._drain_cache_bytes -= len(self._drain_cache.pop(oldest))
+
+    def _cache_pop(self, sop_uid):
+        """Pop and return the cached serialized bytes for a SOP, or None."""
+        with self._drain_cache_lock:
+            raw_bytes = self._drain_cache.pop(sop_uid, None)
+            if raw_bytes is not None:
+                self._drain_cache_bytes -= len(raw_bytes)
+            return raw_bytes
 
     # -- path helpers --------------------------------------------------
 
@@ -9651,11 +9711,20 @@ class OutboxQueue:
                 self._reserved_amounts[self._filename_for(dcm_path)] = incoming
                 reserved = True
 
-            # Step 1: Write DICOM blob (atomic).
+            # Step 1: Serialize ONCE and write the blob (atomic). dcmwrite
+            # into an in-memory buffer gives the exact bytes for BOTH the disk
+            # blob and the drain fast-path cache, so dequeue() never has to
+            # re-read + re-parse the blob it just persisted. The tmp file gets
+            # those same bytes; replace_with_retry publishes them.
             _ensure_file_meta(dataset)
             tmp = self._tmp_path(dcm_path)
+            buf = io.BytesIO()
             try:
-                dcmwrite(tmp, dataset, enforce_file_format=True)
+                dcmwrite(buf, dataset, enforce_file_format=True)
+                serialized_bytes = buf.getvalue()
+                with open(tmp, "wb") as f:
+                    f.write(serialized_bytes)
+                    f.flush()
                 replace_with_retry(tmp, dcm_path)
             except Exception as e:
                 logging.error("[OUTBOX] Failed to write blob for %s: %s", sop_uid, e)
@@ -9804,6 +9873,13 @@ class OutboxQueue:
                 published = max(0, incoming)
             self._ledger_add(published)
         self._set_pending_gauge()
+
+        # The item is durably on disk (blob + .meta). Hand ONLY the serialized
+        # bytes to the drain fast-path cache (never the parsed Dataset, whose
+        # decoded pixel array would double the memory); a SOP re-claimed after
+        # a restart (empty cache) or evicted from the bound simply falls back
+        # to the disk path in dequeue().
+        self._cache_put(sop_uid, serialized_bytes)
 
         logging.debug("[OUTBOX] Enqueued SOP %s", sop_uid)
 
@@ -10183,8 +10259,36 @@ class OutboxQueue:
                 self._pending_meta_cache = None
             return (None, None, None, None)
 
-        # Read DICOM from claimed file.
+        # Read DICOM from claimed file - or, when the drain fast-path cache
+        # holds this SOP, parse the header from the bytes enqueue() serialized
+        # a moment ago: the DISK read is skipped (the win), the parse remains
+        # (header-only is cheap). The cache is popped here so the entry cannot
+        # outlive the item; a miss (restart, eviction) falls through to the
+        # disk path.
         blob_path = self._dcm_path(self._in_progress, sop_uid)
+        cached = self._cache_pop(sop_uid)
+        if cached is not None:
+            raw_bytes = cached
+            try:
+                # A modified instance (has a .mods sidecar) must keep its
+                # pixels for the re-serialize, so parse the FULL dataset; the
+                # unmodified majority parses header-only, exactly like the
+                # disk path below.
+                modified = os.path.isfile(self._mods_path(self._in_progress, sop_uid))
+                if modified:
+                    ds = dcmread(io.BytesIO(raw_bytes))
+                else:
+                    ds = dcmread(io.BytesIO(raw_bytes), stop_before_pixels=True)
+                return (sop_uid, ds, blob_path, raw_bytes)
+            except Exception as e:
+                # A byte-parse failure is not a delivery failure: fall back to
+                # the disk path, which re-reads and re-parses the blob and
+                # owns the error handling (mark_failed) below.
+                logging.warning(
+                    "[OUTBOX] Cache parse failed for %s (%s) - falling back " "to disk",
+                    sop_uid,
+                    e,
+                )
         try:
             # Lazy parse (OPT-1): a full Dataset (incl. pixels) is needed ONLY
             # when the blob carries a .mods audit sidecar - the drain then
@@ -10232,6 +10336,9 @@ class OutboxQueue:
 
     def _mark_delivered_locked(self, sop_uid):
         """Body of `mark_delivered`; the caller holds the publication guard."""
+        # The drain fast-path cache must not outlive the item: a terminal
+        # transition clears whatever cached bytes still exist.
+        self._cache_pop(sop_uid)
         # A previous delivery attempt may have exhausted its retries and left
         # undelivered/{uid}.dcm behind. If a LATER attempt of the SAME SOP
         # succeeds, that stale marker must go: delivered() checks undelivered/
@@ -10347,6 +10454,7 @@ class OutboxQueue:
         just updates .meta in place (no rename needed).
         Only calls move_to_undelivered when retry_count >= MAX_RETRIES.
         """
+        self._cache_pop(sop_uid)
         # Find which dir the SOP is in.
         dir_ = self._in_progress
         if not os.path.isfile(self._dcm_path(dir_, sop_uid)):
@@ -10411,6 +10519,7 @@ class OutboxQueue:
         NOT a failed delivery - it stays pending (retry_count unchanged),
         only last_error is recorded for diagnostics.
         """
+        self._cache_pop(sop_uid)
         dcm = self._dcm_path(self._in_progress, sop_uid)
         if not os.path.isfile(dcm):
             return
@@ -10446,6 +10555,7 @@ class OutboxQueue:
 
     def move_to_undelivered(self, sop_uid):
         """Move exhausted-retry SOP to undelivered/  -  manual intervention needed."""
+        self._cache_pop(sop_uid)
 
         # 0409: forward queue increments its own counter, not the primary's.
         undelivered_counter = (
@@ -11074,11 +11184,12 @@ class HealthChecker:
         self._consecutive_failures = 0
         self._disabled_until_restart = False  # set on 404 in "probe" mode
         self._last_reason = ""
-        # R11: set when /health answers 4xx. That is the server being reachable
-        # but refusing the probe (bad auth, wrong verb, throttling), which says
-        # nothing about whether it can store. The gate is restored while this
-        # is set, so a transient probe rejection cannot pin every C-STORE to
-        # 0xA700 for the life of the process.
+        # R11: set when /health answers a non-200 status (4xx or 5xx). That is
+        # the server being reachable but refusing the probe (bad auth, wrong
+        # verb, throttling) or reporting an internal error - none of which says
+        # it cannot store a fresh study. The gate is restored while this is
+        # set, so a transient probe rejection or server error cannot pin every
+        # C-STORE to 0xA700 for the life of the process.
         self._probe_rejected = False
 
         # Background thread
@@ -11194,8 +11305,10 @@ class HealthChecker:
         `was_dead` flag.
 
         Split out of the loop so each verdict is reachable without a thread:
-        the 4xx/5xx distinction is the whole point of the branch and could not
-        be exercised while it lived inside an infinite loop.
+        the boundary between "the server answered" (any HTTP status) and
+        "transport failure" (ConnectionError / Timeout / TLS / DNS) is the
+        whole point of the branch and could not be exercised while it lived
+        inside an infinite loop.
         """
         url = self._health_url
         try:
@@ -11213,42 +11326,55 @@ class HealthChecker:
                     self._clarus_url,
                 )
                 return was_dead
-            if 400 <= resp.status_code < 500:
-                # A 4xx is the SERVER ANSWERING: it is alive and refusing this
-                # particular request. 401/403 mean the probe is unauthenticated
-                # or the config is wrong, 405 that the verb is wrong, 429 that
-                # the probe is being throttled. Reporting "down" for them
+            if resp.status_code >= 400:
+                # A non-200 HTTP answer is the SERVER ANSWERING: it is alive
+                # and responding, even when it refuses this particular request
+                # (401/403/405/429) or reports an internal error (5xx). For
+                # Clarus a 503 from /health means the manifest index is
+                # degraded - internal read-side state - not "I cannot store a
+                # fresh study", so treating it as down rejected C-STORE the
+                # server would have accepted. Reporting "down" for any of them
                 # cleared the health Event and made every C-STORE answer
                 # 0xA700 - a bridge that stores nothing because its own probe
-                # is unauthorised is worse than one that stores and lets the
-                # real request fail on its own merits.
+                # cannot pass is worse than one that stores and lets the real
+                # STOW fail on its own merits.
                 #
                 # The probe's own "not found" is the 404 case above. Any other
-                # 4xx therefore means the endpoint exists but this request
-                # cannot use it: keep the last verdict, and say so once so the
-                # operator can fix the probe.
-                reason = f"probe rejected HTTP {resp.status_code}"
+                # status therefore means the endpoint answered: keep the last
+                # verdict, and say so once so the operator can fix the probe
+                # (4xx) or the server's own error (5xx).
+                reason = f"server answered HTTP {resp.status_code}"
                 if not self._probe_rejected:
-                    logging.warning(
-                        "[HEALTH] /health answered HTTP %d - server is "
-                        "reachable but the probe is not accepted; keeping "
-                        "C-STORE enabled (check auth/config)",
-                        resp.status_code,
-                    )
+                    if 400 <= resp.status_code < 500:
+                        logging.warning(
+                            "[HEALTH] /health answered HTTP %d - server is "
+                            "reachable but the probe is not accepted; keeping "
+                            "C-STORE enabled (check auth/config)",
+                            resp.status_code,
+                        )
+                    else:
+                        logging.warning(
+                            "[HEALTH] /health answered HTTP %d - server is "
+                            "reachable but reported an error; keeping C-STORE "
+                            "enabled (the real STOW fails on its own merits if "
+                            "the server cannot accept it)",
+                            resp.status_code,
+                        )
                 self._probe_rejected = True
                 self._last_reason = reason
                 # The server ANSWERED, so it is up for our purposes: restore
-                # the gate. Leaving it cleared because the probe is unauthorised
-                # made the bridge refuse every instance after a single 401.
+                # the gate. Leaving it cleared because the probe was rejected
+                # or the server reported an error made the bridge refuse every
+                # instance after a single 401 or 503.
                 self._server_healthy.set()
                 self._consecutive_failures = 0
                 self._last_ok_time = time.monotonic()
                 # The gate is open again, so the outage it was recording is
                 # over. Returning `was_dead` left the flag set, and the NEXT
-                # 503 then took the "already down" path - no new-outage
-                # warning, so an operator saw one outage where the log
-                # recorded two (503 then 401 then 503), with the second one
-                # unannounced.
+                # transport failure then took the "already down" path - no
+                # new-outage warning, so an operator saw one outage where the
+                # log recorded two (failure then answer then failure), with the
+                # second one unannounced.
                 return False
             self._on_unhealthy(f"Server returned HTTP {resp.status_code}", was_dead)
             return True
@@ -12710,7 +12836,7 @@ def _check_backpressure(pending, max_queue, pending_bytes=0, max_queue_bytes=0):
       <70%  -> 0x0000  (Success, no delay)
       70-90% -> 0x0000 (rate-limit, linear 0-200ms)
       90-95% -> 0xA700  (Out of Resources)
-      >=95%  -> 0xC000  (Cannot Perform)
+      >=95%  -> 0xA700  (Out of Resources, retryable)
 
     Args:
         pending: Current queue depth (integer count).
@@ -12731,12 +12857,12 @@ def _check_backpressure(pending, max_queue, pending_bytes=0, max_queue_bytes=0):
 
     if ratio >= 0.95:
         logging.critical(
-            "[BACKPRESSURE] Queue at %d/%d (%.0f%%) - CRITICAL, returning 0xC000",
+            "[BACKPRESSURE] Queue at %d/%d (%.0f%%) - CRITICAL, returning 0xA700",
             pending,
             max_q,
             ratio * 100,
         )
-        return 0xC000  # Cannot Perform
+        return 0xA700  # Out of Resources (retryable, PS3.7 C.4)
     elif ratio >= 0.90:
         logging.error(
             "[BACKPRESSURE] Queue at %d/%d (%.0f%%) - returning 0xA700",
@@ -12768,14 +12894,17 @@ class _AdmissionController:
 
     Replaces the two independent checks (health_checker + _check_backpressure)
     with one pre-flight gate. Priorities:
-      1. Server dead >= 30s  -> PARK (0x0000) when store_forward=on, else 0xC000.
+      1. Server dead >= 30s  -> PARK (0x0000) when store_forward=on, else 0xA700
+         (Out of Resources, retryable).
       2. degraded  (< 30s)   -> 0xA700 (both modes; hysteresis)
-      3. backpressure        -> 0xC000 (>=95%) / 0xA700 (90-95%) /
-                                rate-limit (70-90%), else 0x0000.
-         (>=95% disk limit overrides parking ALWAYS.)
+      3. backpressure        -> 0xA700 (>=90%) / rate-limit (70-90%), else
+                                0x0000.
+         (>=95% disk limit overrides parking ALWAYS; the refusal stays
+         0xA700 - Out of Resources, retryable - never 0xC000.)
 
     store_forward: on -> a dead>=30s C-STORE is parked (0x0000; blob already
-    atomically on disk before ACK), off -> 0xC000 (Cannot Perform, not transient).
+    atomically on disk before ACK), off -> 0xA700 (Out of Resources,
+    retryable - the modality must retry, PS3.7 C.4).
 
     One place decides "can we take a new C-STORE". Mode
     (never/probe-disabled) handling is preserved via HealthChecker.
@@ -12804,11 +12933,11 @@ class _AdmissionController:
                         # Parking: accept; backpressure below may still reject.
                     else:
                         logging.error(
-                            "[ADMISSION] Server dead for %.0fs -> 0xC000 "
-                            "(Cannot Perform)",
+                            "[ADMISSION] Server dead for %.0fs -> 0xA700 "
+                            "(Out of Resources, retryable)",
                             dead,
                         )
-                        return 0xC000, reason or "server dead"
+                        return 0xA700, reason or "server dead"
                 else:
                     logging.warning(
                         "[ADMISSION] Server degraded for %.0fs -> 0xA700",
@@ -13223,7 +13352,7 @@ def handle_c_store(
         outbox: OutboxQueue instance (required for reliable persistence).
                 Falls back to sync STOW-RS if None (demo/testing mode).
         store_forward: when on, a dead>=30s server parks the C-STORE
-                (0x0000) instead of 0xC000.
+                (0x0000) instead of refusing (0xA700, retryable).
     """
     # Bridge: reject new requests during shutdown
     if _shutdown_requested.is_set():
@@ -14549,9 +14678,9 @@ from pynetdicom.sop_class import (
 # ---------------------------------------------------------------------------
 # No probe/second association: the bridge NEVER opens one to a C-MOVE
 # destination. The main association is the ONLY delivery association; a stored
-# TS the viewer did not accept is either refetched on the MAIN association (if
-# the server can produce an accepted TS) or fails honestly. There is no
-# fallback/probe/reject-cache machinery. Retrying the main association is
+# TS the viewer did not accept is either refetched on the MAIN association as
+# EVRLE (the standard Default D, PS3.18 8.7.3.1) or fails honestly. There is
+# no fallback/probe/reject-cache machinery. Retrying the main association is
 # governed by the single outbound_assoc_attempts knob (PS3.8 9.1.4 Note 2
 # leaves retry policy to the implementation).
 # ---------------------------------------------------------------------------
@@ -16184,118 +16313,6 @@ def _send_storage_commitment(
             _release_or_abort(owned_assoc, timeout=2.0)
 
 # ---------------------------------------------------------------------------
-# Lazy-load Clarus capabilities (GET /dicomweb) at first C-MOVE.
-# Don't query at startup  -  server may not be running yet.
-# Query on first use, cache result, fall back to defaults if unreachable.
-# ---------------------------------------------------------------------------
-_TS_NAMES = {
-    "1.2.840.10008.1.2": "Implicit VR Little Endian",
-    "1.2.840.10008.1.2.1": "Explicit VR Little Endian",
-    "1.2.840.10008.1.2.1.99": "Deflated Explicit VR Little Endian",
-    "1.2.840.10008.1.2.2": "Explicit VR Big Endian",
-    "1.2.840.10008.1.2.4.50": "JPEG Baseline",
-    "1.2.840.10008.1.2.4.51": "JPEG Extended",
-    "1.2.840.10008.1.2.4.57": "JPEG Lossless SV1",
-    "1.2.840.10008.1.2.4.70": "JPEG Lossless SV1 (first-order)",
-    "1.2.840.10008.1.2.4.80": "JPEG-LS Lossless",
-    "1.2.840.10008.1.2.4.81": "JPEG-LS Near-Lossless",
-    "1.2.840.10008.1.2.4.90": "JPEG 2000 Lossless",
-    "1.2.840.10008.1.2.4.91": "JPEG 2000",
-    "1.2.840.10008.1.2.4.92": "JPEG 2000 Part 2",
-    "1.2.840.10008.1.2.5": "RLE Lossless",
-}
-
-def _ts_name(uid):
-    """Human-readable transfer syntax name for CAPS logging.
-
-    Was a NameError before: the helper was called but never defined, so the
-    whole caps fetch died and the bridge always fell back to passthrough.
-    """
-    return _TS_NAMES.get(uid, uid)
-
-def _get_clarus_transfer_syntaxes(clarus_url, timeout=5.0, tls=None):
-    """Query Clarus /dicomweb for transfer syntax capabilities.
-
-    Result is cached in the function's closure after first success.
-
-    IMPORTANT: CAPS announces only encode-capable
-    transcode-target codecs. An empty CAPS means "no transcoding available,
-    request without ?transferSyntax=, receive stored bytes as-is."
-    Bridge MUST NOT invent capabilities the server doesn't claim.
-
-    NB: "MUST NOT invent" applies to *compressed*
-    transcode targets - we never refetch to a compressed TS the server did
-    not announce. It does NOT exclude EVRLE: a transcode-capable server is
-    expected to be able to return the standard default EVRLE representation
-    (PS3.18 8.7.3.1), so `_pick_refetch_ts` adds EVRLE on its own when
-    `server_ts_list` is non-empty. On a no-transcode server (this list empty)
-    nothing - including EVRLE - is invented or requested.
-
-    Args:
-        clarus_url: Clarus DICOMweb base URL (single knob, 2908).
-        timeout: HTTP request timeout in seconds.
-        tls: optional (cert_path, key_path) tuple for mTLS.
-
-    Returns:
-        List of transfer syntax UID strings (empty if server can't transcode).
-    """
-    cache_key = clarus_url
-    if not hasattr(_get_clarus_transfer_syntaxes, "cache"):
-        _get_clarus_transfer_syntaxes.cache = {}
-    cache = _get_clarus_transfer_syntaxes.cache
-    cached_entry = cache.get(cache_key)
-    if cached_entry:
-        ts_list, cached_at = cached_entry
-        if time.time() - cached_at < 60:
-            return ts_list
-
-    ts_list = []
-    base = dicomweb_base(clarus_url)
-    try:
-        resp = requests.get(
-            base,
-            timeout=timeout,
-            cert=tls,
-        )
-        resp.raise_for_status()
-        caps = resp.json()
-        tc_list = caps.get("transferCapabilities")
-        if tc_list:
-            for tc in tc_list:
-                ts_list.extend(tc.get("transferSyntaxUid", []))
-            ts_list = sorted(set(ts_list))
-            logging.info(
-                "[CAPS] %s -> %d transfer syntax(es):",
-                base,
-                len(ts_list),
-            )
-            for ts in ts_list:
-                logging.info("[CAPS]   %s", _ts_name(ts))
-        elif tc_list is not None:
-            # Empty array []  -  server honestly reports: no transcoding.
-            logging.info(
-                "[CAPS] Server %s: empty transferCapabilities - "
-                "passthrough mode (no transcoding, bridge will not request ?transferSyntax=)",
-                clarus_url,
-            )
-        else:
-            # null/absent  -  treat as empty (no transcode).
-            logging.info(
-                "[CAPS] Server %s: no transferCapabilities field - " "passthrough mode",
-                clarus_url,
-            )
-    except Exception as e:
-        logging.warning(
-            "[CAPS] Clarus %s unreachable: %s - assuming passthrough mode",
-            clarus_url,
-            e,
-        )
-        ts_list = []
-
-    _get_clarus_transfer_syntaxes.cache[cache_key] = (ts_list, time.time())
-    return ts_list
-
-# ---------------------------------------------------------------------------
 # _associate_for_move  -  establish C-STORE association with target SCP
 # ---------------------------------------------------------------------------
 def _is_image_sop(sop_uid, sop_registry=None):
@@ -17259,38 +17276,18 @@ def _ensure_file_meta_bytes(dicom_bytes, sop_class_uid, sop_uid, ts_uid):
         return dicom_bytes
     return prefix + trio + dicom_bytes[meta_end:]
 
-def _pick_refetch_ts(accepted_ts_for_class, server_ts_list):
+def _pick_refetch_ts(accepted_ts_for_class):
     """Choose the refetch transfer syntax for a stored-not-accepted instance.
 
-    The bridge NEVER opens a second/probe association; a stored TS the viewer
-    did not accept is delivered only if the server can produce an accepted TS.
-    The refetch target is drawn from the intersection of the viewer's accepted
-    set for the class and the server's producible set (caps). Priority within
-    that intersection: EVRLE, then IVRLE, then any remaining accepted TS
-    (deterministic order).
+    The refetch target is the standard Default (D) transfer syntax for image
+    instances, Explicit VR Little Endian (PS3.18 8.7.3.1 Table 8.7.3-2). It
+    is requested only when the viewer accepted EVRLE for the class. IVRLE and
+    EVRBE are banned over Web Services (PS3.18 8.7.3) and are never
+    requested. The bridge NEVER opens a second/probe association: when the
+    viewer did not accept EVRLE there is no deliverable uncompressed form and
+    the caller fails the instance honestly.
 
-    The caps endpoint declares only the compressed transcode-target codecs and
-    does NOT declare EVRLE/IVRLE, yet a server that serves `?transferSyntax=`
-    (transcode-capable) requests is expected to be able to return an
-    uncompressed form. PS3.18 8.7.3.1 (Table 8.7.3-2) makes Explicit VR Little
-    Endian the Default (D) media-type transfer syntax for Image/Video/Text/Other
-    instances and returns it "unless the origin server has only access to the
-    pixel data in lossy compressed form or ... such length that it cannot be
-    encoded in the Explicit VR Little Endian Transfer Syntax" - i.e. EVRLE is
-    the standard default representation, not an optional transcode target, so a
-    transcode-capable origin server can be expected to produce it.
-    Therefore, when the server reports transcode capabilities
-    (`server_ts_list` non-empty) EVRLE is treated as producible and added to
-    the candidate set before the intersection - a transcode build has an EVRLE
-    encoder. This is not inventing a capability. If the server in fact cannot
-    produce EVRLE the refetch itself returns 406 and the instance fails
-    honestly (the same outcome as before, so this cannot regress). When
-    `server_ts_list` is EMPTY (a no-transcode server) EVRLE is NOT added -
-    nothing can be transcoded, a refetch call would be wasted, and the
-    instance fails honestly as today.
-
-    Returns the chosen TS UID, or '' when no deliverable form exists (the
-    caller must fail the instance honestly).
+    Returns EVRLE when it is in the accepted set, otherwise ''.
     """
     if isinstance(accepted_ts_for_class, str):
         acc = {accepted_ts_for_class} if accepted_ts_for_class else set()
@@ -17298,20 +17295,7 @@ def _pick_refetch_ts(accepted_ts_for_class, server_ts_list):
         acc = set(accepted_ts_for_class)
     else:
         acc = set(accepted_ts_for_class or set())
-    prod = set(server_ts_list or [])
-    if prod:
-        # A transcode-capable origin server is expected to be able to produce
-        # EVRLE (PS3.18 8.7.3.1: EVRLE is the Default D transfer syntax for
-        # image instances). EVRLE is never invented on a no-transcode server
-        # (prod empty below).
-        prod.add(ExplicitVRLittleEndian)
-    cand = acc & prod
-    if not cand:
-        return ""
-    for ts in (ExplicitVRLittleEndian, ImplicitVRLittleEndian):
-        if ts in cand:
-            return ts
-    return sorted(cand)[0]
+    return ExplicitVRLittleEndian if ExplicitVRLittleEndian in acc else ""
 
 def _decide_send_path(accepted_ts_for_class, actual_ts, is_image):
     """Pure per-instance send-path decision (no probe is ever opened).
@@ -17319,15 +17303,14 @@ def _decide_send_path(accepted_ts_for_class, actual_ts, is_image):
     Returns 'send_as_is' (C-STORE the stored bytes on the main association
     - the stored TS is accepted by the viewer, or it is a non-image SOP, or
     the stored TS is unknown) or 'needs_deliver' (a stored TS the viewer did
-    NOT accept on the main association - the caller then chooses a
-    deliverable refetch TS via `_pick_refetch_ts`, or fails the instance
-    honestly when the server cannot produce one).
+    NOT accept on the main association - the caller then chooses the refetch
+    TS via `_pick_refetch_ts` (EVRLE only), or fails the instance honestly
+    when the viewer did not accept EVRLE).
 
     obligation: the bridge NEVER opens a probe / second association to a
     C-MOVE destination. The fallback path is gone; the only outcomes per
-    stored-not-accepted image are refetch on the MAIN association (if the
-    server can produce an accepted TS) or an honest per-instance failure with
-    reason (no silent drops).
+    stored-not-accepted image are refetch on the MAIN association as EVRLE
+    or an honest per-instance failure with reason (no silent drops).
     """
     if not is_image:
         return "send_as_is"
@@ -17356,6 +17339,27 @@ def _pydicom_file_meta_ts(dicom_bytes):
     except Exception:
         return ""
 
+def _content_type_transfer_syntax(content_type):
+    """Read the `transfer-syntax` parameter off a Content-Type header.
+
+    The parameter name is matched case-insensitively (HTTP header parameter
+    names are case-insensitive); the value is a transfer syntax UID returned
+    verbatim, so the caller compares it against the requested UID. Returns ''
+    when the header or the parameter is absent.
+    """
+    if not content_type:
+        return ""
+    for part in content_type.split(";"):
+        kv = part.strip()
+        if "=" not in kv:
+            continue
+        name, _, value = kv.partition("=")
+        if name.strip().lower() == "transfer-syntax":
+            val = value.strip().strip('"')
+            if val:
+                return val
+    return ""
+
 # ---------------------------------------------------------------------------
 # _stream_and_send_study  -  stream study from Clarus, send via C-STORE
 # ---------------------------------------------------------------------------
@@ -17367,7 +17371,6 @@ def _stream_and_send_study(
     move_jobs,
     job_id,
     accepted_contexts_map=None,
-    server_ts_list=None,
     sop_registry=None,
     tls=None,
     spill_threshold=SPILL_THRESHOLD,
@@ -17394,10 +17397,8 @@ def _stream_and_send_study(
     destination. Delivery per instance follows the negotiation result on the
     MAIN association:
     - stored TS accepted -> send_as_is (passthrough);
-    - stored TS not accepted AND the server can produce an accepted TS (the
-      intersection of the viewer's accepted set and the server caps) ->
-      refetch the instance on the MAIN association with ?transferSyntax=
-      (priority EVRLE -> IVRLE -> any);
+    - stored TS not accepted -> refetch the instance on the MAIN association
+      with ?transferSyntax=EVRLE (the standard Default D, PS3.18 8.7.3.1);
     - otherwise -> an honest per-instance failure (the undelivered SOP UID
       lands in the (0008,0058) list of the final response).
 
@@ -17467,8 +17468,6 @@ def _stream_and_send_study(
             return base + (lost,)
         return base
 
-    # Negotiate transfer syntax between viewer and server
-    server_ts = server_ts_list if server_ts_list else []
     if accepted_contexts_map is not None and not accepted_contexts_map:
         # No accepted presentation context and therefore no refetch target.
         # The job finishes failed with zero slices delivered and the C-MOVE
@@ -17481,24 +17480,10 @@ def _stream_and_send_study(
             "C-MOVE-RSP is a Failure (0xC000)",
         )
         return _out(no_common=True)
-    if server_ts:
-        # Stored-first: the study-level GET NEVER carries
-        # ?transferSyntax=. The server can transcode; per-instance
-        # refetch picks a target from the accepted set.
-        logging.info(
-            "[C-MOVE] Server transcode available (%d TS); streams stored "
-            "bytes; not-accepted instances refetch on the main association",
-            len(server_ts),
-        )
-    else:
-        # Passthrough mode: server has no transcode capabilities. Don't
-        # request ?transferSyntax=. Server returns stored bytes as-is. The
-        # bridge forwards whatever it receives; a stored TS the viewer did
-        # not accept cannot be produced -> honest per-instance failure.
-        logging.info(
-            "[C-MOVE] Passthrough mode - server has no transcode; stored "
-            "bytes only, not-accepted instances fail honestly",
-        )
+    logging.info(
+        "[C-MOVE] Stored-first; stored-not-accepted refetches as EVRLE "
+        "(PS3.18 8.7.3.1)"
+    )
 
     # ONE streaming GET WITHOUT ?transferSyntax=, scoped to the requested
     # level (PS3.4 C.4.2.1.2): STUDY fetches the study, SERIES the named
@@ -17574,11 +17559,11 @@ def _stream_and_send_study(
     ):
         """Per-instance refetch + C-STORE on the MAIN association.
 
-        Called when the stored TS is not accepted but a deliverable TS exists
-        (the caller passes `refetch_ts` chosen from the accepted x server
-        intersection via `_pick_refetch_ts` - never a probe/second
-        association). A series UID is required to build the instance URL.
-        Updates the refetched/failed counters and returns the C-STORE status
+        Called when the stored TS is not accepted but the viewer accepted
+        EVRLE (the caller passes `refetch_ts` = EVRLE chosen via
+        `_pick_refetch_ts` - never a probe/second association). A series UID
+        is required to build the instance URL. Updates the
+        refetched/failed counters and returns the C-STORE status
         (None = failure already counted).
         """
         nonlocal refetched, failed
@@ -17683,6 +17668,43 @@ def _stream_and_send_study(
                         pass
             if _written == 0:
                 raise ValueError("empty refetch body")
+            # The origin MAY transcode (PS3.18 8.7.3): a no-transcode server
+            # answers 200 with its STORED bytes even for ?transferSyntax=EVRLE
+            # instead of 406. The bytes actually returned must carry the
+            # requested transfer syntax before the C-STORE, or the file-meta
+            # rewrite below would label stored compressed bytes as EVRLE and
+            # send them on the EVRLE context as garbage.
+            _actual_refetch_ts = (
+                _content_type_transfer_syntax(r2.headers.get("Content-Type"))
+                or _extract_meta_ui(_prefix, 0x0010)
+                or ""
+            )
+            if not _actual_refetch_ts:
+                logging.warning(
+                    "[C-MOVE] Instance %d (%s): refetch response transfer "
+                    "syntax is not verifiable - counted failed",
+                    idx,
+                    sop_uid,
+                )
+                for _p in (_rtmp, _rtmp2):
+                    if _p:
+                        _unlink_quiet(_p)
+                failed += 1
+                return None
+            if _actual_refetch_ts != refetch_ts:
+                logging.warning(
+                    "[C-MOVE] Instance %d (%s): server returned TS %s, "
+                    "requested %s - counted failed",
+                    idx,
+                    sop_uid,
+                    _actual_refetch_ts,
+                    refetch_ts,
+                )
+                for _p in (_rtmp, _rtmp2):
+                    if _p:
+                        _unlink_quiet(_p)
+                failed += 1
+                return None
             _fixed = _ensure_file_meta_bytes(
                 _prefix, sop_class_uid, sop_uid, refetch_ts
             )
@@ -17780,16 +17802,16 @@ def _stream_and_send_study(
     ):
         """Refetch one not-accepted instance on the MAIN association.
 
-        Refetch target = a TS the viewer accepts AND the server can produce,
-        chosen by `_pick_refetch_ts` (EVRLE -> IVRLE -> any). No probe /
-        second association is ever used. Returns the C-STORE status
+        Refetch target = EVRLE when the viewer accepted it, chosen by
+        `_pick_refetch_ts` (the standard Default D, PS3.18 8.7.3.1). No probe
+        / second association is ever used. Returns the C-STORE status
         (None = failure already counted by _refetch_and_send; the caller then
         lets the undelivered SOP UID land in the (0008,0058) failed list).
         """
         _acc = (
             accepted_contexts_map.get(sop_class_uid) if accepted_contexts_map else None
         )
-        refetch_ts = _pick_refetch_ts(_acc, server_ts)
+        refetch_ts = _pick_refetch_ts(_acc)
         if not refetch_ts:
             # No deliverable form - honest per-instance failure. The SOP
             # UID stays in seen_sop_uids so the final (0008,0058) lists it.
@@ -17931,12 +17953,12 @@ def _stream_and_send_study(
                 is_image = _is_image_sop(sop_class_uid, sop_registry)
                 decision = _decide_send_path(viewer_ts, actual_ts, is_image)
                 # The bridge NEVER opens a probe/second association.
-                # A stored TS the viewer did NOT accept is either delivered on the
-                # MAIN association by refetching in a producible accepted TS
-                # (EVRLE -> IVRLE -> any from accepted x server intersection), or
-                # - when the server cannot produce one - failed honestly.
+                # A stored TS the viewer did NOT accept is either delivered on
+                # the MAIN association by refetching as EVRLE (the standard
+                # Default D, PS3.18 8.7.3.1), or - when the viewer did not
+                # accept EVRLE - failed honestly.
                 if decision == "needs_deliver":
-                    refetch_ts = _pick_refetch_ts(viewer_ts, server_ts)
+                    refetch_ts = _pick_refetch_ts(viewer_ts)
                     decision = "refetch_main" if refetch_ts else "fail"
 
                 # Pass-through: raw bytes -> temp file -> pynetdicom reads directly.
@@ -17992,9 +18014,9 @@ def _stream_and_send_study(
                         except Exception:
                             pass
                     elif decision == "refetch_main":
-                        # Not accepted + a producible accepted TS exists ->
-                        # refetch ON THE MAIN association in that TS. No fallback,
-                        # no probe, no second association.
+                        # Not accepted + the viewer accepted EVRLE -> refetch
+                        # ON THE MAIN association as EVRLE. No fallback, no
+                        # probe, no second association.
                         status = _refetch_after_rejection(
                             idx + 1,
                             sop_uid,
@@ -18009,10 +18031,10 @@ def _stream_and_send_study(
                             continue
                         sent_via_refetch = True
                     else:  # decision == "fail"
-                        # Not accepted and no producible accepted TS (server lacks
-                        # transcode or nothing in common): honest per-instance
-                        # failure - the SOP UID stays in seen_sop_uids so the
-                        # final (0008,0058) lists it. No silent drop (R3).
+                        # Not accepted and no producible accepted TS: honest
+                        # per-instance failure - the SOP UID stays in
+                        # seen_sop_uids so the final (0008,0058) lists it. No
+                        # silent drop (R3).
                         logging.warning(
                             "[C-MOVE] Instance %d (%s): stored TS %s not accepted "
                             "and the server cannot produce an accepted TS - "
@@ -18516,8 +18538,6 @@ def _execute_cmove_job(
                 move_jobs_counter.labels(status="failed").inc()
             return
 
-        server_ts_list = _get_clarus_transfer_syntaxes(clarus_url, tls=tls)
-
         _suppress_state.suppress = True
         # -- Resume driver: at most ONE resume. The whole study is
         # re-streamed on a FRESH GET for the resumed pass (a conformant
@@ -18561,7 +18581,6 @@ def _execute_cmove_job(
                 move_jobs,
                 job_id,
                 accepted_contexts_map=accepted_contexts_map,
-                server_ts_list=server_ts_list,
                 sop_registry=sop_registry,
                 tls=tls,
                 spill_threshold=spill_threshold,
@@ -18667,7 +18686,6 @@ def _execute_cmove_job(
                         move_jobs,
                         job_id,
                         accepted_contexts_map=accepted_contexts_map,
-                        server_ts_list=server_ts_list,
                         sop_registry=sop_registry,
                         tls=tls,
                         spill_threshold=spill_threshold,
@@ -22638,6 +22656,110 @@ def _is_addr_in_use(exc):
         return True
     return "address already in use" in str(exc).lower()
 
+def _register_contexts(target_ae, accepted_uids, sop_registry):
+    """Add every SOP class and query/retrieve context to `target_ae`.
+
+    Shared by the ordinary AE and the Expose Rejected Instances AE: the
+    second AE exposes the SAME objects with a different QIDO view, so a
+    differing context set would make it answer a strictly narrower set
+    of requests for no reason.
+    """
+    # EVRLE is proposed FIRST for image SOP classes (see the module-level
+    # IMAGE_TS constant in clean_code.protocol): a native-only viewer
+    # accepts the (DX, 4.70) fallback association only with EVRLE first.
+    # Negotiation is acceptor-driven, so a 4.80-capable viewer still
+    # negotiates 4.80 and a stored 4.80 instance sends as-is. JPEG
+    # Lossless 4.57 and Baseline 4.50 are dropped from the proposal -
+    # never stored, never produced, and no viewer ever selected them.
+    # Non-image SOPs (SR, PR, RTSTRUCT) get uncompressed-only lists.
+    _NON_IMAGE_PFX = (
+        "1.2.840.10008.5.1.4.1.1.88.",
+        "1.2.840.10008.5.1.4.1.1.11.",
+        "1.2.840.10008.5.1.4.1.1.104.",
+        "1.2.840.10008.5.1.4.1.1.66.",
+    )
+    _NON_IMAGE_EXACT = {
+        "1.2.840.10008.5.1.4.1.1.481.3",
+        "1.2.840.10008.5.1.4.1.1.481.4",
+        "1.2.840.10008.5.1.4.1.1.481.5",
+        "1.2.840.10008.5.1.4.1.1.481.6",
+        "1.2.840.10008.5.1.4.1.1.481.7",
+        "1.2.840.10008.5.1.4.1.1.481.8",
+        "1.2.840.10008.5.1.4.1.1.481.9",
+    }
+    # PS3.8 7.1.1.13: presentation context IDs are the odd bytes 1..255,
+    # so one A-ASSOCIATE carries at most 128 contexts. Every storage class
+    # adds one SUPPORTED context plus the 7 fixed query/retrieve/MWL/MPPS/
+    # Storage Commitment supported contexts below; the REQUESTED set fills
+    # the rest of the budget. A registry large enough to overflow must not
+    # blow up AE construction (pynetdicom raises once 128 requested contexts
+    # are registered) or drop incoming C-STORE support: the REQUESTED set is
+    # capped - image classes first - and the supported registration is left
+    # untouched (an incoming C-STORE must never be refused because the
+    # outbound store_assoc proposal was trimmed).
+    _fixed_contexts = 7
+    _requested_budget = 128 - _fixed_contexts - len(accepted_uids)
+    _over_budget = _requested_budget < len(accepted_uids)
+    if _over_budget:
+        logging.warning(
+            "[DIMSE] Registry of %d storage classes exceeds the 128-context "
+            "budget with SCU requested contexts; proposing requested "
+            "contexts for image classes only, capped at %d",
+            len(accepted_uids),
+            max(0, _requested_budget),
+        )
+    for sop_uid in accepted_uids:
+        entry = sop_registry.get(sop_uid, {}) if isinstance(sop_registry, dict) else {}
+        non_image = bool(entry.get("non_image")) if isinstance(entry, dict) else False
+        if (
+            non_image
+            or sop_uid in _NON_IMAGE_EXACT
+            or sop_uid.startswith(_NON_IMAGE_PFX)
+        ):
+            ts_list = NON_IMAGE_TS
+        else:
+            ts_list = IMAGE_TS
+        # The SCP side (incoming C-STORE from viewers and modalities)
+        # accepts the broad IMAGE_TS_INCOMING set - local files arrive in
+        # their original TS, and a sender whose context is rejected
+        # reports a failed export. The SCU proposal keeps IMAGE_TS.
+        target_ae.add_supported_context(
+            sop_uid, IMAGE_TS_INCOMING if ts_list is IMAGE_TS else NON_IMAGE_TS
+        )
+        # The SCU side proposes the SAME class with IMAGE_TS (image) or
+        # NON_IMAGE_TS (non-image). The C-MOVE reactor opens a store_assoc
+        # to the Move Destination on an honest failure, and that outgoing
+        # association is built from this AE's requested_contexts: without
+        # one the proposal is empty and a strict receiver rejects the
+        # association (0xC515) instead of answering the honest
+        # 0xB000/0xC000 + (0008,0058).
+        if _requested_budget > 0 and (not _over_budget or ts_list is IMAGE_TS):
+            target_ae.add_requested_context(sop_uid, ts_list)
+            _requested_budget -= 1
+    target_ae.add_supported_context(
+        PatientRootQueryRetrieveInformationModelFind, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(
+        StudyRootQueryRetrieveInformationModelFind, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(
+        ModalityWorklistInformationFind, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(StorageCommitmentPushModel, ImplicitVRLittleEndian)
+    # PS3.4 F.7: the MPPS SOP Class is proposed with Implicit VR Little
+    # Endian, the transfer syntax its data set is defined over. Without a
+    # supported context an A-ASSOCIATE requesting MPPS alone is rejected
+    # outright, so a modality cannot open its association at all.
+    target_ae.add_supported_context(
+        ModalityPerformedProcedureStep, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(
+        StudyRootQueryRetrieveInformationModelMove, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(
+        PatientRootQueryRetrieveInformationModelMove, ImplicitVRLittleEndian
+    )
+
 def _init_dimse_ae(
     args,
     sop_index,
@@ -22706,93 +22828,7 @@ def _init_dimse_ae(
     # Bridge: register supported SOP classes from YAML registry
     accepted_uids = _get_sop_registry_uids(sop_registry)
 
-    def _register_contexts(target_ae):
-        """Add every SOP class and query/retrieve context to `target_ae`.
-
-        Shared by the ordinary AE and the Expose Rejected Instances AE: the
-        second AE exposes the SAME objects with a different QIDO view, so a
-        differing context set would make it answer a strictly narrower set
-        of requests for no reason.
-        """
-        # EVRLE is proposed FIRST for image SOP classes (see the module-level
-        # IMAGE_TS constant in clean_code.protocol): a native-only viewer
-        # accepts the (DX, 4.70) fallback association only with EVRLE first.
-        # Negotiation is acceptor-driven, so a 4.80-capable viewer still
-        # negotiates 4.80 and a stored 4.80 instance sends as-is. JPEG
-        # Lossless 4.57 and Baseline 4.50 are dropped from the proposal -
-        # never stored, never produced, and no viewer ever selected them.
-        # Non-image SOPs (SR, PR, RTSTRUCT) get uncompressed-only lists.
-        _NON_IMAGE_PFX = (
-            "1.2.840.10008.5.1.4.1.1.88.",
-            "1.2.840.10008.5.1.4.1.1.11.",
-            "1.2.840.10008.5.1.4.1.1.104.",
-            "1.2.840.10008.5.1.4.1.1.66.",
-        )
-        _NON_IMAGE_EXACT = {
-            "1.2.840.10008.5.1.4.1.1.481.3",
-            "1.2.840.10008.5.1.4.1.1.481.4",
-            "1.2.840.10008.5.1.4.1.1.481.5",
-            "1.2.840.10008.5.1.4.1.1.481.6",
-            "1.2.840.10008.5.1.4.1.1.481.7",
-            "1.2.840.10008.5.1.4.1.1.481.8",
-            "1.2.840.10008.5.1.4.1.1.481.9",
-        }
-        for sop_uid in accepted_uids:
-            entry = (
-                sop_registry.get(sop_uid, {}) if isinstance(sop_registry, dict) else {}
-            )
-            non_image = (
-                bool(entry.get("non_image")) if isinstance(entry, dict) else False
-            )
-            if (
-                non_image
-                or sop_uid in _NON_IMAGE_EXACT
-                or sop_uid.startswith(_NON_IMAGE_PFX)
-            ):
-                ts_list = NON_IMAGE_TS
-            else:
-                ts_list = IMAGE_TS
-            # The SCP side (incoming C-STORE from viewers and modalities)
-            # accepts the broad IMAGE_TS_INCOMING set - local files arrive in
-            # their original TS, and a sender whose context is rejected
-            # reports a failed export. The SCU proposal keeps IMAGE_TS.
-            #
-            # Only supported (SCP) contexts are registered here: this AE is
-            # a pure SCP and never initiates an outgoing association (the
-            # C-MOVE / N-EVENT / forward channels build their own AEs).
-            # add_requested_context on every registry UID both lied about the
-            # role and blew the 128-context UL limit for large registries,
-            # killing AE construction outright.
-            target_ae.add_supported_context(
-                sop_uid, IMAGE_TS_INCOMING if ts_list is IMAGE_TS else NON_IMAGE_TS
-            )
-        target_ae.add_supported_context(
-            PatientRootQueryRetrieveInformationModelFind, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            StudyRootQueryRetrieveInformationModelFind, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            ModalityWorklistInformationFind, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            StorageCommitmentPushModel, ImplicitVRLittleEndian
-        )
-        # PS3.4 F.7: the MPPS SOP Class is proposed with Implicit VR Little
-        # Endian, the transfer syntax its data set is defined over. Without a
-        # supported context an A-ASSOCIATE requesting MPPS alone is rejected
-        # outright, so a modality cannot open its association at all.
-        target_ae.add_supported_context(
-            ModalityPerformedProcedureStep, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            StudyRootQueryRetrieveInformationModelMove, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            PatientRootQueryRetrieveInformationModelMove, ImplicitVRLittleEndian
-        )
-
-    _register_contexts(ae)
+    _register_contexts(ae, accepted_uids, sop_registry)
     logging.info(
         "Registered %d SOP classes for C-STORE (from registry)", len(accepted_uids)
     )
@@ -22837,7 +22873,7 @@ def _init_dimse_ae(
         # handler list below; the allowlist titles are canonical, so the
         # EVT_REQUESTED folding applies here unchanged.
         expose_ae.require_calling_aet = list(_allowed_calling_aets)
-        _register_contexts(expose_ae)
+        _register_contexts(expose_ae, accepted_uids, sop_registry)
         expose_handlers = _register_handlers(
             args,
             sop_index,

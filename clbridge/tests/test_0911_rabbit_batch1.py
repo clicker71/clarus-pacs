@@ -123,9 +123,6 @@ def _drive_execute(monkeypatch, stream_result, study_sops=None, finish_returns=T
     def fake_sops(study, url, *a, **k):
         return study_sops
 
-    def fake_caps(*a, **k):
-        return []
-
     def fake_stream(*a, **k):
         return stream_result
 
@@ -134,7 +131,6 @@ def _drive_execute(monkeypatch, stream_result, study_sops=None, finish_returns=T
     monkeypatch.setattr(cm, "_associate_for_move", fake_associate)
     monkeypatch.setattr(cm, "_preflight_study_ts_by_class", fake_preflight)
     monkeypatch.setattr(cm, "_study_sop_uids", fake_sops)
-    monkeypatch.setattr(cm, "_get_clarus_transfer_syntaxes", fake_caps)
     monkeypatch.setattr(cm, "_stream_and_send_study", fake_stream)
     monkeypatch.setattr(cm, "move_jobs_counter", _noop_counter())
 
@@ -326,10 +322,41 @@ class TestClassC:
         args = _populate_args(ConfParser(str(cfg_path)))
         assert args.c_move_workers == 16
 
-    def test_init_dimse_ae_registers_no_requested_contexts(self):
-        """C2: the SCP AE registers only SUPPORTED contexts. A registry over
-        128 classes would make add_requested_context raise ValueError, so
-        building the AE for such a registry proves the SCU proposal is gone."""
+    def test_init_dimse_ae_registers_requested_contexts_for_storage(self):
+        """C2 (0712): the SCP AE registers BOTH supported and requested
+        contexts; the requested (SCU) context is what the store_assoc on an
+        honest C-MOVE failure carries, so a normal registry must have one per
+        image storage class."""
+        sop_registry = {"1.2.840.10008.5.1.4.1.1.2": {"accept": True}}
+        args = SimpleNamespace(
+            ae_title="TEST_BRIDGE",
+            inbound_network_timeout=0,
+            inbound_acse_timeout=15,
+            inbound_dimse_timeout=60,
+            max_associations=10,
+            expose_port=None,
+            expose_ae_title="TEST_QA",
+            qa_url="",
+            bridge_host="127.0.0.1",
+            bridge_port=11112,
+            log_level="INFO",
+            storage_commitment_presence=False,
+        )
+        ae, expose_ae, handlers = _init_dimse_ae(
+            args, None, None, sop_registry, None, None, None, None
+        )
+        assert [str(c.abstract_syntax) for c in ae.requested_contexts] == [
+            "1.2.840.10008.5.1.4.1.1.2"
+        ]
+        assert expose_ae is None
+        assert len(ae.supported_contexts) >= 1
+        assert handlers
+
+    def test_init_dimse_ae_caps_requested_contexts_over_budget(self):
+        """C2 (0712): a registry over the 128-context budget must not blow up
+        AE construction - the REQUESTED set is capped (empty here, because
+        the supported contexts already exhaust the budget) and the supported
+        registration is left untouched."""
         sop_registry = {
             f"1.2.840.10008.5.1.4.1.1.{i}": {"accept": True} for i in range(130)
         }
@@ -350,7 +377,9 @@ class TestClassC:
         ae, expose_ae, handlers = _init_dimse_ae(
             args, None, None, sop_registry, None, None, None, None
         )
-        assert ae.requested_contexts == []
+        assert (
+            ae.requested_contexts == []
+        ), "over-budget registry must not register requested contexts"
         assert expose_ae is None
         assert len(ae.supported_contexts) >= 130
         assert handlers

@@ -467,7 +467,6 @@ def test_the_resumed_live_row_does_not_sum_total_or_failed():
             move_jobs=recorder,
             job_id=7,
             accepted_contexts_map={CT: EVRLE},
-            server_ts_list=[EVRLE],
             sop_registry={CT: {"accept": True}},
             _skip_ids={sop1},
             _resumed=True,
@@ -635,9 +634,6 @@ def test_a_midstream_raise_still_names_the_failed_sops(monkeypatch):
     def fake_sops(study, url, *a, **k):
         return list(sop_all)
 
-    def fake_caps(*a, **k):
-        return []
-
     def fake_stream(*a, **k):
         raise ValueError("part without Content-Length")
 
@@ -646,7 +642,6 @@ def test_a_midstream_raise_still_names_the_failed_sops(monkeypatch):
     monkeypatch.setattr(cm, "_associate_for_move", fake_associate)
     monkeypatch.setattr(cm, "_preflight_study_ts_by_class", fake_preflight)
     monkeypatch.setattr(cm, "_study_sop_uids", fake_sops)
-    monkeypatch.setattr(cm, "_get_clarus_transfer_syntaxes", fake_caps)
     monkeypatch.setattr(cm, "_stream_and_send_study", fake_stream)
     monkeypatch.setattr(cm, "move_jobs_counter", _noop_counter())
 

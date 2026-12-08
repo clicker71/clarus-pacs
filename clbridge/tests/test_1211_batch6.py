@@ -356,7 +356,7 @@ def test_the_byte_budget_drives_backpressure():
         _check_backpressure(
             400, 20000, pending_bytes=2 * 1024**3, max_queue_bytes=512 * 1024**2
         )
-        == 0xC000
+        == 0xA700
     )
 
 

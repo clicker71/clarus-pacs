@@ -476,10 +476,13 @@ fn slow_request_watchdog(shutdown: Shutdown) {
     // body is a lock + a scan over at most `max_connections` entries.
     // `max(1ms)` so a zero budget (a test) does not spin.
     loop {
-        if shutdown.stopping() {
+        // Wake promptly when shutdown is requested (`request_stop` notifies the
+        // condvar), otherwise sleep the slow-request detection cadence. A plain
+        // `sleep` held `serve`'s watchdog join for up to a full cadence after
+        // stop, so every shutdown paid the 2 s poll gap.
+        if shutdown.wait_for_stop_timeout((SLOW_REQUEST / 5).max(Duration::from_millis(1))) {
             return;
         }
-        std::thread::sleep((SLOW_REQUEST / 5).max(Duration::from_millis(1)));
         // Collect the lines under the lock, emit them after it is released:
         // `clog` may block on a full channel, and holding the registry while it
         // did would stall every other request's entry/exit.

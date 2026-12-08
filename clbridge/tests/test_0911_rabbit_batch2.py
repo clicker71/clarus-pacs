@@ -208,7 +208,6 @@ def _run_execute(monkeypatch, streams, study_sops, assoc_calls=None, contexts=No
     monkeypatch.setattr(cm, "_associate_for_move", fake_associate)
     monkeypatch.setattr(cm, "_preflight_study_ts_by_class", lambda *a, **k: {})
     monkeypatch.setattr(cm, "_study_sop_uids", lambda *a, **k: study_sops)
-    monkeypatch.setattr(cm, "_get_clarus_transfer_syntaxes", lambda *a, **k: [])
     monkeypatch.setattr(cm, "_stream_and_send_study", fake_stream)
     monkeypatch.setattr(cm, "move_jobs_counter", _noop_counter())
 

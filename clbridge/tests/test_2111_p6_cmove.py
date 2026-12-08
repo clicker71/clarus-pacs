@@ -557,7 +557,6 @@ def test_an_observed_failure_extends_the_cached_sop_list(tmp_path, monkeypatch):
     delivered = [("1.2.840.10008.5.1.4.1.1.2", "1.2.3.4.5.1")]
 
     monkeypatch.setattr(cm, "_preflight_study_ts_by_class", lambda *a, **k: ({}, True))
-    monkeypatch.setattr(cm, "_get_clarus_transfer_syntaxes", lambda *a, **k: [])
     monkeypatch.setattr(cm, "_study_sop_uids", lambda *a, **k: list(cached))
     monkeypatch.setattr(
         cm,

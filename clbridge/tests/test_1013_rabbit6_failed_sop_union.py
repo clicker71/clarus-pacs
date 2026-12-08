@@ -75,7 +75,6 @@ def _wire(monkeypatch, passes):
     monkeypatch.setattr(cm, "_associate_for_move", lambda *a, **k: (_assoc(), {}))
     monkeypatch.setattr(cm, "_preflight_study_ts_by_class", lambda *a, **k: {})
     monkeypatch.setattr(cm, "_study_sop_uids", lambda *a, **k: None)
-    monkeypatch.setattr(cm, "_get_clarus_transfer_syntaxes", lambda *a, **k: [])
     monkeypatch.setattr(cm, "_stream_and_send_study", fake_stream)
     return calls
 

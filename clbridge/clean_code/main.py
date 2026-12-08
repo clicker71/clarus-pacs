@@ -3307,6 +3307,111 @@ def _is_addr_in_use(exc):
     return "address already in use" in str(exc).lower()
 
 
+def _register_contexts(target_ae, accepted_uids, sop_registry):
+    """Add every SOP class and query/retrieve context to `target_ae`.
+
+    Shared by the ordinary AE and the Expose Rejected Instances AE: the
+    second AE exposes the SAME objects with a different QIDO view, so a
+    differing context set would make it answer a strictly narrower set
+    of requests for no reason.
+    """
+    # EVRLE is proposed FIRST for image SOP classes (see the module-level
+    # IMAGE_TS constant in clean_code.protocol): a native-only viewer
+    # accepts the (DX, 4.70) fallback association only with EVRLE first.
+    # Negotiation is acceptor-driven, so a 4.80-capable viewer still
+    # negotiates 4.80 and a stored 4.80 instance sends as-is. JPEG
+    # Lossless 4.57 and Baseline 4.50 are dropped from the proposal -
+    # never stored, never produced, and no viewer ever selected them.
+    # Non-image SOPs (SR, PR, RTSTRUCT) get uncompressed-only lists.
+    _NON_IMAGE_PFX = (
+        "1.2.840.10008.5.1.4.1.1.88.",
+        "1.2.840.10008.5.1.4.1.1.11.",
+        "1.2.840.10008.5.1.4.1.1.104.",
+        "1.2.840.10008.5.1.4.1.1.66.",
+    )
+    _NON_IMAGE_EXACT = {
+        "1.2.840.10008.5.1.4.1.1.481.3",
+        "1.2.840.10008.5.1.4.1.1.481.4",
+        "1.2.840.10008.5.1.4.1.1.481.5",
+        "1.2.840.10008.5.1.4.1.1.481.6",
+        "1.2.840.10008.5.1.4.1.1.481.7",
+        "1.2.840.10008.5.1.4.1.1.481.8",
+        "1.2.840.10008.5.1.4.1.1.481.9",
+    }
+    # PS3.8 7.1.1.13: presentation context IDs are the odd bytes 1..255,
+    # so one A-ASSOCIATE carries at most 128 contexts. Every storage class
+    # adds one SUPPORTED context plus the 7 fixed query/retrieve/MWL/MPPS/
+    # Storage Commitment supported contexts below; the REQUESTED set fills
+    # the rest of the budget. A registry large enough to overflow must not
+    # blow up AE construction (pynetdicom raises once 128 requested contexts
+    # are registered) or drop incoming C-STORE support: the REQUESTED set is
+    # capped - image classes first - and the supported registration is left
+    # untouched (an incoming C-STORE must never be refused because the
+    # outbound store_assoc proposal was trimmed).
+    _fixed_contexts = 7
+    _requested_budget = 128 - _fixed_contexts - len(accepted_uids)
+    _over_budget = _requested_budget < len(accepted_uids)
+    if _over_budget:
+        logging.warning(
+            "[DIMSE] Registry of %d storage classes exceeds the 128-context "
+            "budget with SCU requested contexts; proposing requested "
+            "contexts for image classes only, capped at %d",
+            len(accepted_uids),
+            max(0, _requested_budget),
+        )
+    for sop_uid in accepted_uids:
+        entry = sop_registry.get(sop_uid, {}) if isinstance(sop_registry, dict) else {}
+        non_image = bool(entry.get("non_image")) if isinstance(entry, dict) else False
+        if (
+            non_image
+            or sop_uid in _NON_IMAGE_EXACT
+            or sop_uid.startswith(_NON_IMAGE_PFX)
+        ):
+            ts_list = NON_IMAGE_TS
+        else:
+            ts_list = IMAGE_TS
+        # The SCP side (incoming C-STORE from viewers and modalities)
+        # accepts the broad IMAGE_TS_INCOMING set - local files arrive in
+        # their original TS, and a sender whose context is rejected
+        # reports a failed export. The SCU proposal keeps IMAGE_TS.
+        target_ae.add_supported_context(
+            sop_uid, IMAGE_TS_INCOMING if ts_list is IMAGE_TS else NON_IMAGE_TS
+        )
+        # The SCU side proposes the SAME class with IMAGE_TS (image) or
+        # NON_IMAGE_TS (non-image). The C-MOVE reactor opens a store_assoc
+        # to the Move Destination on an honest failure, and that outgoing
+        # association is built from this AE's requested_contexts: without
+        # one the proposal is empty and a strict receiver rejects the
+        # association (0xC515) instead of answering the honest
+        # 0xB000/0xC000 + (0008,0058).
+        if _requested_budget > 0 and (not _over_budget or ts_list is IMAGE_TS):
+            target_ae.add_requested_context(sop_uid, ts_list)
+            _requested_budget -= 1
+    target_ae.add_supported_context(
+        PatientRootQueryRetrieveInformationModelFind, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(
+        StudyRootQueryRetrieveInformationModelFind, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(
+        ModalityWorklistInformationFind, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(StorageCommitmentPushModel, ImplicitVRLittleEndian)
+    # PS3.4 F.7: the MPPS SOP Class is proposed with Implicit VR Little
+    # Endian, the transfer syntax its data set is defined over. Without a
+    # supported context an A-ASSOCIATE requesting MPPS alone is rejected
+    # outright, so a modality cannot open its association at all.
+    target_ae.add_supported_context(
+        ModalityPerformedProcedureStep, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(
+        StudyRootQueryRetrieveInformationModelMove, ImplicitVRLittleEndian
+    )
+    target_ae.add_supported_context(
+        PatientRootQueryRetrieveInformationModelMove, ImplicitVRLittleEndian
+    )
+
+
 def _init_dimse_ae(
     args,
     sop_index,
@@ -3375,93 +3480,7 @@ def _init_dimse_ae(
     # Bridge: register supported SOP classes from YAML registry
     accepted_uids = _get_sop_registry_uids(sop_registry)
 
-    def _register_contexts(target_ae):
-        """Add every SOP class and query/retrieve context to `target_ae`.
-
-        Shared by the ordinary AE and the Expose Rejected Instances AE: the
-        second AE exposes the SAME objects with a different QIDO view, so a
-        differing context set would make it answer a strictly narrower set
-        of requests for no reason.
-        """
-        # EVRLE is proposed FIRST for image SOP classes (see the module-level
-        # IMAGE_TS constant in clean_code.protocol): a native-only viewer
-        # accepts the (DX, 4.70) fallback association only with EVRLE first.
-        # Negotiation is acceptor-driven, so a 4.80-capable viewer still
-        # negotiates 4.80 and a stored 4.80 instance sends as-is. JPEG
-        # Lossless 4.57 and Baseline 4.50 are dropped from the proposal -
-        # never stored, never produced, and no viewer ever selected them.
-        # Non-image SOPs (SR, PR, RTSTRUCT) get uncompressed-only lists.
-        _NON_IMAGE_PFX = (
-            "1.2.840.10008.5.1.4.1.1.88.",
-            "1.2.840.10008.5.1.4.1.1.11.",
-            "1.2.840.10008.5.1.4.1.1.104.",
-            "1.2.840.10008.5.1.4.1.1.66.",
-        )
-        _NON_IMAGE_EXACT = {
-            "1.2.840.10008.5.1.4.1.1.481.3",
-            "1.2.840.10008.5.1.4.1.1.481.4",
-            "1.2.840.10008.5.1.4.1.1.481.5",
-            "1.2.840.10008.5.1.4.1.1.481.6",
-            "1.2.840.10008.5.1.4.1.1.481.7",
-            "1.2.840.10008.5.1.4.1.1.481.8",
-            "1.2.840.10008.5.1.4.1.1.481.9",
-        }
-        for sop_uid in accepted_uids:
-            entry = (
-                sop_registry.get(sop_uid, {}) if isinstance(sop_registry, dict) else {}
-            )
-            non_image = (
-                bool(entry.get("non_image")) if isinstance(entry, dict) else False
-            )
-            if (
-                non_image
-                or sop_uid in _NON_IMAGE_EXACT
-                or sop_uid.startswith(_NON_IMAGE_PFX)
-            ):
-                ts_list = NON_IMAGE_TS
-            else:
-                ts_list = IMAGE_TS
-            # The SCP side (incoming C-STORE from viewers and modalities)
-            # accepts the broad IMAGE_TS_INCOMING set - local files arrive in
-            # their original TS, and a sender whose context is rejected
-            # reports a failed export. The SCU proposal keeps IMAGE_TS.
-            #
-            # Only supported (SCP) contexts are registered here: this AE is
-            # a pure SCP and never initiates an outgoing association (the
-            # C-MOVE / N-EVENT / forward channels build their own AEs).
-            # add_requested_context on every registry UID both lied about the
-            # role and blew the 128-context UL limit for large registries,
-            # killing AE construction outright.
-            target_ae.add_supported_context(
-                sop_uid, IMAGE_TS_INCOMING if ts_list is IMAGE_TS else NON_IMAGE_TS
-            )
-        target_ae.add_supported_context(
-            PatientRootQueryRetrieveInformationModelFind, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            StudyRootQueryRetrieveInformationModelFind, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            ModalityWorklistInformationFind, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            StorageCommitmentPushModel, ImplicitVRLittleEndian
-        )
-        # PS3.4 F.7: the MPPS SOP Class is proposed with Implicit VR Little
-        # Endian, the transfer syntax its data set is defined over. Without a
-        # supported context an A-ASSOCIATE requesting MPPS alone is rejected
-        # outright, so a modality cannot open its association at all.
-        target_ae.add_supported_context(
-            ModalityPerformedProcedureStep, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            StudyRootQueryRetrieveInformationModelMove, ImplicitVRLittleEndian
-        )
-        target_ae.add_supported_context(
-            PatientRootQueryRetrieveInformationModelMove, ImplicitVRLittleEndian
-        )
-
-    _register_contexts(ae)
+    _register_contexts(ae, accepted_uids, sop_registry)
     logging.info(
         "Registered %d SOP classes for C-STORE (from registry)", len(accepted_uids)
     )
@@ -3506,7 +3525,7 @@ def _init_dimse_ae(
         # handler list below; the allowlist titles are canonical, so the
         # EVT_REQUESTED folding applies here unchanged.
         expose_ae.require_calling_aet = list(_allowed_calling_aets)
-        _register_contexts(expose_ae)
+        _register_contexts(expose_ae, accepted_uids, sop_registry)
         expose_handlers = _register_handlers(
             args,
             sop_index,

@@ -73,9 +73,6 @@ def test_resume_reassociates_once_and_delivers_each_once(monkeypatch):
     def fake_sops(study, url, *a, **k):
         return list(sop_all)
 
-    def fake_caps(*a, **k):
-        return []
-
     def fake_stream(
         assoc,
         study,
@@ -84,7 +81,6 @@ def test_resume_reassociates_once_and_delivers_each_once(monkeypatch):
         move_jobs,
         job_id,
         accepted_contexts_map=None,
-        server_ts_list=None,
         sop_registry=None,
         tls=None,
         spill_threshold=0,
@@ -121,7 +117,6 @@ def test_resume_reassociates_once_and_delivers_each_once(monkeypatch):
     monkeypatch.setattr(cm, "_associate_for_move", fake_associate)
     monkeypatch.setattr(cm, "_preflight_study_ts_by_class", fake_preflight)
     monkeypatch.setattr(cm, "_study_sop_uids", fake_sops)
-    monkeypatch.setattr(cm, "_get_clarus_transfer_syntaxes", fake_caps)
     monkeypatch.setattr(cm, "_stream_and_send_study", fake_stream)
     monkeypatch.setattr(
         cm,
@@ -172,9 +167,6 @@ def test_resume_second_loss_gives_honest_partial_with_tail(monkeypatch):
     def fake_sops(study, url, *a, **k):
         return list(sop_all)
 
-    def fake_caps(*a, **k):
-        return []
-
     def fake_stream(
         assoc,
         study,
@@ -183,7 +175,6 @@ def test_resume_second_loss_gives_honest_partial_with_tail(monkeypatch):
         move_jobs,
         job_id,
         accepted_contexts_map=None,
-        server_ts_list=None,
         sop_registry=None,
         tls=None,
         spill_threshold=0,
@@ -215,7 +206,6 @@ def test_resume_second_loss_gives_honest_partial_with_tail(monkeypatch):
     monkeypatch.setattr(cm, "_associate_for_move", fake_associate)
     monkeypatch.setattr(cm, "_preflight_study_ts_by_class", fake_preflight)
     monkeypatch.setattr(cm, "_study_sop_uids", fake_sops)
-    monkeypatch.setattr(cm, "_get_clarus_transfer_syntaxes", fake_caps)
     monkeypatch.setattr(cm, "_stream_and_send_study", fake_stream)
     monkeypatch.setattr(
         cm,

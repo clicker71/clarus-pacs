@@ -40,7 +40,6 @@ from pynetdicom.sop_class import (
 from clean_code.http_helpers import (
     QidoPage,
     _qido_request,
-    dicomweb_base,
     service_base_url,
 )
 from clean_code.metrics import (
@@ -77,9 +76,9 @@ from clean_code.utils import _shutdown_requested, mask_patient_id, normalize_hos
 # ---------------------------------------------------------------------------
 # No probe/second association: the bridge NEVER opens one to a C-MOVE
 # destination. The main association is the ONLY delivery association; a stored
-# TS the viewer did not accept is either refetched on the MAIN association (if
-# the server can produce an accepted TS) or fails honestly. There is no
-# fallback/probe/reject-cache machinery. Retrying the main association is
+# TS the viewer did not accept is either refetched on the MAIN association as
+# EVRLE (the standard Default D, PS3.18 8.7.3.1) or fails honestly. There is
+# no fallback/probe/reject-cache machinery. Retrying the main association is
 # governed by the single outbound_assoc_attempts knob (PS3.8 9.1.4 Note 2
 # leaves retry policy to the implementation).
 # ---------------------------------------------------------------------------
@@ -1737,121 +1736,6 @@ def _send_storage_commitment(
 
 
 # ---------------------------------------------------------------------------
-# Lazy-load Clarus capabilities (GET /dicomweb) at first C-MOVE.
-# Don't query at startup  -  server may not be running yet.
-# Query on first use, cache result, fall back to defaults if unreachable.
-# ---------------------------------------------------------------------------
-_TS_NAMES = {
-    "1.2.840.10008.1.2": "Implicit VR Little Endian",
-    "1.2.840.10008.1.2.1": "Explicit VR Little Endian",
-    "1.2.840.10008.1.2.1.99": "Deflated Explicit VR Little Endian",
-    "1.2.840.10008.1.2.2": "Explicit VR Big Endian",
-    "1.2.840.10008.1.2.4.50": "JPEG Baseline",
-    "1.2.840.10008.1.2.4.51": "JPEG Extended",
-    "1.2.840.10008.1.2.4.57": "JPEG Lossless SV1",
-    "1.2.840.10008.1.2.4.70": "JPEG Lossless SV1 (first-order)",
-    "1.2.840.10008.1.2.4.80": "JPEG-LS Lossless",
-    "1.2.840.10008.1.2.4.81": "JPEG-LS Near-Lossless",
-    "1.2.840.10008.1.2.4.90": "JPEG 2000 Lossless",
-    "1.2.840.10008.1.2.4.91": "JPEG 2000",
-    "1.2.840.10008.1.2.4.92": "JPEG 2000 Part 2",
-    "1.2.840.10008.1.2.5": "RLE Lossless",
-}
-
-
-def _ts_name(uid):
-    """Human-readable transfer syntax name for CAPS logging.
-
-    Was a NameError before: the helper was called but never defined, so the
-    whole caps fetch died and the bridge always fell back to passthrough.
-    """
-    return _TS_NAMES.get(uid, uid)
-
-
-def _get_clarus_transfer_syntaxes(clarus_url, timeout=5.0, tls=None):
-    """Query Clarus /dicomweb for transfer syntax capabilities.
-
-    Result is cached in the function's closure after first success.
-
-    IMPORTANT: CAPS announces only encode-capable
-    transcode-target codecs. An empty CAPS means "no transcoding available,
-    request without ?transferSyntax=, receive stored bytes as-is."
-    Bridge MUST NOT invent capabilities the server doesn't claim.
-
-    NB: "MUST NOT invent" applies to *compressed*
-    transcode targets - we never refetch to a compressed TS the server did
-    not announce. It does NOT exclude EVRLE: a transcode-capable server is
-    expected to be able to return the standard default EVRLE representation
-    (PS3.18 8.7.3.1), so `_pick_refetch_ts` adds EVRLE on its own when
-    `server_ts_list` is non-empty. On a no-transcode server (this list empty)
-    nothing - including EVRLE - is invented or requested.
-
-    Args:
-        clarus_url: Clarus DICOMweb base URL (single knob, 2908).
-        timeout: HTTP request timeout in seconds.
-        tls: optional (cert_path, key_path) tuple for mTLS.
-
-    Returns:
-        List of transfer syntax UID strings (empty if server can't transcode).
-    """
-    cache_key = clarus_url
-    if not hasattr(_get_clarus_transfer_syntaxes, "cache"):
-        _get_clarus_transfer_syntaxes.cache = {}
-    cache = _get_clarus_transfer_syntaxes.cache
-    cached_entry = cache.get(cache_key)
-    if cached_entry:
-        ts_list, cached_at = cached_entry
-        if time.time() - cached_at < 60:
-            return ts_list
-
-    ts_list = []
-    base = dicomweb_base(clarus_url)
-    try:
-        resp = requests.get(
-            base,
-            timeout=timeout,
-            cert=tls,
-        )
-        resp.raise_for_status()
-        caps = resp.json()
-        tc_list = caps.get("transferCapabilities")
-        if tc_list:
-            for tc in tc_list:
-                ts_list.extend(tc.get("transferSyntaxUid", []))
-            ts_list = sorted(set(ts_list))
-            logging.info(
-                "[CAPS] %s -> %d transfer syntax(es):",
-                base,
-                len(ts_list),
-            )
-            for ts in ts_list:
-                logging.info("[CAPS]   %s", _ts_name(ts))
-        elif tc_list is not None:
-            # Empty array []  -  server honestly reports: no transcoding.
-            logging.info(
-                "[CAPS] Server %s: empty transferCapabilities - "
-                "passthrough mode (no transcoding, bridge will not request ?transferSyntax=)",
-                clarus_url,
-            )
-        else:
-            # null/absent  -  treat as empty (no transcode).
-            logging.info(
-                "[CAPS] Server %s: no transferCapabilities field - " "passthrough mode",
-                clarus_url,
-            )
-    except Exception as e:
-        logging.warning(
-            "[CAPS] Clarus %s unreachable: %s - assuming passthrough mode",
-            clarus_url,
-            e,
-        )
-        ts_list = []
-
-    _get_clarus_transfer_syntaxes.cache[cache_key] = (ts_list, time.time())
-    return ts_list
-
-
-# ---------------------------------------------------------------------------
 # _associate_for_move  -  establish C-STORE association with target SCP
 # ---------------------------------------------------------------------------
 def _is_image_sop(sop_uid, sop_registry=None):
@@ -2835,38 +2719,18 @@ def _ensure_file_meta_bytes(dicom_bytes, sop_class_uid, sop_uid, ts_uid):
     return prefix + trio + dicom_bytes[meta_end:]
 
 
-def _pick_refetch_ts(accepted_ts_for_class, server_ts_list):
+def _pick_refetch_ts(accepted_ts_for_class):
     """Choose the refetch transfer syntax for a stored-not-accepted instance.
 
-    The bridge NEVER opens a second/probe association; a stored TS the viewer
-    did not accept is delivered only if the server can produce an accepted TS.
-    The refetch target is drawn from the intersection of the viewer's accepted
-    set for the class and the server's producible set (caps). Priority within
-    that intersection: EVRLE, then IVRLE, then any remaining accepted TS
-    (deterministic order).
+    The refetch target is the standard Default (D) transfer syntax for image
+    instances, Explicit VR Little Endian (PS3.18 8.7.3.1 Table 8.7.3-2). It
+    is requested only when the viewer accepted EVRLE for the class. IVRLE and
+    EVRBE are banned over Web Services (PS3.18 8.7.3) and are never
+    requested. The bridge NEVER opens a second/probe association: when the
+    viewer did not accept EVRLE there is no deliverable uncompressed form and
+    the caller fails the instance honestly.
 
-    The caps endpoint declares only the compressed transcode-target codecs and
-    does NOT declare EVRLE/IVRLE, yet a server that serves `?transferSyntax=`
-    (transcode-capable) requests is expected to be able to return an
-    uncompressed form. PS3.18 8.7.3.1 (Table 8.7.3-2) makes Explicit VR Little
-    Endian the Default (D) media-type transfer syntax for Image/Video/Text/Other
-    instances and returns it "unless the origin server has only access to the
-    pixel data in lossy compressed form or ... such length that it cannot be
-    encoded in the Explicit VR Little Endian Transfer Syntax" - i.e. EVRLE is
-    the standard default representation, not an optional transcode target, so a
-    transcode-capable origin server can be expected to produce it.
-    Therefore, when the server reports transcode capabilities
-    (`server_ts_list` non-empty) EVRLE is treated as producible and added to
-    the candidate set before the intersection - a transcode build has an EVRLE
-    encoder. This is not inventing a capability. If the server in fact cannot
-    produce EVRLE the refetch itself returns 406 and the instance fails
-    honestly (the same outcome as before, so this cannot regress). When
-    `server_ts_list` is EMPTY (a no-transcode server) EVRLE is NOT added -
-    nothing can be transcoded, a refetch call would be wasted, and the
-    instance fails honestly as today.
-
-    Returns the chosen TS UID, or '' when no deliverable form exists (the
-    caller must fail the instance honestly).
+    Returns EVRLE when it is in the accepted set, otherwise ''.
     """
     if isinstance(accepted_ts_for_class, str):
         acc = {accepted_ts_for_class} if accepted_ts_for_class else set()
@@ -2874,20 +2738,7 @@ def _pick_refetch_ts(accepted_ts_for_class, server_ts_list):
         acc = set(accepted_ts_for_class)
     else:
         acc = set(accepted_ts_for_class or set())
-    prod = set(server_ts_list or [])
-    if prod:
-        # A transcode-capable origin server is expected to be able to produce
-        # EVRLE (PS3.18 8.7.3.1: EVRLE is the Default D transfer syntax for
-        # image instances). EVRLE is never invented on a no-transcode server
-        # (prod empty below).
-        prod.add(ExplicitVRLittleEndian)
-    cand = acc & prod
-    if not cand:
-        return ""
-    for ts in (ExplicitVRLittleEndian, ImplicitVRLittleEndian):
-        if ts in cand:
-            return ts
-    return sorted(cand)[0]
+    return ExplicitVRLittleEndian if ExplicitVRLittleEndian in acc else ""
 
 
 def _decide_send_path(accepted_ts_for_class, actual_ts, is_image):
@@ -2896,15 +2747,14 @@ def _decide_send_path(accepted_ts_for_class, actual_ts, is_image):
     Returns 'send_as_is' (C-STORE the stored bytes on the main association
     - the stored TS is accepted by the viewer, or it is a non-image SOP, or
     the stored TS is unknown) or 'needs_deliver' (a stored TS the viewer did
-    NOT accept on the main association - the caller then chooses a
-    deliverable refetch TS via `_pick_refetch_ts`, or fails the instance
-    honestly when the server cannot produce one).
+    NOT accept on the main association - the caller then chooses the refetch
+    TS via `_pick_refetch_ts` (EVRLE only), or fails the instance honestly
+    when the viewer did not accept EVRLE).
 
     obligation: the bridge NEVER opens a probe / second association to a
     C-MOVE destination. The fallback path is gone; the only outcomes per
-    stored-not-accepted image are refetch on the MAIN association (if the
-    server can produce an accepted TS) or an honest per-instance failure with
-    reason (no silent drops).
+    stored-not-accepted image are refetch on the MAIN association as EVRLE
+    or an honest per-instance failure with reason (no silent drops).
     """
     if not is_image:
         return "send_as_is"
@@ -2935,6 +2785,28 @@ def _pydicom_file_meta_ts(dicom_bytes):
         return ""
 
 
+def _content_type_transfer_syntax(content_type):
+    """Read the `transfer-syntax` parameter off a Content-Type header.
+
+    The parameter name is matched case-insensitively (HTTP header parameter
+    names are case-insensitive); the value is a transfer syntax UID returned
+    verbatim, so the caller compares it against the requested UID. Returns ''
+    when the header or the parameter is absent.
+    """
+    if not content_type:
+        return ""
+    for part in content_type.split(";"):
+        kv = part.strip()
+        if "=" not in kv:
+            continue
+        name, _, value = kv.partition("=")
+        if name.strip().lower() == "transfer-syntax":
+            val = value.strip().strip('"')
+            if val:
+                return val
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # _stream_and_send_study  -  stream study from Clarus, send via C-STORE
 # ---------------------------------------------------------------------------
@@ -2946,7 +2818,6 @@ def _stream_and_send_study(
     move_jobs,
     job_id,
     accepted_contexts_map=None,
-    server_ts_list=None,
     sop_registry=None,
     tls=None,
     spill_threshold=SPILL_THRESHOLD,
@@ -2973,10 +2844,8 @@ def _stream_and_send_study(
     destination. Delivery per instance follows the negotiation result on the
     MAIN association:
     - stored TS accepted -> send_as_is (passthrough);
-    - stored TS not accepted AND the server can produce an accepted TS (the
-      intersection of the viewer's accepted set and the server caps) ->
-      refetch the instance on the MAIN association with ?transferSyntax=
-      (priority EVRLE -> IVRLE -> any);
+    - stored TS not accepted -> refetch the instance on the MAIN association
+      with ?transferSyntax=EVRLE (the standard Default D, PS3.18 8.7.3.1);
     - otherwise -> an honest per-instance failure (the undelivered SOP UID
       lands in the (0008,0058) list of the final response).
 
@@ -3046,8 +2915,6 @@ def _stream_and_send_study(
             return base + (lost,)
         return base
 
-    # Negotiate transfer syntax between viewer and server
-    server_ts = server_ts_list if server_ts_list else []
     if accepted_contexts_map is not None and not accepted_contexts_map:
         # No accepted presentation context and therefore no refetch target.
         # The job finishes failed with zero slices delivered and the C-MOVE
@@ -3060,24 +2927,10 @@ def _stream_and_send_study(
             "C-MOVE-RSP is a Failure (0xC000)",
         )
         return _out(no_common=True)
-    if server_ts:
-        # Stored-first: the study-level GET NEVER carries
-        # ?transferSyntax=. The server can transcode; per-instance
-        # refetch picks a target from the accepted set.
-        logging.info(
-            "[C-MOVE] Server transcode available (%d TS); streams stored "
-            "bytes; not-accepted instances refetch on the main association",
-            len(server_ts),
-        )
-    else:
-        # Passthrough mode: server has no transcode capabilities. Don't
-        # request ?transferSyntax=. Server returns stored bytes as-is. The
-        # bridge forwards whatever it receives; a stored TS the viewer did
-        # not accept cannot be produced -> honest per-instance failure.
-        logging.info(
-            "[C-MOVE] Passthrough mode - server has no transcode; stored "
-            "bytes only, not-accepted instances fail honestly",
-        )
+    logging.info(
+        "[C-MOVE] Stored-first; stored-not-accepted refetches as EVRLE "
+        "(PS3.18 8.7.3.1)"
+    )
 
     # ONE streaming GET WITHOUT ?transferSyntax=, scoped to the requested
     # level (PS3.4 C.4.2.1.2): STUDY fetches the study, SERIES the named
@@ -3153,11 +3006,11 @@ def _stream_and_send_study(
     ):
         """Per-instance refetch + C-STORE on the MAIN association.
 
-        Called when the stored TS is not accepted but a deliverable TS exists
-        (the caller passes `refetch_ts` chosen from the accepted x server
-        intersection via `_pick_refetch_ts` - never a probe/second
-        association). A series UID is required to build the instance URL.
-        Updates the refetched/failed counters and returns the C-STORE status
+        Called when the stored TS is not accepted but the viewer accepted
+        EVRLE (the caller passes `refetch_ts` = EVRLE chosen via
+        `_pick_refetch_ts` - never a probe/second association). A series UID
+        is required to build the instance URL. Updates the
+        refetched/failed counters and returns the C-STORE status
         (None = failure already counted).
         """
         nonlocal refetched, failed
@@ -3262,6 +3115,43 @@ def _stream_and_send_study(
                         pass
             if _written == 0:
                 raise ValueError("empty refetch body")
+            # The origin MAY transcode (PS3.18 8.7.3): a no-transcode server
+            # answers 200 with its STORED bytes even for ?transferSyntax=EVRLE
+            # instead of 406. The bytes actually returned must carry the
+            # requested transfer syntax before the C-STORE, or the file-meta
+            # rewrite below would label stored compressed bytes as EVRLE and
+            # send them on the EVRLE context as garbage.
+            _actual_refetch_ts = (
+                _content_type_transfer_syntax(r2.headers.get("Content-Type"))
+                or _extract_meta_ui(_prefix, 0x0010)
+                or ""
+            )
+            if not _actual_refetch_ts:
+                logging.warning(
+                    "[C-MOVE] Instance %d (%s): refetch response transfer "
+                    "syntax is not verifiable - counted failed",
+                    idx,
+                    sop_uid,
+                )
+                for _p in (_rtmp, _rtmp2):
+                    if _p:
+                        _unlink_quiet(_p)
+                failed += 1
+                return None
+            if _actual_refetch_ts != refetch_ts:
+                logging.warning(
+                    "[C-MOVE] Instance %d (%s): server returned TS %s, "
+                    "requested %s - counted failed",
+                    idx,
+                    sop_uid,
+                    _actual_refetch_ts,
+                    refetch_ts,
+                )
+                for _p in (_rtmp, _rtmp2):
+                    if _p:
+                        _unlink_quiet(_p)
+                failed += 1
+                return None
             _fixed = _ensure_file_meta_bytes(
                 _prefix, sop_class_uid, sop_uid, refetch_ts
             )
@@ -3359,16 +3249,16 @@ def _stream_and_send_study(
     ):
         """Refetch one not-accepted instance on the MAIN association.
 
-        Refetch target = a TS the viewer accepts AND the server can produce,
-        chosen by `_pick_refetch_ts` (EVRLE -> IVRLE -> any). No probe /
-        second association is ever used. Returns the C-STORE status
+        Refetch target = EVRLE when the viewer accepted it, chosen by
+        `_pick_refetch_ts` (the standard Default D, PS3.18 8.7.3.1). No probe
+        / second association is ever used. Returns the C-STORE status
         (None = failure already counted by _refetch_and_send; the caller then
         lets the undelivered SOP UID land in the (0008,0058) failed list).
         """
         _acc = (
             accepted_contexts_map.get(sop_class_uid) if accepted_contexts_map else None
         )
-        refetch_ts = _pick_refetch_ts(_acc, server_ts)
+        refetch_ts = _pick_refetch_ts(_acc)
         if not refetch_ts:
             # No deliverable form - honest per-instance failure. The SOP
             # UID stays in seen_sop_uids so the final (0008,0058) lists it.
@@ -3510,12 +3400,12 @@ def _stream_and_send_study(
                 is_image = _is_image_sop(sop_class_uid, sop_registry)
                 decision = _decide_send_path(viewer_ts, actual_ts, is_image)
                 # The bridge NEVER opens a probe/second association.
-                # A stored TS the viewer did NOT accept is either delivered on the
-                # MAIN association by refetching in a producible accepted TS
-                # (EVRLE -> IVRLE -> any from accepted x server intersection), or
-                # - when the server cannot produce one - failed honestly.
+                # A stored TS the viewer did NOT accept is either delivered on
+                # the MAIN association by refetching as EVRLE (the standard
+                # Default D, PS3.18 8.7.3.1), or - when the viewer did not
+                # accept EVRLE - failed honestly.
                 if decision == "needs_deliver":
-                    refetch_ts = _pick_refetch_ts(viewer_ts, server_ts)
+                    refetch_ts = _pick_refetch_ts(viewer_ts)
                     decision = "refetch_main" if refetch_ts else "fail"
 
                 # Pass-through: raw bytes -> temp file -> pynetdicom reads directly.
@@ -3571,9 +3461,9 @@ def _stream_and_send_study(
                         except Exception:
                             pass
                     elif decision == "refetch_main":
-                        # Not accepted + a producible accepted TS exists ->
-                        # refetch ON THE MAIN association in that TS. No fallback,
-                        # no probe, no second association.
+                        # Not accepted + the viewer accepted EVRLE -> refetch
+                        # ON THE MAIN association as EVRLE. No fallback, no
+                        # probe, no second association.
                         status = _refetch_after_rejection(
                             idx + 1,
                             sop_uid,
@@ -3588,10 +3478,10 @@ def _stream_and_send_study(
                             continue
                         sent_via_refetch = True
                     else:  # decision == "fail"
-                        # Not accepted and no producible accepted TS (server lacks
-                        # transcode or nothing in common): honest per-instance
-                        # failure - the SOP UID stays in seen_sop_uids so the
-                        # final (0008,0058) lists it. No silent drop (R3).
+                        # Not accepted and no producible accepted TS: honest
+                        # per-instance failure - the SOP UID stays in
+                        # seen_sop_uids so the final (0008,0058) lists it. No
+                        # silent drop (R3).
                         logging.warning(
                             "[C-MOVE] Instance %d (%s): stored TS %s not accepted "
                             "and the server cannot produce an accepted TS - "
@@ -4100,8 +3990,6 @@ def _execute_cmove_job(
                 move_jobs_counter.labels(status="failed").inc()
             return
 
-        server_ts_list = _get_clarus_transfer_syntaxes(clarus_url, tls=tls)
-
         _suppress_state.suppress = True
         # -- Resume driver: at most ONE resume. The whole study is
         # re-streamed on a FRESH GET for the resumed pass (a conformant
@@ -4145,7 +4033,6 @@ def _execute_cmove_job(
                 move_jobs,
                 job_id,
                 accepted_contexts_map=accepted_contexts_map,
-                server_ts_list=server_ts_list,
                 sop_registry=sop_registry,
                 tls=tls,
                 spill_threshold=spill_threshold,
@@ -4251,7 +4138,6 @@ def _execute_cmove_job(
                         move_jobs,
                         job_id,
                         accepted_contexts_map=accepted_contexts_map,
-                        server_ts_list=server_ts_list,
                         sop_registry=sop_registry,
                         tls=tls,
                         spill_threshold=spill_threshold,

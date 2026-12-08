@@ -67,11 +67,12 @@ class HealthChecker:
         self._consecutive_failures = 0
         self._disabled_until_restart = False  # set on 404 in "probe" mode
         self._last_reason = ""
-        # R11: set when /health answers 4xx. That is the server being reachable
-        # but refusing the probe (bad auth, wrong verb, throttling), which says
-        # nothing about whether it can store. The gate is restored while this
-        # is set, so a transient probe rejection cannot pin every C-STORE to
-        # 0xA700 for the life of the process.
+        # R11: set when /health answers a non-200 status (4xx or 5xx). That is
+        # the server being reachable but refusing the probe (bad auth, wrong
+        # verb, throttling) or reporting an internal error - none of which says
+        # it cannot store a fresh study. The gate is restored while this is
+        # set, so a transient probe rejection or server error cannot pin every
+        # C-STORE to 0xA700 for the life of the process.
         self._probe_rejected = False
 
         # Background thread
@@ -188,8 +189,10 @@ class HealthChecker:
         `was_dead` flag.
 
         Split out of the loop so each verdict is reachable without a thread:
-        the 4xx/5xx distinction is the whole point of the branch and could not
-        be exercised while it lived inside an infinite loop.
+        the boundary between "the server answered" (any HTTP status) and
+        "transport failure" (ConnectionError / Timeout / TLS / DNS) is the
+        whole point of the branch and could not be exercised while it lived
+        inside an infinite loop.
         """
         url = self._health_url
         try:
@@ -207,42 +210,55 @@ class HealthChecker:
                     self._clarus_url,
                 )
                 return was_dead
-            if 400 <= resp.status_code < 500:
-                # A 4xx is the SERVER ANSWERING: it is alive and refusing this
-                # particular request. 401/403 mean the probe is unauthenticated
-                # or the config is wrong, 405 that the verb is wrong, 429 that
-                # the probe is being throttled. Reporting "down" for them
+            if resp.status_code >= 400:
+                # A non-200 HTTP answer is the SERVER ANSWERING: it is alive
+                # and responding, even when it refuses this particular request
+                # (401/403/405/429) or reports an internal error (5xx). For
+                # Clarus a 503 from /health means the manifest index is
+                # degraded - internal read-side state - not "I cannot store a
+                # fresh study", so treating it as down rejected C-STORE the
+                # server would have accepted. Reporting "down" for any of them
                 # cleared the health Event and made every C-STORE answer
                 # 0xA700 - a bridge that stores nothing because its own probe
-                # is unauthorised is worse than one that stores and lets the
-                # real request fail on its own merits.
+                # cannot pass is worse than one that stores and lets the real
+                # STOW fail on its own merits.
                 #
                 # The probe's own "not found" is the 404 case above. Any other
-                # 4xx therefore means the endpoint exists but this request
-                # cannot use it: keep the last verdict, and say so once so the
-                # operator can fix the probe.
-                reason = f"probe rejected HTTP {resp.status_code}"
+                # status therefore means the endpoint answered: keep the last
+                # verdict, and say so once so the operator can fix the probe
+                # (4xx) or the server's own error (5xx).
+                reason = f"server answered HTTP {resp.status_code}"
                 if not self._probe_rejected:
-                    logging.warning(
-                        "[HEALTH] /health answered HTTP %d - server is "
-                        "reachable but the probe is not accepted; keeping "
-                        "C-STORE enabled (check auth/config)",
-                        resp.status_code,
-                    )
+                    if 400 <= resp.status_code < 500:
+                        logging.warning(
+                            "[HEALTH] /health answered HTTP %d - server is "
+                            "reachable but the probe is not accepted; keeping "
+                            "C-STORE enabled (check auth/config)",
+                            resp.status_code,
+                        )
+                    else:
+                        logging.warning(
+                            "[HEALTH] /health answered HTTP %d - server is "
+                            "reachable but reported an error; keeping C-STORE "
+                            "enabled (the real STOW fails on its own merits if "
+                            "the server cannot accept it)",
+                            resp.status_code,
+                        )
                 self._probe_rejected = True
                 self._last_reason = reason
                 # The server ANSWERED, so it is up for our purposes: restore
-                # the gate. Leaving it cleared because the probe is unauthorised
-                # made the bridge refuse every instance after a single 401.
+                # the gate. Leaving it cleared because the probe was rejected
+                # or the server reported an error made the bridge refuse every
+                # instance after a single 401 or 503.
                 self._server_healthy.set()
                 self._consecutive_failures = 0
                 self._last_ok_time = time.monotonic()
                 # The gate is open again, so the outage it was recording is
                 # over. Returning `was_dead` left the flag set, and the NEXT
-                # 503 then took the "already down" path - no new-outage
-                # warning, so an operator saw one outage where the log
-                # recorded two (503 then 401 then 503), with the second one
-                # unannounced.
+                # transport failure then took the "already down" path - no
+                # new-outage warning, so an operator saw one outage where the
+                # log recorded two (failure then answer then failure), with the
+                # second one unannounced.
                 return False
             self._on_unhealthy(f"Server returned HTTP {resp.status_code}", was_dead)
             return True

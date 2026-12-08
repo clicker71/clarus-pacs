@@ -23,7 +23,6 @@ the probes_timeout observability (removed with the probe itself).
 """
 
 import io
-import json
 import logging
 import socket
 import struct
@@ -211,13 +210,18 @@ def _pixel_data_fragment(ds):
 
 
 class _FakeClarus(BaseHTTPRequestHandler):
-    """Minimal DICOMweb server: capabilities, study multipart, instance GET."""
+    """Minimal DICOMweb server: study multipart and instance GET.
+
+    The invented GET /dicomweb JSON-CAPS endpoint is gone with the bridge
+    consumer that read it; the fake serves no /dicomweb route, so any request
+    to it (regression) records the path and 404s.
+    """
 
     parts = {}  # study_uid -> [part_bytes]
     part_ts = {}  # study_uid -> [ts per part]
-    instance = {}  # (study, series, sop) -> transcoded EVRLE bytes
+    instance = {}  # (study, series, sop) -> instance bytes
+    instance_ct = {}  # (study, series, sop) -> Content-Type override
     requests = []  # recorded "METHOD path"
-    caps_ts = [EVRLE]
 
     def log_message(self, *a):
         pass
@@ -225,23 +229,14 @@ class _FakeClarus(BaseHTTPRequestHandler):
     def do_GET(self):
         type(self).requests.append(f"GET {self.path}")
         base = f"/dicomweb/studies/{STUDY}"
-        if self.path == "/dicomweb":
-            body = json.dumps(
-                {"transferCapabilities": [{"transferSyntaxUid": list(self.caps_ts)}]}
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
         # Instance-level GET MUST be matched before the study-level branch
         # (its path also starts with the study prefix).
         if "/instances/" in self.path:
             sop = self.path.rsplit("/", 1)[-1].split("?")[0]
             body = self.instance.get((STUDY, SERIES, sop), b"")
+            ctype = self.instance_ct.get((STUDY, SERIES, sop), "application/dicom")
             self.send_response(200)
-            self.send_header("Content-Type", "application/dicom")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -278,8 +273,8 @@ class _FakeClarus(BaseHTTPRequestHandler):
         cls.parts = {}
         cls.part_ts = {}
         cls.instance = {}
+        cls.instance_ct = {}
         cls.requests = []
-        cls.caps_ts = [EVRLE]
 
 
 class _FakeServer:
@@ -367,12 +362,23 @@ SOP_REGISTRY = {
 }
 
 
-def _run_move(scp, server, study_parts, part_ts, caps, instance_map=None, commit=False):
+def _run_move(
+    scp,
+    server,
+    study_parts,
+    part_ts,
+    caps,
+    instance_map=None,
+    instance_ct_map=None,
+    commit=False,
+):
+    # `caps` is accepted for caller compatibility only: the bridge no longer
+    # reads transfer-syntax capabilities from any endpoint.
     _FakeClarus.reset()
-    _FakeClarus.caps_ts = list(caps)
     _FakeClarus.parts[STUDY] = list(study_parts)
     _FakeClarus.part_ts[STUDY] = list(part_ts)
     _FakeClarus.instance.update(instance_map or {})
+    _FakeClarus.instance_ct.update(instance_ct_map or {})
 
     handler = _LogCapture()
     root = logging.getLogger()
@@ -725,6 +731,65 @@ def test_sc_not_negotiated_skips_commit_push():
         ), joined
         assert "[C-MOVE-COMMIT] Sending Storage Commitment" not in joined, joined
         assert "passthrough=1" in _counters(records), records
+    finally:
+        scp.shutdown()
+        server.shutdown()
+
+
+def test_refetched_bytes_must_carry_the_requested_transfer_syntax():
+    """T2: a no-transcode origin answers 200 with its STORED 4.70 bytes for
+    ?transferSyntax=EVRLE (PS3.18 8.7.3: transcode is optional, the origin
+    MAY serve the original bytes). The bridge must read the response's ACTUAL
+    transfer syntax and count the instance failed - no C-STORE and no Storage
+    Commitment for that SOP."""
+    scp = _StorageScp([(CT, [EVRLE])])
+    server = _FakeServer()
+    time.sleep(0.3)
+    try:
+        stored = _img_bytes(SOP_CT, JPEGLosslessSV1)  # stored 4.70 bytes
+        records = _run_move(
+            scp,
+            server,
+            [stored],
+            [JPEGLosslessSV1],
+            caps=[EVRLE],
+            instance_map={(STUDY, SERIES, SOP_CT): stored},
+            instance_ct_map={
+                (STUDY, SERIES, SOP_CT): (
+                    f"application/dicom; transfer-syntax={JPEGLosslessSV1}"
+                )
+            },
+            commit=True,
+        )
+        inst_gets = [r for r in _FakeClarus.requests if "/instances/" in r]
+        assert len(inst_gets) == 1, inst_gets
+        assert inst_gets[0].endswith(
+            f"/studies/{STUDY}/series/{SERIES}/instances/{SOP_CT}"
+            "?transferSyntax=1.2.840.10008.1.2.1"
+        ), inst_gets
+        assert scp.received == [], "no C-STORE when the returned TS differs"
+        joined = "\n".join(records)
+        assert "server returned TS" in joined, joined
+        assert "counted failed" in joined, joined
+        assert "[C-MOVE-COMMIT] Sending Storage Commitment" not in joined, joined
+    finally:
+        scp.shutdown()
+        server.shutdown()
+
+
+def test_no_dicomweb_get_during_cmove():
+    """F2: the bridge must not issue GET /dicomweb during a C-MOVE. The
+    invented JSON-CAPS endpoint has no standard consumer, and the fake serves
+    no /dicomweb route - a regression would record the path and 404."""
+    scp = _StorageScp([(CT, [EVRLE])])
+    server = _FakeServer()
+    time.sleep(0.3)
+    try:
+        stored = _img_bytes(SOP_CT, EVRLE)
+        _run_move(scp, server, [stored], [EVRLE], caps=[EVRLE])
+        assert not any(
+            r == "GET /dicomweb" for r in _FakeClarus.requests
+        ), _FakeClarus.requests
     finally:
         scp.shutdown()
         server.shutdown()

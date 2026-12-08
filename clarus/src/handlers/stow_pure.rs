@@ -1431,11 +1431,30 @@ fn ingest_tempfile(
                     reason: "COERCE",
                 })
                 .collect();
-            let audit_bytes = crate::validation::build_original_attributes_sequence(
-                &items,
-                modifier,
-                &state.config.resolved_modifying_system(),
-            );
+            // A re-STOW of an already-archived coerced instance must reuse the
+            // stored (0400,0562): the COERCE items are deterministic, so the
+            // only byte that can differ from the first store's embed is the
+            // wall-clock datetime (second resolution). A fresh read would make
+            // two byte-identical uploads straddling a second boundary hash
+            // differently and churn CAS. PS3.3 C.12.1.1.9.1: the datetime
+            // records when the modification was performed - the coercion
+            // happened at the first store, so the stored value is also the
+            // semantically correct one. Falls back to a fresh read for a first
+            // store or a blob with no embed.
+            let stored_dt = stored_coercion_datetime(state, &meta.sop_instance_uid);
+            let audit_bytes = match stored_dt.as_deref() {
+                Some(dt) => crate::validation::build_original_attributes_sequence_at(
+                    &items,
+                    modifier,
+                    &state.config.resolved_modifying_system(),
+                    dt,
+                ),
+                None => crate::validation::build_original_attributes_sequence(
+                    &items,
+                    modifier,
+                    &state.config.resolved_modifying_system(),
+                ),
+            };
             // Written at its SORTED position (PS3.5 7.1): an append would put
             // group 0400 after PixelData for an image, and a second copy of an
             // object that already carried a 0561 would duplicate the tag.
@@ -2008,6 +2027,33 @@ fn cas_target_of(cas: &ContentAddressedStorage, cas_key: &str) -> PathBuf {
         // safe: cas_key is a 64-hex blake3 render; fill_buf holds up to 119.
         .expect("64-hex CAS key always fits the 128-byte stack buffer");
     cas.root_dir().join(rel)
+}
+
+/// The stored (0400,0562) AttributeModificationDateTime of an already-archived
+/// instance, when it exists and can be read.
+///
+/// See the caller in `ingest_tempfile`: a coerced re-STOW reuses this value so
+/// the canonical bytes stay byte-identical across repeated uploads. The lookup
+/// is the same warm path the decision uses (`sop_owner` -> manifest -> CAS
+/// header), and it runs only for a coerced instance that already exists, so it
+/// is not on the ordinary store path.
+fn stored_coercion_datetime(state: &AppState, sop_instance_uid: &str) -> Option<String> {
+    use std::io::Read;
+
+    let owner = state.shadow.sop_owner_study(sop_instance_uid)?;
+    let manifest = state.read_server_manifest(&owner)?.ok()?;
+    let record = manifest.find_instance(sop_instance_uid)?;
+    let path = cas_target_of(&state.cas, &clarus_adapters::hex_encode(&record.blake3));
+    // Bounded header read: the (0400,0561) sequence sorts before PixelData
+    // (PS3.5 7.1), so it lives in the file head even for a whole-slide image.
+    // The 64 MiB cap matches `is_retry_of_applied_correction`'s probe.
+    let probe = std::fs::metadata(&path).ok()?.len().min(64 * 1024 * 1024) as usize;
+    let mut prefix = vec![0u8; probe];
+    std::fs::File::open(&path)
+        .ok()?
+        .read_exact(&mut prefix)
+        .ok()?;
+    crate::validation::original_attributes_modification_datetime(&prefix)
 }
 
 /// CAS dedup write of fully-materialized bytes (2808: the ONLY write for an

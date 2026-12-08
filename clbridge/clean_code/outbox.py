@@ -34,6 +34,7 @@ Thread safety:
   - Single worker (KISS)  -  no multi-worker contention in practice
 """
 
+import io
 import json
 import logging
 import os
@@ -64,6 +65,19 @@ STUCK_ITEM_TIMEOUT = 300.0  # 5 minutes
 # written. 60 s covers a large instance on slow storage and keeps the timer
 # and the grace period aligned.
 ENQUEUE_PUBLISH_GRACE_SEC = 60.0
+
+# In-memory drain handoff cache. dequeue() can parse the bytes enqueue() just
+# serialized instead of re-reading + re-parsing the blob; the dict holds ONLY
+# the serialized bytes (never the parsed Dataset, which keeps the decoded
+# pixel array alive alongside them - 2x the blob), bounded by a slot count AND
+# a byte total (evict the oldest key on overflow). The disk blob stays the
+# durability source of truth - the cache is a pure optimization.
+_DRAIN_CACHE_CAP = 1000
+# Byte ceiling: 256 MiB of cached serialized blobs. Chosen so a handful of
+# large instances (typical CBCT 20-80 MB) stay cached while a pathological
+# drain of many multi-hundred-MB instances cannot pin gigabytes of RAM. The
+# slot count remains a secondary cap for many-small-blob floods.
+_DRAIN_CACHE_BYTES = 256 * 1024 * 1024
 
 
 def _ensure_file_meta(dataset):
@@ -185,6 +199,17 @@ class OutboxQueue:
         # `None` means "not yet measured"; the first admission or startup
         # reconciles it with a walk.
         self._pending_bytes = None
+        # Drain handoff fast-path: sop_uid -> serialized_bytes (no parsed
+        # Dataset - the decoded pixel array would double the memory for a
+        # cache whose only job is to skip the disk re-read). Populated by
+        # enqueue() AFTER the blob is durably on disk, consumed by dequeue()
+        # (popped on take), and cleared on deliver/requeue/fail so the cache
+        # cannot outlive the item. Bounded by _DRAIN_CACHE_CAP and
+        # _DRAIN_CACHE_BYTES; `_drain_cache_bytes` is the running total the
+        # byte cap checks without walking the dict.
+        self._drain_cache = {}
+        self._drain_cache_bytes = 0
+        self._drain_cache_lock = threading.Lock()
         # Sync from what's already on disk (survives restart).
         self._sync_pending_count()
 
@@ -283,6 +308,41 @@ class OutboxQueue:
             self._pending_gauge.set(self._pending_count)
         except Exception:
             pass
+
+    def _cache_put(self, sop_uid, raw_bytes):
+        """Store serialized bytes in the drain fast-path cache (bounded).
+
+        Two caps: a slot count (_DRAIN_CACHE_CAP) and a byte total
+        (_DRAIN_CACHE_BYTES). Insertion order makes the first key the oldest;
+        on overflow the oldest is evicted until both caps hold again. The
+        cache holds ONLY the serialized bytes - never the parsed Dataset - so
+        memory is 1x the blob, not 2x (a live Dataset keeps the decoded pixel
+        array alongside the bytes). A single blob bigger than the byte cap is
+        simply never cached; dequeue() serves it from disk.
+        """
+        with self._drain_cache_lock:
+            if sop_uid in self._drain_cache:
+                self._drain_cache_bytes -= len(self._drain_cache.pop(sop_uid))
+            self._drain_cache[sop_uid] = raw_bytes
+            self._drain_cache_bytes += len(raw_bytes)
+            # Evict oldest-first until both caps hold. The item just inserted
+            # is the newest, so it is evicted only when a single blob alone
+            # exceeds a cap (a >256 MiB instance): it then never enters the
+            # cache and the disk path serves it.
+            while (
+                len(self._drain_cache) > _DRAIN_CACHE_CAP
+                or self._drain_cache_bytes > _DRAIN_CACHE_BYTES
+            ):
+                oldest = next(iter(self._drain_cache))
+                self._drain_cache_bytes -= len(self._drain_cache.pop(oldest))
+
+    def _cache_pop(self, sop_uid):
+        """Pop and return the cached serialized bytes for a SOP, or None."""
+        with self._drain_cache_lock:
+            raw_bytes = self._drain_cache.pop(sop_uid, None)
+            if raw_bytes is not None:
+                self._drain_cache_bytes -= len(raw_bytes)
+            return raw_bytes
 
     # -- path helpers --------------------------------------------------
 
@@ -565,11 +625,20 @@ class OutboxQueue:
                 self._reserved_amounts[self._filename_for(dcm_path)] = incoming
                 reserved = True
 
-            # Step 1: Write DICOM blob (atomic).
+            # Step 1: Serialize ONCE and write the blob (atomic). dcmwrite
+            # into an in-memory buffer gives the exact bytes for BOTH the disk
+            # blob and the drain fast-path cache, so dequeue() never has to
+            # re-read + re-parse the blob it just persisted. The tmp file gets
+            # those same bytes; replace_with_retry publishes them.
             _ensure_file_meta(dataset)
             tmp = self._tmp_path(dcm_path)
+            buf = io.BytesIO()
             try:
-                dcmwrite(tmp, dataset, enforce_file_format=True)
+                dcmwrite(buf, dataset, enforce_file_format=True)
+                serialized_bytes = buf.getvalue()
+                with open(tmp, "wb") as f:
+                    f.write(serialized_bytes)
+                    f.flush()
                 replace_with_retry(tmp, dcm_path)
             except Exception as e:
                 logging.error("[OUTBOX] Failed to write blob for %s: %s", sop_uid, e)
@@ -718,6 +787,13 @@ class OutboxQueue:
                 published = max(0, incoming)
             self._ledger_add(published)
         self._set_pending_gauge()
+
+        # The item is durably on disk (blob + .meta). Hand ONLY the serialized
+        # bytes to the drain fast-path cache (never the parsed Dataset, whose
+        # decoded pixel array would double the memory); a SOP re-claimed after
+        # a restart (empty cache) or evicted from the bound simply falls back
+        # to the disk path in dequeue().
+        self._cache_put(sop_uid, serialized_bytes)
 
         logging.debug("[OUTBOX] Enqueued SOP %s", sop_uid)
 
@@ -1098,8 +1174,36 @@ class OutboxQueue:
                 self._pending_meta_cache = None
             return (None, None, None, None)
 
-        # Read DICOM from claimed file.
+        # Read DICOM from claimed file - or, when the drain fast-path cache
+        # holds this SOP, parse the header from the bytes enqueue() serialized
+        # a moment ago: the DISK read is skipped (the win), the parse remains
+        # (header-only is cheap). The cache is popped here so the entry cannot
+        # outlive the item; a miss (restart, eviction) falls through to the
+        # disk path.
         blob_path = self._dcm_path(self._in_progress, sop_uid)
+        cached = self._cache_pop(sop_uid)
+        if cached is not None:
+            raw_bytes = cached
+            try:
+                # A modified instance (has a .mods sidecar) must keep its
+                # pixels for the re-serialize, so parse the FULL dataset; the
+                # unmodified majority parses header-only, exactly like the
+                # disk path below.
+                modified = os.path.isfile(self._mods_path(self._in_progress, sop_uid))
+                if modified:
+                    ds = dcmread(io.BytesIO(raw_bytes))
+                else:
+                    ds = dcmread(io.BytesIO(raw_bytes), stop_before_pixels=True)
+                return (sop_uid, ds, blob_path, raw_bytes)
+            except Exception as e:
+                # A byte-parse failure is not a delivery failure: fall back to
+                # the disk path, which re-reads and re-parses the blob and
+                # owns the error handling (mark_failed) below.
+                logging.warning(
+                    "[OUTBOX] Cache parse failed for %s (%s) - falling back " "to disk",
+                    sop_uid,
+                    e,
+                )
         try:
             # Lazy parse (OPT-1): a full Dataset (incl. pixels) is needed ONLY
             # when the blob carries a .mods audit sidecar - the drain then
@@ -1147,6 +1251,9 @@ class OutboxQueue:
 
     def _mark_delivered_locked(self, sop_uid):
         """Body of `mark_delivered`; the caller holds the publication guard."""
+        # The drain fast-path cache must not outlive the item: a terminal
+        # transition clears whatever cached bytes still exist.
+        self._cache_pop(sop_uid)
         # A previous delivery attempt may have exhausted its retries and left
         # undelivered/{uid}.dcm behind. If a LATER attempt of the SAME SOP
         # succeeds, that stale marker must go: delivered() checks undelivered/
@@ -1262,6 +1369,7 @@ class OutboxQueue:
         just updates .meta in place (no rename needed).
         Only calls move_to_undelivered when retry_count >= MAX_RETRIES.
         """
+        self._cache_pop(sop_uid)
         # Find which dir the SOP is in.
         dir_ = self._in_progress
         if not os.path.isfile(self._dcm_path(dir_, sop_uid)):
@@ -1326,6 +1434,7 @@ class OutboxQueue:
         NOT a failed delivery - it stays pending (retry_count unchanged),
         only last_error is recorded for diagnostics.
         """
+        self._cache_pop(sop_uid)
         dcm = self._dcm_path(self._in_progress, sop_uid)
         if not os.path.isfile(dcm):
             return
@@ -1361,6 +1470,7 @@ class OutboxQueue:
 
     def move_to_undelivered(self, sop_uid):
         """Move exhausted-retry SOP to undelivered/  -  manual intervention needed."""
+        self._cache_pop(sop_uid)
         from clean_code.metrics import outbox_undelivered_total
 
         # 0409: forward queue increments its own counter, not the primary's.

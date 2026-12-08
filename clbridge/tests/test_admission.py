@@ -4,9 +4,9 @@
 """Stage 4 tests: unified _AdmissionController (QUEUE-MERGE Part 3).
 
 Validates the single pre-store gate that merges HealthChecker + backpressure:
-  - server dead >= 30s -> 0xC000 (Cannot Perform, not transient);
+  - server dead >= 30s -> 0xA700 (Out of Resources, retryable);
   - server degraded (< 30s) -> 0xA700;
-  - queue backpressure -> 0xA700 (90-95%) / 0xC000 (>=95%);
+  - queue backpressure -> 0xA700 (>=90%, retryable);
   - healthy + empty queue -> 0x0000 (admit);
   - no outbox/health -> 0x0000 (back-compat).
 """
@@ -51,14 +51,20 @@ class TestAdmissionController:
         )
         assert ctl.check() == (0x0000, "")
 
-    def test_dead_server_fatal_returns_c000(self):
-        """Server dead >= 30s -> 0xC000 (Cannot Perform)."""
+    def test_dead_server_fatal_returns_a700(self):
+        """Server dead >= 30s -> 0xA700 (retryable refusal, not 0xC000).
+
+        Falsifier for the 0xC000 -> 0xA700 fix: 0xC000 is Cannot Understand, a
+        PERMANENT failure that tells the modality not to retry (PS3.7 C.4); a
+        dead server is transient and must be retried, so the status is 0xA700.
+        """
         ctl = _AdmissionController(
             outbox=_FakeOutbox(0, 20000),
             health_checker=_FakeHealth(healthy=False, dead_seconds=45.0),
         )
         status, _ = ctl.check()
-        assert status == 0xC000
+        assert status == 0xA700
+        assert status != 0xC000
 
     def test_degraded_server_returns_a700(self):
         """Server unhealthy but dead < 30s -> 0xA700 (retry later)."""
@@ -69,14 +75,20 @@ class TestAdmissionController:
         status, _ = ctl.check()
         assert status == 0xA700
 
-    def test_queue_95_percent_returns_c000(self):
-        """Queue >= 95% -> 0xC000 (backpressure)."""
+    def test_queue_95_percent_returns_a700(self):
+        """Queue >= 95% -> 0xA700 (retryable refusal, never 0xC000).
+
+        Falsifier for the backpressure fix: a full queue is transient, so the
+        refusal must be retryable (PS3.7 C.4) - 0xC000 is Cannot Understand,
+        a permanent failure that tells the modality not to retry.
+        """
         ctl = _AdmissionController(
             outbox=_FakeOutbox(19000, 20000),  # 95%
             health_checker=_FakeHealth(healthy=True),
         )
         status, _ = ctl.check()
-        assert status == 0xC000
+        assert status == 0xA700
+        assert status != 0xC000
 
     def test_queue_92_percent_returns_a700(self):
         """Queue 90-95% -> 0xA700 (Out of Resources)."""
@@ -109,8 +121,8 @@ class TestCheckBackpressure:
     def test_below_70_no_reject(self):
         assert _check_backpressure(pending=100, max_queue=1000) == 0x0000
 
-    def test_95_rejects_c000(self):
-        assert _check_backpressure(pending=950, max_queue=1000) == 0xC000
+    def test_95_rejects_a700(self):
+        assert _check_backpressure(pending=950, max_queue=1000) == 0xA700
 
     def test_92_rejects_a700(self):
         assert _check_backpressure(pending=920, max_queue=1000) == 0xA700
@@ -139,15 +151,16 @@ class TestStoreForwardParking:
         status, _ = ctl.check()
         assert status == 0x0000
 
-    def test_reject_when_store_forward_off(self):
-        """Dead >= 30s + store_forward=off -> 0xC000 (Cannot Perform)."""
+    def test_reject_when_store_forward_off_returns_a700(self):
+        """Dead >= 30s + store_forward=off -> 0xA700 (retryable, not 0xC000)."""
         ctl = _AdmissionController(
             outbox=_FakeOutbox(0, 20000),
             health_checker=self._dead_health(45.0),
             store_forward=False,
         )
         status, _ = ctl.check()
-        assert status == 0xC000
+        assert status == 0xA700
+        assert status != 0xC000
 
     def test_hysteresis_degraded_a700_both_modes(self):
         """Dead < 30s -> 0xA700 regardless of store_forward (hysteresis)."""
@@ -161,14 +174,16 @@ class TestStoreForwardParking:
             assert status == 0xA700, f"store_forward={sf}"
 
     def test_backpressure_overrides_parking(self):
-        """Dead >= 30s + store_forward=on but queue 95% -> 0xC000 (disk limit)."""
+        """Dead >= 30s + store_forward=on but queue 95% -> 0xA700 (disk limit
+        overrides parking; refusal stays retryable, never 0xC000)."""
         ctl = _AdmissionController(
             outbox=_FakeOutbox(19000, 20000),  # 95%
             health_checker=self._dead_health(45.0),
             store_forward=True,
         )
         status, reason = ctl.check()
-        assert status == 0xC000
+        assert status == 0xA700
+        assert status != 0xC000
         assert reason == "queue backpressure"
 
     def test_backpressure_90_95_a700_even_when_park(self):

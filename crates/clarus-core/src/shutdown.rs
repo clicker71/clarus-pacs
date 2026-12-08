@@ -105,24 +105,27 @@ impl Shutdown {
         self.inner.active.load(Ordering::Relaxed)
     }
 
-    /// Block until the stop flag is raised or `force`.
+    /// Block until the stop flag is raised or `timeout` elapses.
     ///
-    /// Returns `true` when shutdown was requested, `false` on a spurious wake
-    /// that did not set the flag (caller loops).
-    pub fn wait_for_stop(&self) -> bool {
+    /// Returns `true` when shutdown was requested, `false` on timeout or a
+    /// spurious wake that did not set the flag (caller loops).
+    pub fn wait_for_stop_timeout(&self, timeout: std::time::Duration) -> bool {
         let guard = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         // Re-check the flag UNDER the lock. `notify_all` can be lost between a
         // caller's `request_stop()` and this wait acquiring the lock, and a
-        // bare `wait_timeout` then slept the full 30 s on a shutdown that had
-        // already been requested.
+        // bare `wait_timeout` then slept the full timeout on a shutdown that
+        // had already been requested.
         let _ = self
             .inner
             .cv
-            .wait_timeout_while(guard, std::time::Duration::from_secs(30), |_| {
-                !self.stopping()
-            })
+            .wait_timeout_while(guard, timeout, |_| !self.stopping())
             .unwrap_or_else(|e| e.into_inner());
         self.stopping()
+    }
+
+    /// Block until the stop flag is raised (bounded 30 s).
+    pub fn wait_for_stop(&self) -> bool {
+        self.wait_for_stop_timeout(std::time::Duration::from_secs(30))
     }
 }
 

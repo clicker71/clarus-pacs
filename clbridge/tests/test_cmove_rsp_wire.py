@@ -358,15 +358,25 @@ class _RealScp:
 
     def __init__(self, poll_timeout):
         from clean_code.handlers.cmove import handle_c_move
+        from clean_code.main import _register_contexts
         from clean_code.move_jobs import MoveJobManager
+        from clean_code.registry import _get_sop_registry_uids
 
         self.ae = AE(ae_title="BRIDGE")
         self.ae.network_timeout = 30
         self.ae.acse_timeout = 30
         self.ae.dimse_timeout = 60
-        self.ae.add_supported_context(StudyRootQueryRetrieveInformationModelMove)
-        self.ae.add_requested_context(CTImageStorage)
-        self.ae.add_supported_context(CTImageStorage)
+        # Build the AE the way the real bridge does: _register_contexts adds
+        # BOTH supported (SCP) and requested (SCU) contexts. The requested
+        # context is what the store_assoc pynetdicom opens on an honest
+        # C-MOVE failure needs, so removing it from _register_contexts makes
+        # the failure path answer 0xC515 here instead of 0xB000/0xC000.
+        _sop_registry = {str(CTImageStorage): {"accept": True}}
+        _register_contexts(
+            self.ae,
+            _get_sop_registry_uids(_sop_registry),
+            _sop_registry,
+        )
         self.port = _free_port()
         self.move_jobs = MoveJobManager(shared_db=_WireDb())
         self._viewer_port = None

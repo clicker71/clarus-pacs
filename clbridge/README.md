@@ -86,7 +86,7 @@ Then configure your modality to send to AE Title `CLBRIDGE` at `your-host:8104`.
 python clarus-bridge.py --config /etc/clarus-bridge.conf
 ```
 
-**OOM Protection:** Bridge uses an in-memory queue. A background Health Checker monitors the configured DICOMweb origin server every 5s; if the server is unreachable for >30s, C-STORE returns `0xA700` (Out of Resources). Graduated backpressure warns at 60% fill, rejects at 80% (`0xA700`), and hard-rejects at 95% (`0xC000`). Worker count and queue budget auto-size from system RAM — no manual tuning needed.
+**OOM Protection:** Bridge uses an in-memory queue. A background Health Checker monitors the configured DICOMweb origin server every 5s; if the server is unreachable for >30s, C-STORE returns `0xA700` (Out of Resources). Graduated backpressure rate-limits at 70% fill and rejects at 90% and above (`0xA700`, retryable). Worker count and queue budget auto-size from system RAM — no manual tuning needed.
 
 | `[advanced]` key | Default | Purpose |
 |:---|---|:---|

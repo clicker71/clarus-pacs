@@ -235,7 +235,6 @@ def test_a_stream_read_failure_reports_the_delivered_prefix(monkeypatch):
         move_jobs=_Jobs(),
         job_id=1,
         accepted_contexts_map={SPILL_CT: EVRLE},
-        server_ts_list=[EVRLE],
         sop_registry={SPILL_CT: {"accept": True}},
         _report_lost=True,
     )

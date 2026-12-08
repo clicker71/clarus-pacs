@@ -263,7 +263,6 @@ class TestAC01NoneCStoreRsp:
                 move_jobs=_FakeMoveJobs(),
                 job_id=1,
                 accepted_contexts_map={CT: EVRLE},
-                server_ts_list=[EVRLE],
                 sop_registry={CT: {"accept": True}},
                 _report_lost=True,
             )
@@ -334,7 +333,6 @@ class TestAC02EmptyDatasetRsp:
                 move_jobs=_FakeMoveJobs(),
                 job_id=1,
                 accepted_contexts_map={CT: EVRLE},
-                server_ts_list=[EVRLE],
                 sop_registry={CT: {"accept": True}},
                 _report_lost=True,
             )

@@ -349,6 +349,70 @@ pub fn original_attributes_splice(src: &[u8]) -> Option<PatientElementSplice> {
     })
 }
 
+/// Extract the (0400,0562) AttributeModificationDateTime from a blob's
+/// (0400,0561) OriginalAttributesSequence.
+///
+/// Returns `None` when the sequence is absent or the walk cannot reach the
+/// element (a partial read, a malformed header). The walk is bounded by the
+/// sequence extent [`original_attributes_splice`] already resolved, so it can
+/// never read past the element into PixelData.
+pub fn original_attributes_modification_datetime(src: &[u8]) -> Option<String> {
+    let seam = original_attributes_splice(src)?;
+    if seam.replace_len == 0 {
+        return None;
+    }
+    let seq = src.get(seam.offset..seam.offset.checked_add(seam.replace_len)?)?;
+
+    // (0400,0561) SQ: tag(4) + VR(2) + reserved(2) + len(4), then one Item
+    // per modified tag. The first item's (0400,0562) is the datetime every
+    // item in the sequence shares (built once per sequence).
+    let mut pos = 12usize;
+    let item_tag = seq.get(pos..pos + 4)?;
+    if item_tag != [0xFE, 0xFF, 0x00, 0xE0] {
+        return None;
+    }
+    let item_len = u32::from_le_bytes(seq.get(pos + 4..pos + 8)?.try_into().ok()?) as usize;
+    pos += 8;
+    let item_end = pos.checked_add(item_len)?;
+    if item_end > seq.len() {
+        return None;
+    }
+    // Walk the item's elements; (0400,0562) DT follows the (0400,0550)
+    // ModifiedAttributesSequence and is a 2-byte-length element.
+    while pos + 8 <= item_end {
+        let tag = (
+            u16::from_le_bytes([seq[pos], seq[pos + 1]]),
+            u16::from_le_bytes([seq[pos + 2], seq[pos + 3]]),
+        );
+        let vr = [seq[pos + 4], seq[pos + 5]];
+        let (value_len, value_start) = if vr_is_extended(vr) {
+            if pos + 12 > item_end {
+                return None;
+            }
+            (
+                u32::from_le_bytes([seq[pos + 8], seq[pos + 9], seq[pos + 10], seq[pos + 11]])
+                    as usize,
+                pos + 12,
+            )
+        } else {
+            (
+                u16::from_le_bytes([seq[pos + 6], seq[pos + 7]]) as usize,
+                pos + 8,
+            )
+        };
+        if tag == (0x0400, 0x0562) {
+            let value = seq.get(value_start..value_start.checked_add(value_len)?)?;
+            return String::from_utf8(value.to_vec()).ok();
+        }
+        let value_end = value_start.checked_add(value_len)?;
+        if value_end > item_end {
+            return None;
+        }
+        pos = value_end + (value_len & 1);
+    }
+    None
+}
+
 /// Whether a VR is one of the extended-length forms (PS3.5 7.1.2) that carry
 /// a 32-bit length after two reserved bytes.
 fn vr_is_extended(vr: [u8; 2]) -> bool {
@@ -726,12 +790,35 @@ pub fn build_original_attributes_sequence(
     modifier: &str,
     modifying_system: &str,
 ) -> Vec<u8> {
+    build_original_attributes_sequence_at(
+        items,
+        modifier,
+        modifying_system,
+        &modification_datetime(),
+    )
+}
+
+/// [`build_original_attributes_sequence`] with an explicit (0400,0562)
+/// AttributeModificationDateTime.
+///
+/// A re-STOW of a coerced instance generates the SAME embed items as its
+/// first store; the only byte that can differ is the modification datetime,
+/// which `modification_datetime()` reads from the wall clock at SECOND
+/// resolution. Two byte-identical uploads straddling a second boundary would
+/// hash to different CAS addresses and churn the archive with an extra blob.
+/// Reusing the stored datetime keeps the canonical bytes byte-identical, which
+/// is what makes a repeated upload of the same file truly idempotent.
+pub fn build_original_attributes_sequence_at(
+    items: &[OriginalAttributeItem],
+    modifier: &str,
+    modifying_system: &str,
+    dt: &str,
+) -> Vec<u8> {
     // The operator identity has no conformant home in this sequence (see the
     // doc comment: there is no (0400,0566)). The parameter stays because every
     // call site already supplies it and the access journal is what actually
     // records it; discarding it here is deliberate, not an oversight.
     let _ = modifier;
-    let dt = modification_datetime();
 
     let mut items_out = Vec::new();
     for item in items {

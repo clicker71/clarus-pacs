@@ -121,11 +121,21 @@ class TestHealthProbe4xx:
         ), "the operator must be told the probe is being rejected"
 
     @pytest.mark.parametrize("code", [500, 502, 503])
-    def test_a_5xx_still_marks_the_server_down(self, code):
+    def test_a_5xx_is_the_server_answering_not_down(self, code, caplog):
+        """A 5xx is the SERVER ANSWERING. /health returning 503 means Clarus's
+        own index is degraded, not that a fresh STOW cannot be accepted, so the
+        bridge must not refuse every C-STORE over an internal server error."""
         hc = self._checker()
-        was_dead = self._poll(hc, code)
-        assert not hc.is_healthy(), f"HTTP {code} is a real server failure"
-        assert was_dead is True
+        assert hc.is_healthy(), "the checker starts optimistic"
+
+        with caplog.at_level(logging.WARNING):
+            was_dead = self._poll(hc, code)
+
+        assert hc.is_healthy(), f"HTTP {code} must not mark the server down"
+        assert was_dead is False, "a 5xx is an answer, not a dead server"
+        assert not any(
+            "probe is not accepted" in r.message for r in caplog.records
+        ), "a 5xx is a server error, not a rejected probe"
 
     def test_a_connection_error_still_marks_the_server_down(self):
         import requests as _rq

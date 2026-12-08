@@ -788,12 +788,13 @@ fn main() {
         "runtime configuration"
     );
 
-    // Server runs on std threads end-to-end (no tokio runtime).
+    // Server runs on std threads end-to-end: thread per connection -
+    // Keep It Simple Stupid.
     clarus_server::clog_event!(
         crate::clog::Level::Info,
         "STARTUP_CONFIG",
         "",
-        "thread-per-connection runtime (no tokio)"
+        "thread-per-connection runtime (Keep It Simple Stupid)"
     );
 
     {

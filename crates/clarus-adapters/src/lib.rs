@@ -37,6 +37,10 @@ pub mod png;
 // LZW compressor plus a flat dictionary - still 0 dependencies, and no
 // decoder, because the server only ever writes previews.
 pub mod gif;
+// `jpeg_enc` is a local module: a dependency-free Baseline JPEG encoder
+// (8-bit grayscale, one component) for the Default Rendered/Thumbnail media
+// type image/jpeg. 0 dependencies and no decoder - the server only writes.
+pub mod jpeg_enc;
 // `sha2` is used only by the S3 backend (SigV4 HMAC-SHA256 / etag). It is
 // not part of the default build (CAS hashing is BLAKE3).
 #[cfg(feature = "s3")]

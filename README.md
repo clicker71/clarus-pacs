@@ -24,7 +24,8 @@ Download. Extract. Click and run.
 The release package contains the complete suite of binaries: `clarus`,
 `clbridge`, and `clinfer`. `clarus` ships built with `--features
 transcode` — it provides full DICOMweb conformance on compressed
-transfer syntaxes and viewer thumbnails, and it carries
+transfer syntaxes (decoding their thumbnails and rendered resources),
+and it carries
 [additional risks](docs/production-setup.md#transcode-build).
 
 - Download the [release archive](https://github.com/clicker71/clarus-pacs/releases) for your platform from the Releases page.
@@ -212,10 +213,12 @@ endpoints.
 A few megabytes to a few tens of megabytes of RAM, depending on
 platform and build.
 
-- **`transcode` build** adds codecs (JPEG-LS, JPEG Baseline/Lossless,
-  JPEG 2000, RLE) and server-side thumbnails. It is required for full
-  DICOMweb conformance on compressed transfer syntaxes. High-throughput
-  deployments without compressed sources may use the base build.
+- **`transcode` build** adds the decoders for compressed sources
+  (JPEG-LS, JPEG Baseline/Lossless, JPEG 2000, RLE). The base build
+  already serves thumbnails of uncompressed instances; compressed ones
+  answer 406 without it. It is required for full DICOMweb conformance
+  on compressed transfer syntaxes. High-throughput deployments without
+  compressed sources may use the base build.
 - **`s3` build feature**: cold-tier fallback. The current
   implementation is a structural placeholder; full S3 integration is
   planned on customer demand.
